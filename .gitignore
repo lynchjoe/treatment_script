@@ -1,0 +1,21 @@
+# Data. NOTHING under here is recoverable by re-running a script -- every one of
+# these files is the record of a treatment that happened once, on tissue that no
+# longer exists in that state. They are not tracked, not because they are large
+# (they are: save_data/ is ~219 GB as of Sept 2026), but because git would make
+# rewriting history a way to lose them.
+save_data/
+*.h5
+*.hdf5
+*.npy
+*.npz
+*.csv
+
+# Figures and other regenerable output
+*.png
+*.pdf
+*.svg
+
+__pycache__/
+*.py[cod]
+.ipynb_checkpoints/
+.DS_Store

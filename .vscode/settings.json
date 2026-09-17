@@ -1,0 +1,8 @@
+{
+    "python.analysis.extraPaths": [
+        "./src",
+        "/Users/joel/research/sukesChip",
+        "/Users/joel/research/mechanisticModel"
+    ],
+    "python.defaultInterpreterPath": "/Library/Frameworks/Python.framework/Versions/3.12/bin/python3.12"
+}
