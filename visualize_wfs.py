@@ -353,7 +353,7 @@ if __name__ == "__main__":
     # list_saves()
 
     main(
-        named("liver_dose_PPL_15_reg_loc_01_0"),                 # newest, oldest, or named("test1_loc_02_0")
+        named("liver_dose_PPL_15_test_loc_02_1"),                 # newest, oldest, or named("test1_loc_02_0")
         pulses      = (0,100),     # (start, stop), or None for all of them
         samp_freq   = None,     # MHz; None reads it out of the file
         mode        = WAVEFIELD,   # TRACES or WAVEFIELD

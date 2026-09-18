@@ -33,19 +33,19 @@ SAVE_DIR = Path("/Users/joel/research/treatment_script/liver_dose_2026/save_data
 # ========== Volume ========== 
 CLOUD       = np.array([2.0, 2.0, 4.0])     # mm, bubble cloud xyz size
 OVERLAP     = 0.33                          # of the cloud, shared with each neighbor
-VOLUME      = np.array([15.0, 15.0, 15.0])  # mm, prescribed treatment volume
+VOLUME      = np.array([10.0, 10.0, 10.0])  # mm, prescribed treatment volume
 ORIGIN      = np.zeros(3)                   # mm, center of that volume
 SEED        = 42                            # keeps the shuffle reproducible
 locs = steering_locs()
 N_LOC       = len(locs)
-PPL         = 15
+PPL         = 30
 
 # ========== Power Supply ========== 
 PS_VOLTAGE = 65         # V
 PS_CURRENT = 5          # A
 
 # ========== Treatment Params ========== 
-P_TREAT     = 40        # MPa
+P_TREAT     = 50        # MPa
 PRF_TREAT   = 500       # Hz
 ELE_TREAT   = np.arange(260, dtype=int)
 
@@ -58,7 +58,7 @@ ELE_BURST   = np.arange(260, step=10, dtype=int)
 ACQ_DELAY   = 150           # us
 ACQ_DUR     = 400           # us
 ACQ_FREQ    = 5e6           # Hz
-ACQ_GAIN    = 3
+ACQ_GAIN    = 2
 
 def transducer_startup(saveH5: bool, md: TreatmentMetaData) -> Transducer:
     t = Transducer()
@@ -177,14 +177,6 @@ def volume_treatment(t: Transducer, locs: np.ndarray) -> None:
 
 def test_pressure(t: Transducer) -> None:
     PPL         = 100000
-    P_TREAT     = 40                                # MPa
-    PRF_TREAT   = 200                               # Hz
-    ELE_TREAT   = np.arange(t.nEls, dtype=int)
-
-    P_BURST     = 0.1*P_TREAT                       # MPa
-    N_BURST     = 7
-    PRF_BURST   = 6e3                               # Hz
-    ELE_BURST   = np.arange(t.nEls, dtype=int)
 
     with t.startLoop(name="ppl_loop", endVal=PPL) as ppl_loop:
         with ppl_loop.beginSyncCmd(name="s1") as s1:
@@ -210,17 +202,7 @@ def test_pressure(t: Transducer) -> None:
     t.executeCommand(name="ppl_loop", return_now=0)
 
 def test_dataAcq(t: Transducer) -> None:
-    PPL         = 100
-
-    P_TREAT     = 50 # MPa
-    PRF_TREAT   = 300 # Hz
-    ELE_TREAT   = np.arange(t.nEls, dtype=int)
-
-    ACQ_DELAY   = 150 # us
-    ACQ_DUR     = 400 # us
-    ACQ_FREQ    = 5e6 # Hz
-    ACQ_GAIN    = 0
-
+    PPL = 100
     a = [(0.0, 0.0, 0.0)] * PPL
     locs = np.array(a)
     t.uploadSteeringLocs(locs)
@@ -309,8 +291,8 @@ def pre_flight_query(t: Transducer, locs: np.ndarray) -> None:
 
 if __name__ == "__main__":
     md = TreatmentMetaData(
-        patient_id="liver_dose_PPL_15_reg",
-        loc_id="01",
+        patient_id="liver_dose_PPL_15_test",
+        loc_id="02",
         project="dose_monitoring",
         technician_name="joseph",
         treatment_type="ex_vivo",
@@ -329,9 +311,9 @@ if __name__ == "__main__":
 
     # test_pressure(t)
 
-    test_dataAcq(t)
+    # test_dataAcq(t)
 
-    # volume_treatment(t, locs)
+    volume_treatment(t, locs)
 
     
 
