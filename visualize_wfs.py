@@ -64,11 +64,11 @@ from pathlib import Path
 import numpy as np
 
 HERE = Path(__file__).resolve().parent
-SAVE_DIR = HERE / "save_data/14sept26"
+SAVE_DIR = HERE / "liver_dose_2026/save_data/"
 
 # where the shared viewer lives; overridable when the repos aren't siblings
 MECH_MODEL_ROOT = Path(
-    os.environ.get("MECHANISTIC_MODEL_ROOT", HERE.parents[1] / "mechanisticModel")
+    os.environ.get("MECHANISTIC_MODEL_ROOT", HERE.parents[0] / "mechanisticModel")
 )
 
 TRACES = "traces"
@@ -176,7 +176,7 @@ def _samp_freq_mhz(f, override=None):
         return float(override)
 
     raw = None
-    for key in ("sf_mhz", "samp_freq", "sampling_freq"):
+    for key in ("sf_mhz", "samp_freq", "sampling_freq", "samp_freq_mhz"):
         if key in f:
             raw = np.asarray(f[key][...], dtype=np.float64)
             break
@@ -353,7 +353,7 @@ if __name__ == "__main__":
     # list_saves()
 
     main(
-        named("TEST_loc_01_0"),                 # newest, oldest, or named("test1_loc_02_0")
+        named("liver_dose_PPL_15_reg_loc_01_0"),                 # newest, oldest, or named("test1_loc_02_0")
         pulses      = (0,100),     # (start, stop), or None for all of them
         samp_freq   = None,     # MHz; None reads it out of the file
         mode        = WAVEFIELD,   # TRACES or WAVEFIELD
