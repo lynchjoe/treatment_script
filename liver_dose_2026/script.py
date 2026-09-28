@@ -38,7 +38,7 @@ ORIGIN      = np.zeros(3)                   # mm, center of that volume
 SEED        = 42                            # keeps the shuffle reproducible
 locs = steering_locs()
 N_LOC       = len(locs)
-PPL         = 30
+PPL         = 5
 
 # ========== Power Supply ========== 
 PS_VOLTAGE = 65         # V
@@ -74,7 +74,6 @@ def transducer_startup(saveH5: bool, md: TreatmentMetaData) -> Transducer:
     t.setPowerSupplyCurrent(PS_CURRENT)
     t.enablePowerSupplyOutput()
 
-    
     t.uploadSteeringLocs(locs)
     t.setVarAttenRestLvl(1)
 
@@ -183,6 +182,7 @@ def test_pressure(t: Transducer) -> None:
             s1.at_usec(0)
             s1.fireAt(          # Coalesce
                 loc             = (0.0, 0.0, 0.0),
+                # loc             = "ppl_loop",
                 pressure        = P_BURST,
                 burst_count     = N_BURST,
                 burst_prf       = PRF_BURST,
@@ -194,9 +194,11 @@ def test_pressure(t: Transducer) -> None:
             s2.at_usec(0)
             s2.fireAt(          # Treat
                 loc             = (0.0, 0.0, 0.0),
+                # loc             = "ppl_loop",
                 pressure        = P_TREAT,
                 elements        = ELE_TREAT
             )
+            s2.at_sec(1.0/PRF_TREAT)
             s2.at_sec( 1.0 / PRF_TREAT - N_BURST/PRF_BURST )
 
     t.executeCommand(name="ppl_loop", return_now=0)
@@ -291,8 +293,8 @@ def pre_flight_query(t: Transducer, locs: np.ndarray) -> None:
 
 if __name__ == "__main__":
     md = TreatmentMetaData(
-        patient_id="liver_dose_PPL_15_test",
-        loc_id="02",
+        patient_id="liver_dose_PPL_5",
+        loc_name="05",
         project="dose_monitoring",
         technician_name="joseph",
         treatment_type="ex_vivo",
@@ -305,15 +307,15 @@ if __name__ == "__main__":
 
     # plot_treatment_region(locs); plt.show()
     LOC_FILE = SAVE_DIR / f"{md.patient_id}_loc{md.loc_id}.npy"
-    np.save(LOC_FILE, locs)
+    # np.save(LOC_FILE, locs)
 
     # pre_flight_query(t, locs)
 
-    # test_pressure(t)
+    test_pressure(t)
 
     # test_dataAcq(t)
 
-    volume_treatment(t, locs)
+    # volume_treatment(t, locs)
 
     
 
