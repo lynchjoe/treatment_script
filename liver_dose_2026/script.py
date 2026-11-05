@@ -38,7 +38,7 @@ ORIGIN      = np.zeros(3)                   # mm, center of that volume
 SEED        = 42                            # keeps the shuffle reproducible
 locs = steering_locs()
 N_LOC       = len(locs)
-PPL         = 5
+PPL         = 30
 
 # ========== Power Supply ========== 
 PS_VOLTAGE = 65         # V
@@ -170,7 +170,8 @@ def volume_treatment(t: Transducer, locs: np.ndarray) -> None:
                     match_firing_phase  = 2,
                     gain                = ACQ_GAIN
                 )
-                s2.at_sec( 1.0 / PRF_TREAT - N_BURST/PRF_BURST )
+                # s2.at_sec(1.0 / PRF_TREAT)
+                s2.at_sec(max(0.0, 1.0 / PRF_TREAT - N_BURST/PRF_BURST ))
 
     t.executeCommand(name="ppl_loop", return_now=0)
 
@@ -198,8 +199,9 @@ def test_pressure(t: Transducer) -> None:
                 pressure        = P_TREAT,
                 elements        = ELE_TREAT
             )
-            s2.at_sec(1.0/PRF_TREAT)
-            s2.at_sec( 1.0 / PRF_TREAT - N_BURST/PRF_BURST )
+            # s2.at_sec(1.0/PRF_TREAT)
+            s2.at_sec(max(0.0, 1.0/PRF_TREAT - N_BURST/PRF_BURST))
+            # s2.at_sec( 1.0 / PRF_TREAT - N_BURST/PRF_BURST )
 
     t.executeCommand(name="ppl_loop", return_now=0)
 
@@ -292,21 +294,28 @@ def pre_flight_query(t: Transducer, locs: np.ndarray) -> None:
     print("=====================================================================")
 
 if __name__ == "__main__":
+    import glob
+    import os
+    fnames = glob.glob("liver_dose_2026/save_data/outdata*.npz")
+    if len(fnames) > 0:
+        for f in fnames:
+            os.remove(f)
+
     md = TreatmentMetaData(
-        patient_id="liver_dose_PPL_5",
-        loc_name="05",
+        patient_id="testing",
+        loc_name="24",
         project="dose_monitoring",
-        technician_name="joseph",
+        technician_name="joseph",   
         treatment_type="ex_vivo",
         species="cow",
-        target="healthy_cow",
+        target="liver",
     )
 
 
-    t = transducer_startup(saveH5=True, md=md)
+    t = transducer_startup(saveH5=False, md=md)
 
     # plot_treatment_region(locs); plt.show()
-    LOC_FILE = SAVE_DIR / f"{md.patient_id}_loc{md.loc_id}.npy"
+    # LOC_FILE = SAVE_DIR / f"{md.patient_id}_loc{md.loc_id}.npy"
     # np.save(LOC_FILE, locs)
 
     # pre_flight_query(t, locs)

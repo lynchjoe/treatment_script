@@ -28,7 +28,7 @@ def steering_locs() -> np.ndarray:
         rng_seed        = SEED
     )
 
-SAVE_DIR = Path("/Users/joel/research/treatment_script/liver_dose_2026/save_data")
+SAVE_DIR = Path("/Volumes/T9/MRE_test03")
 
 # ========== Volume ========== 
 CLOUD       = np.array([2.0, 2.0, 4.0])     # mm, bubble cloud xyz size
@@ -38,14 +38,14 @@ ORIGIN      = np.zeros(3)                   # mm, center of that volume
 SEED        = 42                            # keeps the shuffle reproducible
 locs = steering_locs()
 N_LOC       = len(locs)
-PPL         = 5
+PPL         = 100
 
 # ========== Power Supply ========== 
-PS_VOLTAGE = 65         # V
+PS_VOLTAGE = 75         # V
 PS_CURRENT = 5          # A
 
 # ========== Treatment Params ========== 
-P_TREAT     = 50        # MPa
+P_TREAT     = 55        # MPa
 PRF_TREAT   = 500       # Hz
 ELE_TREAT   = np.arange(260, dtype=int)
 
@@ -62,7 +62,7 @@ ACQ_GAIN    = 2
 
 def transducer_startup(saveH5: bool, md: TreatmentMetaData) -> Transducer:
     t = Transducer()
-    t.userClass.saveDir = "/Users/joel/research/treatment_script/liver_dose_2026/save_data"
+    t.userClass.saveDir = "/Volumes/T9/MRE_test03"
     t.userClass.saveH5 = saveH5
     t.userClass.treatmentMeta = md
 
@@ -205,7 +205,7 @@ def test_pressure(t: Transducer) -> None:
 
 def test_dataAcq(t: Transducer) -> None:
     PPL = 100
-    a = [(0.0, 0.0, 0.0)] * PPL
+    a = [(1.0, 2.0, 0.0)] * PPL
     locs = np.array(a)
     t.uploadSteeringLocs(locs)
 
@@ -293,29 +293,29 @@ def pre_flight_query(t: Transducer, locs: np.ndarray) -> None:
 
 if __name__ == "__main__":
     md = TreatmentMetaData(
-        patient_id="liver_dose_PPL_5",
-        loc_name="05",
-        project="dose_monitoring",
-        technician_name="joseph",
+        patient_id="MRE_test03",
+        loc_name="04",
+        project="MRE",
+        technician_name="ellen",
         treatment_type="ex_vivo",
         species="cow",
-        target="healthy_cow",
+        target="kidney",
     )
 
 
     t = transducer_startup(saveH5=True, md=md)
 
     # plot_treatment_region(locs); plt.show()
-    LOC_FILE = SAVE_DIR / f"{md.patient_id}_loc{md.loc_id}.npy"
-    # np.save(LOC_FILE, locs)
+    LOC_FILE = SAVE_DIR / f"{md.loc_id}.npy"
+    np.save(LOC_FILE, locs)
 
     # pre_flight_query(t, locs)
 
-    test_pressure(t)
+    # test_pressure(t)
 
     # test_dataAcq(t)
 
-    # volume_treatment(t, locs)
+    volume_treatment(t, locs)
 
     
 

@@ -2,13 +2,15 @@
 """
 visualize_wfs.py -- interactive viewer for this treatment's saved waveforms.
 
-Thin wrapper: the window itself is `visualize.wfs_window` over in the
-mechanisticModel repo, and nothing is copied from it. All this module does
-is turn one bulk-save HDF5 written by `histotripsy` into the `WaveformSet`
-that window already knows how to display.
+Thin wrapper over `rcvproc.visualize.interactive`, in the receiveProcessing
+repo. Nothing is copied from it, and nothing here reads a data file: rcvproc
+loads the bulk-save HDF5 the array's saver writes -- its "flat" layout, one
+location per file -- and resolves the sampling rate, the recording array and
+the per-pulse metadata itself. All this module adds is a way to say *which*
+save to open without typing a path.
 
-Bulk saves land in `save_data/`, one per bulk write, named from the
-treatment metadata (`test1_loc_02_0.h5`), each holding
+Bulk saves land in `SAVE_DIR`, one per bulk write, named from the treatment
+metadata (`MRE_test03_loc_01_0.h5`), each holding
 
     wfs               (n_pulses, n_elements, n_samples)  raw ADC counts
     acq_timestamps    (n_pulses, n_elements)
@@ -17,96 +19,103 @@ treatment metadata (`test1_loc_02_0.h5`), each holding
     <attrs>           patient_id, treatment_id, loc_id, array_id,
                       executed_cmd, script_source, written_utc, ...
 
-Everything but `wfs` lands in `WaveformSet.meta` (attrs under "attrs"),
-per-pulse arrays trimmed to the same pulse range as the waveforms.
-
-One file per window, loaded once -- rerun to pick up later saves.
+Everything but `wfs` lands in `Acquisition.meta`, with per-pulse arrays
+trimmed to the same pulse range as the waveforms.
 
 Running it
 ----------
-Edit the `main(...)` call at the bottom and hit Run. `source` takes any of
-the selectors in this module, passed either bare or called:
+Edit the `main(...)` call at the bottom and hit Run. `source` takes any of the
+selectors in this module, passed either bare or already called:
 
-    main(newest)                     # newest .h5 in save_data/
-    main(oldest)                     # first save of the run
-    main(named("test1_loc_02_0"))    # by name, with or without .h5
-    main(named("save_data/x.h5"))    # or by any path
+    main(newest)                          # newest .h5 in SAVE_DIR
+    main(oldest)                          # first save of the run
+    main(named("MRE_test03_loc_01_0"))    # by name, with or without .h5
+    main(named("/Volumes/T9/x.h5"))       # or by any path
     main(newest, pulses=(0, 50), mode=WAVEFIELD)
 
-`list_saves()` prints what's in `save_data/` without opening anything.
+`list_saves()` prints what is in `SAVE_DIR` without opening anything.
 
-The IDE's interpreter has to be the framework python3.12 -- PyQt5 and h5py
-are installed there, not in `/opt/homebrew/bin/python3`.
+Anything rcvproc's viewer accepts and this module does not name -- `array_id`,
+`sweep`, `n_pulse`, `bubbles` -- is forwarded through `**kwargs`.
 
-Keybinds, mouse and view modes are whatever `wfs_window` provides; as of
-writing:
+Marking the collapse the damage fit uses
+----------------------------------------
+`collapse_window_samples=(start, stop)` marks, on every displayed pulse, the
+coherence-factor peak the damage fit takes as that pulse's collapse: the single
+strongest `cf_detect` peak in that sample window, found by rcvproc itself
+rather than re-derived here. It is drawn by the viewer's own collapse marker
+(the dashed vertical line its `bubbles` overlay draws), so it looks the same as
+any other detected collapse. Nucleation is not marked: the fit holds it at a
+fixed sample rather than detecting it.
 
-  a / d, left / right : prev / next pulse       t : traces <-> wavefield
-  shift + a / d       : jump 10 pulses          c : cycle colormap
-  home / end          : first / last pulse      f : fit color limits
-  [ / ]               : trace gain              r : reset scaling
-  scroll              : step pulses           esc : close
+Detection runs only on the pulses loaded for display, so the marker's pulse
+index is the displayed pulse's, whatever `pulses` slices out of the file. A
+file recorded as sweeps is refused, because the viewer drops the overlay the
+moment its sweep chooser reloads.
 
-From a notebook, `launch(...)` takes the same arguments as `main` but
-spawns the viewer as a separate process, keeping the Qt event loop out of
-the kernel. Importing this module pulls in no Qt: the viewer's own
-lazy-import discipline is preserved here.
+The interpreter has to be one carrying PyQt5: the framework python3.12 or
+/usr/local/bin/python3.12, never /opt/homebrew/bin/python3.
+
+Controls are whatever the rcvproc window provides. It carries its own
+on-screen sliders and choosers, so read
+`rcvproc/visualize/interactive/wfs_window.py` rather than a list here, which
+would drift from it silently.
+
+From a notebook use `launch(...)`, which takes the same arguments and runs the
+viewer in a separate process, keeping the Qt event loop out of the kernel.
+Importing this module pulls in neither matplotlib nor Qt: rcvproc defers both
+until a window actually opens.
 """
 
 from __future__ import annotations
 
-import os
 import subprocess
 import sys
 import time
 from pathlib import Path
+from typing import Any
 
-import numpy as np
+from rcvproc.core import Acquisition, BubbleEvent, BubbleSet, EventRecord
+from rcvproc.detect import cf_detect
+from rcvproc.load_data import list_sweeps, load
+from rcvproc.visualize.interactive import MODE_TRACES, MODE_WAVEFIELD
+from rcvproc.visualize.interactive import STYLE_CMAPS as CMAPS
+from rcvproc.visualize.interactive import launch as _rcv_launch
+from rcvproc.visualize.interactive import view as _rcv_view
 
-HERE = Path(__file__).resolve().parent
-SAVE_DIR = HERE / "liver_dose_2026/save_data/"
+SAVE_DIR = Path("/Users/joel/research/treatment_script/liver_dose_2026/save_data")
 
-# where the shared viewer lives; overridable when the repos aren't siblings
-MECH_MODEL_ROOT = Path(
-    os.environ.get("MECHANISTIC_MODEL_ROOT", HERE.parents[0] / "mechanisticModel")
-)
+TRACES = MODE_TRACES
+WAVEFIELD = MODE_WAVEFIELD
 
-TRACES = "traces"
-WAVEFIELD = "wavefield"
+LAUNCH_CHECK_SECONDS = 3.0      # s, how long `launch` watches a marked child for an immediate exit
 
-# what `c` cycles through in the window, listed here only so a `cmap=`
-# argument can be written without going and reading wfs_window
-CMAPS = ["RdBu_r", "seismic", "gray", "viridis", "magma"]
-
-
-def _add_mech_model_to_path(root=None):
-    """
-    Put the mechanisticModel repo on sys.path so `visualize` imports.
-
-    Appended rather than inserted: this file is `visualize_wfs.py` too, and
-    the copy sitting next to the treatment script is the one that should win
-    for a bare script run.
-    """
-    root = Path(root or MECH_MODEL_ROOT).expanduser().resolve()
-    if not (root / "visualize" / "wfs_window.py").exists():
-        raise SystemExit(
-            f"can't find the shared viewer under {root}\n"
-            f"  expected {root / 'visualize' / 'wfs_window.py'}\n"
-            f"  pass repo=... to main(), or set MECHANISTIC_MODEL_ROOT, to "
-            f"point at the mechanisticModel checkout")
-    if str(root) not in sys.path:
-        sys.path.append(str(root))
-    return root
+# viewer kwargs that describe what to show rather than how to read the file
+_VIEW_ONLY_KWARGS = ("sweep", "n_pulse", "bubbles")
 
 
 # ── picking a save ────────────────────────────────────────────────────────────
-def find_saves(save_dir=SAVE_DIR):
-    """Every bulk-save .h5 under `save_data/`, oldest write first."""
+def find_saves(save_dir: str | Path = SAVE_DIR) -> list[Path]:
+    """Every bulk-save .h5 under `save_dir`, oldest write first.
+
+    :param save_dir: directory the run is writing its bulk saves into
+    :type save_dir: str | Path
+
+    :returns: the saves, sorted by modification time
+    :rtype: list[Path]
+    """
     return sorted(Path(save_dir).rglob("*.h5"), key=lambda p: p.stat().st_mtime)
 
 
-def list_saves(save_dir=SAVE_DIR):
-    """Print the bulk saves and their sizes; returns the paths."""
+def list_saves(save_dir: str | Path = SAVE_DIR) -> list[Path]:
+    """Print the bulk saves and their sizes, opening nothing.
+
+    :param save_dir: directory the run is writing its bulk saves into
+    :type save_dir: str | Path
+
+    :returns: the same paths `find_saves` would return
+    :rtype: list[Path]
+    """
     saves = find_saves(save_dir)
     if not saves:
         print(f"no .h5 files under {save_dir}")
@@ -115,44 +124,74 @@ def list_saves(save_dir=SAVE_DIR):
     return saves
 
 
-def newest(save_dir=SAVE_DIR):
-    """Most recently written save -- the usual thing to look at."""
+def newest(save_dir: str | Path = SAVE_DIR) -> Path:
+    """Most recently written save -- the usual thing to look at.
+
+    :param save_dir: directory the run is writing its bulk saves into
+    :type save_dir: str | Path
+
+    :returns: path to the newest bulk save
+    :rtype: Path
+    """
     saves = find_saves(save_dir)
     if not saves:
         raise SystemExit(f"no .h5 files under {save_dir}")
     return saves[-1]
 
 
-def oldest(save_dir=SAVE_DIR):
-    """First save of the run."""
+def oldest(save_dir: str | Path = SAVE_DIR) -> Path:
+    """First save of the run.
+
+    :param save_dir: directory the run is writing its bulk saves into
+    :type save_dir: str | Path
+
+    :returns: path to the oldest bulk save
+    :rtype: Path
+    """
     saves = find_saves(save_dir)
     if not saves:
         raise SystemExit(f"no .h5 files under {save_dir}")
     return saves[0]
 
 
-def named(name, save_dir=SAVE_DIR):
-    """
-    One save by name or path.
+def named(name: str | Path, save_dir: str | Path = SAVE_DIR) -> Path:
+    """One save by name or path.
 
-    Takes a full path, a path relative to the treatment directory, or a
-    bare file name with or without the extension ("test1_loc_02_0").
+    Takes a full path, a path relative to the working directory, or a bare
+    file name with or without the extension ("MRE_test03_loc_01_0").
+
+    :param name: what to look for, as a path or a bare save name
+    :type name: str | Path
+
+    :param save_dir: directory the run is writing its bulk saves into
+    :type save_dir: str | Path
+
+    :returns: the resolved path to that bulk save
+    :rtype: Path
     """
-    for cand in (Path(name), HERE / str(name),
-                 Path(save_dir) / str(name), Path(save_dir) / f"{name}.h5"):
+    for cand in (Path(name), Path(save_dir) / str(name),
+                 Path(save_dir) / f"{name}.h5"):
         if cand.is_file():
             return cand.resolve()
     raise SystemExit(f"no such bulk save: {name} (looked in {save_dir})")
 
 
-def _resolve_source(source, save_dir=SAVE_DIR):
-    """
-    Whatever `source` names, as something `load_treatment_h5` can open.
+def _resolve_source(source: Any, save_dir: str | Path = SAVE_DIR) -> Any:
+    """Whatever `source` names, as something rcvproc's viewer can open.
 
     A selector may be handed over bare (`main(newest)`) or already called
-    (`main(newest())`, `main(named("test1_loc_02_0"))`), and a path or an
-    already-loaded WaveformSet both pass straight through -- so the run
-    block at the bottom reads the same either way.
+    (`main(newest())`, `main(named("MRE_test03_loc_01_0"))`), and a path or an
+    already-loaded Acquisition both pass straight through -- so the run block
+    at the bottom reads the same either way.
+
+    :param source: selector, path, or a loaded Acquisition; None means newest
+    :type source: callable, str, Path, Acquisition or None
+
+    :param save_dir: directory a selector should search
+    :type save_dir: str | Path
+
+    :returns: a path or an Acquisition, never a selector
+    :rtype: Path | Acquisition
     """
     if callable(source):
         return source(save_dir)
@@ -161,189 +200,206 @@ def _resolve_source(source, save_dir=SAVE_DIR):
     return source
 
 
-# ── loading ───────────────────────────────────────────────────────────────────
-def _samp_freq_mhz(f, override=None):
+# ── collapse marker ───────────────────────────────────────────────────────────
+def collapse_markers(acq: Acquisition, window_samples: tuple[int, int]) -> BubbleSet:
+    """Each pulse's CF collapse peak, as the damage fit picks it, for the overlay.
+
+    The viewer's overlay draws a BubbleSet, so each collapse is paired with a
+    negative nucleation record (`is_negative=True`, no sample): the overlay
+    skips a record with no sample, leaving only the collapse line.
+
+    :param acq: the acquisition being displayed, already sliced to its pulses
+    :type acq: Acquisition
+
+    :param window_samples: (start, stop) collapse search window, sample
+        indices into each pulse's trace
+    :type window_samples: tuple[int, int]
+
+    :returns: one pairing per pulse, pls_idx relative to `acq.wfs[0]`
+    :rtype: BubbleSet
     """
-    Sampling rate in MHz for a bulk save, or None if the file doesn't say.
+    col = cf_detect(acq, event_type="collapse", window_samples=window_samples,
+                    max_events_per_pulse=1)
+    bubbles = [BubbleEvent(
+                   nucleation=EventRecord("nucleation", rec.pls_idx,
+                                          loc_id=rec.loc_id, is_negative=True),
+                   collapse=rec, pls_idx=rec.pls_idx, loc_id=rec.loc_id)
+               for rec in col.positives()]
+    return BubbleSet(bubbles=bubbles, provenance=col.provenance,
+                     loc_id=col.loc_id, array_id=col.array_id,
+                     pls_offset=int(acq.pls_offset))
 
-    The writer stores a rate per (pulse, element) in `sf_mhz` when it can,
-    but that dataset is missing from files whose metadata pass fell over,
-    so the attrs are checked too. Rates are recorded in MHz -- anything
-    large enough to be Hz (the acquisition asks for 5e6) is converted, so a
-    file written either way reads back the same.
+
+def _load_marked(target: Any, pulses: tuple[int | None, int | None] | None,
+                 samp_freq_mhz: float | None, window_samples: tuple[int, int],
+                 view_kwargs: dict[str, Any]) -> tuple[Acquisition, BubbleSet]:
+    """Load the pulses to be displayed once, and find their collapse markers.
+
+    The Acquisition is handed to the viewer in place of the path, which shows
+    it as-is, so the markers are computed on exactly the pulses on screen.
+
+    :param target: path or loaded Acquisition, as `_resolve_source` returns
+    :type target: Path | str | Acquisition
+
+    :param pulses: (start, stop) pulse range; None loads every pulse
+    :type pulses: tuple[int | None, int | None] | None
+
+    :param samp_freq_mhz: sampling rate in MHz overriding the file's; None reads it
+    :type samp_freq_mhz: float | None
+
+    :param window_samples: (start, stop) collapse search window in samples
+    :type window_samples: tuple[int, int]
+
+    :param view_kwargs: the extra kwargs bound for rcvproc's `view`
+    :type view_kwargs: dict[str, Any]
+
+    :returns: the loaded acquisition and its markers
+    :rtype: tuple[Acquisition, BubbleSet]
     """
-    if override is not None:
-        return float(override)
+    if view_kwargs.get("bubbles") is not None:
+        raise ValueError("pass either bubbles or collapse_window_samples, not both")
+    if not isinstance(target, Acquisition) and list_sweeps(target):
+        raise ValueError(f"{target} is a sweeps file; the viewer drops the "
+                         "collapse markers when it reloads a sweep")
 
-    raw = None
-    for key in ("sf_mhz", "samp_freq", "sampling_freq", "samp_freq_mhz"):
-        if key in f:
-            raw = np.asarray(f[key][...], dtype=np.float64)
-            break
-        if key in f.attrs:
-            raw = np.asarray(f.attrs[key], dtype=np.float64)
-            break
-    if raw is None:
-        return None
-
-    # per-pulse rates, and idle channels read back as zero; the median of
-    # what actually recorded is the rate the acquisition ran at
-    good = raw[np.isfinite(raw) & (raw > 0)]
-    if good.size == 0:
-        return None
-
-    fs = float(np.median(good))
-    return fs / 1e6 if fs > 1e3 else fs
-
-
-def load_treatment_h5(path, pulses=None, samp_freq=None):
-    """
-    One bulk save as a `WaveformSet` -- the container the viewer takes.
-
-    Only the requested pulse range is read off disk; a 30-pulse-per-location
-    volume treatment still writes files big enough that reading all of one
-    to look at ten pulses is a waste.
-    """
-    import h5py
-
-    from load_data import WaveformSet
-
-    path = Path(path)
-    with h5py.File(path, "r") as f:
-        if "wfs" not in f:
-            raise SystemExit(f"{path} has no 'wfs' dataset "
-                             f"(found: {', '.join(f.keys()) or 'nothing'})")
-
-        dset = f["wfs"]
-        start, stop = _resolve_pulses(pulses, dset.shape[0])
-        wfs = dset[start:stop]
-
-        fs = _samp_freq_mhz(f, samp_freq)
-        attrs = {k: (v.decode() if isinstance(v, bytes) else v)
-                 for k, v in f.attrs.items()}
-
-        n_pls_file = dset.shape[0]
-        meta = {"attrs": attrs}
-        for key, other in f.items():
-            if key == "wfs" or not isinstance(other, h5py.Dataset):
-                continue
-            # per-pulse arrays (acq_timestamps, sf_mhz, reclens) are stored
-            # pulses-first, so they get the same trim as the waveforms;
-            # per-element ones (array_coords, the element mask) come whole
-            per_pulse = other.ndim and other.shape[0] == n_pls_file
-            meta[key] = other[start:stop] if per_pulse else other[...]
-
-    return WaveformSet(wfs=wfs, samp_freq=fs, source=path, loc_id=path.stem,
-                       array=str(attrs.get("array_id", "")), pls_offset=start,
-                       meta=meta)
-
-
-def _resolve_pulses(pulses, n_available):
-    """Normalize a (start, stop) / slice / None pulse selection."""
-    if pulses is None:
-        return 0, n_available
-    start, stop = ((pulses.start, pulses.stop) if isinstance(pulses, slice)
-                   else pulses)
-    start = 0 if start is None else max(0, int(start))
-    stop = n_available if stop is None else min(n_available, int(stop))
-    if stop <= start:
-        raise SystemExit(f"empty pulse range [{start}:{stop}) of {n_available}")
-    return start, stop
+    loader_kwargs = {k: v for k, v in view_kwargs.items() if k not in _VIEW_ONLY_KWARGS}
+    acq = load(target, pulses=pulses, samp_freq_mhz=samp_freq_mhz, **loader_kwargs)
+    return acq, collapse_markers(acq, window_samples)
 
 
 # ── entry points ──────────────────────────────────────────────────────────────
-def main(source=newest, pulses=None, samp_freq=None, mode=TRACES,
-         cmap=CMAPS[0], repo=None, save_dir=SAVE_DIR):
+def main(source: Any = newest, pulses: tuple[int | None, int | None] | None = None,
+         samp_freq_mhz: float | None = None, mode: str = TRACES,
+         cmap: str | None = None,
+         collapse_window_samples: tuple[int, int] | None = None,
+         save_dir: str | Path = SAVE_DIR, **kwargs: Any) -> Any:
+    """Open the viewer in *this* process and block until the window closes.
+
+    From a notebook use `launch` instead -- a Qt event loop inside the kernel
+    blocks the kernel for as long as the window is open.
+
+    :param source: which save to open: a selector from this module (`newest`,
+        `oldest`, `named(...)`), a path, or a loaded Acquisition
+    :type source: callable, str, Path, Acquisition or None
+
+    :param pulses: (start, stop) pulse range; None loads every pulse
+    :type pulses: tuple[int | None, int | None] | None
+
+    :param samp_freq_mhz: sampling rate in MHz, overriding what the file
+        records. None reads it from the file, falling back to a sample-index
+        x axis when the file does not say
+    :type samp_freq_mhz: float | None
+
+    :param mode: initial view, TRACES or WAVEFIELD
+    :type mode: str
+
+    :param cmap: initial wavefield colormap, one of CMAPS; None takes
+        rcvproc's own default
+    :type cmap: str | None
+
+    :param collapse_window_samples: (start, stop) sample window in which to
+        mark each pulse's CF collapse peak; see `collapse_markers`. None
+        draws no marker. Refused for a sweeps file
+    :type collapse_window_samples: tuple[int, int] | None
+
+    :param save_dir: directory a bare selector should search
+    :type save_dir: str | Path
+
+    :param kwargs: forwarded to `rcvproc`'s viewer -- `array_id`, `sweep`,
+        `n_pulse`, `bubbles`
+    :type kwargs: Any
+
+    :returns: whatever rcvproc's `view` returns when the window closes
+    :rtype: Any
     """
-    Open the viewer in *this* process and block until the window closes.
-
-    Parameters
-    ----------
-    source : callable, path or WaveformSet
-        Which save to open: a selector from this module (`newest`,
-        `oldest`, `named("test1_loc_02_0")`), a path, or a loaded set.
-    pulses : (start, stop) or None
-        Pulse range to read; None loads them all.
-    samp_freq : float or None
-        Sampling rate in MHz, overriding whatever the file records. None
-        reads it from the file, falling back to a sample-index x axis.
-    mode : TRACES or WAVEFIELD
-        Initial view; `t` toggles it in the window either way.
-    cmap : str
-        Initial wavefield colormap, one of CMAPS.
-    repo : path or None
-        mechanisticModel checkout holding the viewer.
-
-    From a notebook use `launch` instead -- a Qt event loop inside the
-    kernel blocks the kernel for as long as the window is open.
-    """
-    _add_mech_model_to_path(repo)
-
-    from load_data import WaveformSet
-
-    source = _resolve_source(source, save_dir)
-    ws = (source if isinstance(source, WaveformSet)
-          else load_treatment_h5(source, pulses=pulses, samp_freq=samp_freq))
-
-    print(f"[visualize_wfs] {ws.source}\n[visualize_wfs] {ws!r}")
-    if ws.samp_freq is None:
-        print("[visualize_wfs] no sampling rate in the file; x axis is sample "
-              "index (pass samp_freq=5 for the 5 MHz acquisition)")
-
-    # imported here, not at module scope: `wfs_window` switches matplotlib to
-    # the Qt5Agg backend, which would hijack inline plotting in a notebook
-    # kernel that only wanted `launch`
-    from visualize import wfs_window
-
-    return wfs_window.run(ws, mode=mode, cmap=cmap)
+    target = _resolve_source(source, save_dir)
+    if collapse_window_samples is not None:
+        target, kwargs["bubbles"] = _load_marked(
+            target, pulses, samp_freq_mhz, collapse_window_samples, kwargs)
+    return _rcv_view(target, pulses=pulses, samp_freq_mhz=samp_freq_mhz,
+                     mode=mode, cmap=cmap, **kwargs)
 
 
-def launch(source=newest, pulses=None, samp_freq=None, mode=TRACES,
-           cmap=CMAPS[0], repo=None, save_dir=SAVE_DIR,
-           python=None, check_seconds=3.0):
-    """
-    Spawn the viewer as a separate process and return the Popen handle.
+def launch(source: Any = newest, pulses: tuple[int | None, int | None] | None = None,
+           samp_freq_mhz: float | None = None, mode: str = TRACES,
+           cmap: str | None = None,
+           collapse_window_samples: tuple[int, int] | None = None,
+           save_dir: str | Path = SAVE_DIR, python: str | None = None,
+           **kwargs: Any) -> subprocess.Popen:
+    """Spawn the viewer as a separate process and return the process handle.
 
     Same arguments as `main`, plus the interpreter to run it under. This is
     the notebook entry point: the Qt event loop lives in the child, so the
     kernel stays free and several saves can be open at once. Call
     `.terminate()` on the handle to close that window from the parent.
 
-    The child resolves `source` itself, so a selector can be passed here by
-    name the same as to `main` -- anything else is sent across as a path.
+    A selector is resolved *here*, not in the child, because the child is
+    given a path on its command line. `launch(newest)` therefore opens the
+    newest save as of this call rather than as of the window appearing.
 
-    A window that never appears is almost always Qt missing from that
-    interpreter -- homebrew's python3 has no PyQt5 -- so the child's output
-    is watched for `check_seconds` and reported here rather than lost to a
-    detached process.
+    rcvproc's launcher cannot carry the collapse markers, so with
+    `collapse_window_samples` set the child instead runs this module's `main`
+    and finds them itself; the arguments then reach it as Python literals.
+
+    :param source: which save to open; an Acquisition cannot be passed, as the
+        child receives a command line rather than a live object
+    :type source: callable, str, Path or None
+
+    :param pulses: (start, stop) pulse range; None loads every pulse
+    :type pulses: tuple[int | None, int | None] | None
+
+    :param samp_freq_mhz: sampling rate in MHz, overriding what the file records
+    :type samp_freq_mhz: float | None
+
+    :param mode: initial view, TRACES or WAVEFIELD
+    :type mode: str
+
+    :param cmap: initial wavefield colormap, one of CMAPS; None takes
+        rcvproc's own default
+    :type cmap: str | None
+
+    :param collapse_window_samples: (start, stop) sample window in which to
+        mark each pulse's CF collapse peak; None draws no marker
+    :type collapse_window_samples: tuple[int, int] | None
+
+    :param save_dir: directory a bare selector should search
+    :type save_dir: str | Path
+
+    :param python: interpreter to run the child under; None reuses this one.
+        A window that never appears is almost always Qt missing there
+    :type python: str | None
+
+    :param kwargs: forwarded to `rcvproc`'s launcher -- `array_id`, `sweep`,
+        `n_pulse`, `check_seconds`
+    :type kwargs: Any
+
+    :returns: handle on the viewer process
+    :rtype: subprocess.Popen
     """
-    # selectors are named again in the child rather than resolved here, so a
-    # `launch(newest)` still picks the newest file at the moment it opens
-    src = (f"v.{source.__name__}" if callable(source)
-           and getattr(source, "__module__", None) == __name__
-           else repr(str(_resolve_source(source, save_dir))))
+    target = _resolve_source(source, save_dir)
+    if collapse_window_samples is None:
+        return _rcv_launch(target, pulses=pulses, samp_freq_mhz=samp_freq_mhz,
+                           mode=mode, cmap=cmap, python=python, **kwargs)
 
-    call = (f"import sys; sys.path.insert(0, {str(HERE)!r}); "
-            f"import visualize_wfs as v; "
-            f"v.main({src}, pulses={pulses!r}, samp_freq={samp_freq!r}, "
-            f"mode={mode!r}, cmap={cmap!r}, repo={None if repo is None else str(repo)!r}, "
-            f"save_dir={str(save_dir)!r})")
-
-    proc = subprocess.Popen([python or sys.executable, "-c", call],
+    # the child imports this file by its directory and calls main with literals
+    check_s = kwargs.pop("check_seconds", LAUNCH_CHECK_SECONDS)
+    here = Path(__file__).resolve()
+    call = (f"main({str(target)!r}, pulses={pulses!r}, samp_freq_mhz={samp_freq_mhz!r}, "
+            f"mode={mode!r}, cmap={cmap!r}, "
+            f"collapse_window_samples={tuple(int(s) for s in collapse_window_samples)!r}, "
+            f"**{kwargs!r})")
+    script = (f"import sys; sys.path.insert(0, {str(here.parent)!r}); "
+              f"from {here.stem} import main; {call}")
+    proc = subprocess.Popen([python or sys.executable, "-c", script],
                             stderr=subprocess.PIPE)
 
-    deadline = time.monotonic() + check_seconds
+    # a window that never appears otherwise looks like one still starting up
+    deadline = time.monotonic() + check_s
     while time.monotonic() < deadline:
         if proc.poll() is not None:
-            err = proc.stderr.read().decode(errors="replace").strip()
-            print(f"[visualize_wfs] viewer exited immediately "
-                  f"(rc={proc.returncode})")
-            if err:
-                print(err)
-            print(f"[visualize_wfs] interpreter was: {python or sys.executable}\n"
-                  f"                if Qt can't start there, pass another one, "
-                  f"e.g. launch(..., python='python3.12')")
-            return proc
+            print(f"[visualize_wfs] viewer exited immediately (rc={proc.returncode})")
+            print(proc.stderr.read().decode(errors="replace").strip())
+            break
         time.sleep(0.1)
     return proc
 
@@ -353,9 +409,10 @@ if __name__ == "__main__":
     # list_saves()
 
     main(
-        named("liver_dose_PPL_30_loc_01_0"),                 # newest, oldest, or named("test1_loc_02_0")
-        pulses      = (0,100),     # (start, stop), or None for all of them
-        samp_freq   = None,     # MHz; None reads it out of the file
-        mode        = WAVEFIELD,   # TRACES or WAVEFIELD
-        cmap        = "viridis", # wavefield colormap; see CMAPS
+        named("liver_dose_PPL_5_loc_01_0"),   # newest, oldest, or named("...")
+        pulses                  = (0, 100),       # (start, stop), or None for all of them
+        samp_freq_mhz           = None,           # MHz; None reads it out of the file
+        mode                    = WAVEFIELD,      # TRACES or WAVEFIELD
+        cmap                    = "viridis",      # wavefield colormap; see CMAPS
+        collapse_window_samples = None,           # samples, (start, stop) CF collapse search; None: no marker
     )
