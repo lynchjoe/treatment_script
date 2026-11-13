@@ -1,0 +1,589 @@
+# VPETS in vitro 2026: shared layer (`common/`)
+
+**Revision 2 (modes) is summarised in section 10; read it first if you wrote against the
+first version.**
+
+**Fourth pass: sections 11 (safety model), 12 (checkout steps) and 13 (pig refactor) supersede
+anything earlier that disagrees.**
+
+Interface reference for the people writing the four experiment scripts (exp1 motion regimes,
+exp2 closed loop, exp3 pivot, exp4 speckle comparison) on top of this layer. Nothing here
+has run on hardware; section 7 lists what that means call by call.
+
+```
+vpets_in_vitro_2026/
+  common/            config, geometry, calibration, arm_io, array_io, synthetic, runfile, sync, vpets, session
+  session_calibration.py   taught poses -> calibration.json (read-only robot connection; --dry-run)
+  hw_checkout.py           graduated hardware checks (rotation, speeds, >15 s stream, packets, cold array)
+  tests/                   pytest, hardware-free
+  save_data/<ddMonyy>/     run files (created on first run; gitignored by the repo's *.h5 rule)
+```
+
+Interpreter: `~/.venvs/vpets_in_vitro/bin/python` (3.14, histotripsy + armctl editable). Tests:
+`cd vpets_in_vitro_2026 && ~/.venvs/vpets_in_vitro/bin/python -m pytest` (~25 s, all fakes).
+Experiment scripts live in this folder next to `common/` and import `from common import ...`.
+
+## 1. Mental model
+
+A run is a list of **phases** (normally `reference`, then `test`, same motion). During a
+phase the UR5 streams a precomputed **trajectory** of phantom states at 125 Hz on a worker
+thread, while the main thread runs the array: one **iteration** = an ordered list of
+**events** (pulse kinds), repeated at the PRF; the iterations of a phase are split into
+**segments**, each one `after_loop` loop execution whose waveforms are buffered on the
+boards and fetched when the loop ends. Every RTDE packet is logged (host time, controller
+time, actual and commanded pose). Everything goes into one HDF5 file per run; clocks are
+aligned and scores computed offline from that file only.
+
+Terms: phase (reference/test) > segment (bounded acquisition) > iteration > event (one
+sync command, one receive on all 238 usable elements) > transmit group (one `fireAt`).
+
+## 2. Conventions
+
+- SI everywhere inside (m, s, rad, Hz). Waveforms int16 ADC counts; all waveform
+  arithmetic in int64/float64 (`vpets` casts; never square int16 differences).
+- **Array frame A** = the liverArrayConfig.csv element frame: elements at z < 0 on a
+  0.142 m sphere about the origin, +z = acoustic axis pointing away from the array, A x = the
+  CSV X direction. Its origin is the phantom point at the taught home pose (= focus).
+- **Phantom state (p, R)**: phantom-point position in A and phantom rotation relative to
+  home, in A. A point fixed in the phantom at home position q is at `R @ q + p`. Home = (0, I).
+- Robot poses are installed-TCP poses in the base frame, UR rotation vectors. The
+  TCP -> phantom-point offset is applied in Python only (`Frames`).
+- Time bases: host `time.perf_counter()` (everything is aligned to it), each board's
+  CLOCK_MONOTONIC (raw, per channel), the UR controller `timestamp`.
+- Waveform rows = `ChannelMap.element` (global element numbers, 238 = 260 minus the 22
+  `BadRxDev`). Positions `ChannelMap.xyz_m`. Records are offset by
+  `2 x SyncLagCorr x 10 ns` relative to their own transmit (`ChannelMap.rx_offset_s()`);
+  irrelevant to VPETS, required for any coherent sub-aperture processing (exp4).
+
+## 3. Module reference
+
+Signatures are abbreviated; every function has a full docstring with units and shapes.
+
+### config
+Module-scope constants with units: file locations (`SAVE_DIR`, `CALIBRATION_PATH`,
+`LIVER_CONFIG_CSV`), acoustics (`SOUND_SPEED_M_S`, `F0_HZ`), the pig interrogation pulse
+(`INTERROG_*`), receive window (`RX_START_S = 130e-6`, `RX_DURATION_S = 100e-6`,
+`RX_FS_HZ = 5e6`), TTL (`TRIG_*`), PRFs, power supply (`USE_POWER_SUPPLY = False`,
+`PS_VOLTAGE = PS_CURRENT = None`), board-memory sizing, robot limits, default motions
+(`EXCURSION_M = 0.0225`, `EXCURSION_SPEED_M_S = 0.025`, ...), hard envelope caps, synthetic
+model parameters, `START_LATENCY_S`. Override by passing values; never mutate.
+
+### geometry
+| name | what |
+|---|---|
+| `rotvec_to_R(rv)`, `R_to_rotvec(R)`, `rot_angle(R)`, `axis_angle_R(axis, angle)` | batched rotations (rad) |
+| `pose_to_T(pose)`, `T_to_pose(T)`, `T_inv(T)` | UR pose (..., 6) <-> 4x4 |
+| `rotate_about_point(p, R, Rd, c)` | apply rotation Rd about point c (A) to states |
+| `Frames(R_BA, p_BA, T_TP, home_tcp)`, `.from_calibration(cal)` | frame conversions |
+| `Frames.array_from_tcp(tcp) -> (p, R)`, `.tcp_from_array(p, R) -> tcp`, `.tcp_to_pp(tcp) -> T_BP` | TCP pose(s) <-> phantom state(s) |
+| `Envelope(...)`, `.from_dict`, `.to_dict` | user envelope (calibration.json) |
+| `smooth_ramp(dist, v_max, a_max, dt)` | rest-to-rest 1-D profile, raised-cosine acceleration |
+| `Trajectory(p, R, mark, rate_hz, meta)`, `.t`, `.duration_s`, `.rotvec`, `.end()`, `.then(other)` | phantom states at 125 Hz |
+| `hold(p, R, duration_s)`, `move_linear(p0, R0, p1, v_max, a_max)`, `rotate(p0, R0, axis, angle, center, w_max, alpha_max)` | building blocks |
+| `excursion(axis, dist_m, speed_m_s, accel_m_s2, hold_s, repeats)` | home -> +dist -> home, holds between |
+| `rotation_excursion(axis=(0,0,1), angle_rad, w_max, alpha_max, hold_s, repeats)` | rotation about an axis through the phantom point and back |
+| `staircase(axis, levels_m, hold_s, speed_m_s, accel_m_s2)` | visit offsets in order with holds, return home |
+| `tilted_ellipse(u1, u2, a_m, b_m, period_s, dwell_frac, n_cycles)` | closed loop, dwell at end-exhale (= home), phi = pi(1 - cos pi s) timing |
+| `pivot(axes, angle_rad, w_max, alpha_max, hold_s)` | 0 -> +a -> -a -> 0 about each axis through the phantom point |
+| `approach(p0, R0)` | slow servo move from a measured state to home |
+| `validate_trajectory(tr, frames, env, limits, current_tcp=None)` | raise `EnvelopeError` before anything is sent |
+| `RuntimeFence(frames, env).check_target(tcp)`, `.check_measured(tcp, commanded_tcp)` | runtime guard, raises `FenceViolation` |
+
+```python
+from common import geometry as G
+tr = G.excursion((0, 0, 1), dist_m=0.0225, speed_m_s=0.025, hold_s=2.0, repeats=3)   # along the acoustic axis
+tr2 = G.hold(*tr.end(), 1.0).then(G.staircase((1, 0, 0)))                            # pieces must be continuous
+G.validate_trajectory(tr, frames, env, arm_io.default_limits())
+```
+`validate_trajectory` checks: finite; at rest at both ends; |p . e_k| per axis, |p|,
+rotation angle; phantom-point speed, angular speed, acceleration, angular acceleration;
+installed-TCP distance from home; TCP per-step translation/rotation <= ServoGuard limits /
+1.5; first pose vs the measured pose within the ServoLimits first step. The fence checks
+every target and the newest measured packet before every setpoint (measured poses get
+`fence_margin_*` of slack and must stay within `max_tracking_error_m` of the setpoint in
+effect). It is the only guard on motion: armctl has none and the sukesChip envelope hook
+does not see armctl calls.
+
+### calibration
+| name | what |
+|---|---|
+| `load(path, *, allow_dry_run=False) -> dict` | read + validate; refuses missing/invalid files and dry-run files for real hardware |
+| `validate(cal)` | schema, R_BA proper rotation, origin and axes recomputed from the taught poses, envelope within hard caps |
+| `build(robot_host, tcp_to_pp_m, taught, envelope, ...) -> dict`, `save(cal, path, overwrite=False)` | used by session_calibration.py |
+| `axes_from_taught(home, axial, lateral, T_TP) -> (R_BA, origin)` | z from the axial jog, x from the lateral jog made orthogonal |
+| `frames(cal)`, `envelope(cal)`, `default_envelope()`, `fake_calibration()` | helpers |
+
+Schema is in the module docstring (`R_BA` columns = A axes in base; `dry_run` flag).
+
+### arm_io
+| name | what |
+|---|---|
+| `open_arm(host, *, read_only=False, fake_kwargs=None)` | context manager: UR via `connect_arm("ur", host=...)`, or `FakeURArm` when host is None |
+| `preflight(arm) -> dict` | slider 100 %, safety NORMAL, program PLAYING, else `PreflightError` |
+| `default_limits()`, `servo_params()` | ServoLimits (0.05 m/s, 10 deg/s, first step 1 mm / 0.5 deg), URServoParams(0.1, 300) |
+| `SetpointBox` | last written setpoint (stream thread -> logger thread) |
+| `PoseLogger(arm, setpoints).start()`, `.latest()`, `.log()`, `.stop() -> PoseLog` | every RTDE packet: host stamp, controller timestamp, seq, actual, commanded, qd (same packet) |
+| `PoseLog(host_t, ctrl_t, seq, actual, commanded, qd)` | arrays, (n,) / (n, 6) |
+| `packet_report(log)`, `tracking_report(log, frames)` | dropped/missed packets; lag and tracking error |
+| `stream_trajectory(arm, tcp_poses, *, fence, plog, setpoints, stop_event, limits=None) -> StreamResult` | mirrors `RobotArm.stream_poses` + stop_event + fence + non-raising settle |
+| `ArmWorker(tcp_poses=..., arm=..., fence=..., plog=..., setpoints=..., limits=...)`, `.start()`, `.started`, `.stop_event`, `.join()` | stream on a daemon thread, exception re-raised on join |
+| `FakeURArm(home_tcp, lag_s=0.115, noise_m, skew_ppm=30, drop_prob=0, ...)`, `.inject_offset_m`, `.teleport(tcp)` | 125 Hz packets into armctl's own `_StateBuffer`, pure-delay tracking |
+
+```python
+with arm_io.open_arm(None) as arm:            # None = fake; "192.168.1.12" = the UR
+    sp = arm_io.SetpointBox(); plog = arm_io.PoseLogger(arm, sp).start()
+    w = arm_io.ArmWorker(tcp_poses=frames.tcp_from_array(tr.p, tr.R), arm=arm, plog=plog, setpoints=sp,
+                         fence=G.RuntimeFence(frames, env), limits=arm_io.default_limits()).start()
+    res = w.join(tr.duration_s + 10); log = plog.stop()
+```
+
+### array_io
+| name | what |
+|---|---|
+| `load_element_table()`, `load_channel_map(max_channels=None) -> ChannelMap` | geometry, boards, BadRx/BadTx, SyncLagCorr from liverArrayConfig.csv |
+| `ChannelMap(element, xyz_m, board, sync_lag)`, `.rx_offset_s()` | stored rows |
+| `TxGroup(elements, at_s, ct_s, focus_m=None, delays_s=None)` | one `fireAt` |
+| `EventSpec(name, tx, rx_start_s, rx_duration_s, fs_hz, gain_db, trigger, trigger_at_s, realtime_marker, rx_apply_user_ac)`, `.n_samples`, `.validate()` | one pulse kind = one sync command |
+| `interrogation_event(...)` | the current pig pulse (8 interleaved groups, every 8th element, own focus, 0-1.21 us apart, ct 0.4 us, 6 dB) + TTL |
+| `iteration_layout(events, prf_hz) -> durations` | command durations so an iteration lasts 1/PRF |
+| `segment_plan(events, n_iter_total, n_ch) -> (n_per, n_seg)` | bounded by board memory and host RAM |
+| `build_program(t, name, events, prf_hz, n_iter)` | the only code that emits array commands |
+| `TransducerSource(channels, use_power_supply=False, ps_voltage=None, ps_current=None)` | real array: `.connect()`, `.prepare(name, events, prf, n_iter)`, `.run_segment(name, poll) -> SegmentData`, `.abort()`, `.close()` |
+| `SyntheticSource(channels, pose_at=None, realtime=True, seed=0, model=None)` | same interface; records from `synthetic` at the logged phantom state |
+| `SegmentData` | `wfs[event] (n_iter, n_ch, n_samples) int16`, `board_t (n_pulses, n_ch)`, host anchors, pages, extra |
+
+Segment sizing: per-channel partition = `MAX_RECV_MEM_ALLOCD / MAX_RX_DEVICES_PER_BOARD`
+= 512 MiB / 8 = 64 MiB (client/defined_vals_and_macros.h:194, 323;
+update_subsystem_default_settings_vals.h:1350-1356); the buffer counts as full within
+`MAX_RECLEN x 2` = 64 KiB of the end (rcv_funcs.h:245-247); each record costs
+`2 x n_samples + 36` B (preamble, structures.py:1480-1508). The liver client (ab200049,
+2026-10-29) predates the 2026-11-10 fix for the hang when the buffer fills inside a loop,
+so a segment uses at most `BOARD_FILL_FRACTION = 0.5` of the partition: 32,000
+iterations of the 500-sample interrogation event. Since revision 2 the session streams raw
+records to disk, so only the board fill binds; the host-RAM limit
+(`MAX_SEGMENT_HOST_BYTES`) applies only to in-memory segments (`segment_plan(...,
+host_limit=True)`). The fill fraction is a conservative choice of mine, not a measured limit.
+
+### synthetic
+`SyntheticModel(ch_xyz, ch_sync_lag, tx_xyz, tx_ok, scatterers=None, fixed=None, seed=0,
+apply_sync_lag=True, scale_event=None, n_scatterers=20000, active_radius_m=0.04, ...)`;
+`.render(event, p (n,3), R (n,3,3), rng=None, noise=True) -> (n, n_ch, n_samples) int16`;
+`.positions(p, R)`; `.tx_field(event, x)`. Any `EventSpec` renders (transmit subset, focus or
+unsteered, extra delays, ct, own receive window and fs). Model and approximations in the
+module docstring. Speed (revision 2 default, with the dense focal core): ~66 ms per pulse at
+238 channels x 500 samples (~2.1 k active scatterers), i.e. ~130 s for 2000 pulses (was ~46-52 ms
+without the core); use `max_channels` / fewer scatterers in tests.
+
+### runfile
+`RunWriter(path, *, experiment, params, calibration, channels, devices)` (refuses an existing
+path), `.begin_phase(...)`, `.add_segment(phase, seg)`, `.end_phase(phase, stream_result, **attrs)`,
+`.write_arm_log(log, frames, report)`, `.close(aborted, reason)`; `new_run_path(experiment, tag)`;
+`git_info(repo)`; `versions()`. Reader: `RunFile(path)` (context manager) with `.params`,
+`.devices`, `.git`, `.calibration`, `.channels`, `.phase_names`, `.phase(name) -> PhaseView`,
+`.arm_log() -> dict`; `PhaseView.wfs(event, sel)`, `.wfs_dataset(event)` (lazy),
+`.events`, `.event_names`, `.event_index`, `.iteration`, `.segment`, `.board_t`, `.marks`,
+`.pulse_indices(event)`, `.table("segments"|"pages"|"extra"|"trajectory")`, `.reference_phase`.
+
+```python
+with runfile.RunFile(path) as rf:
+    test = rf.phase("test"); w = test.wfs("interrogation")          # (n, 238, 500) int16
+    ref = vpets.make_reference(rf.phase(test.reference_phase).wfs("interrogation"))
+```
+
+### sync
+`fit_board_clocks(board_t, board) -> {ref_board, fits, ref_t, spread_s}`;
+`fit_array_to_host(ref_t, first_pulse, host_t_before, host_t_after, start_latency_s) -> LinearFit`;
+`fit_controller_to_host(ctrl_t, host_t) -> LinearFit` (lower envelope);
+`lower_envelope(x, y, window)`, `least_squares(x, y)`; `interp_pose(tq, t, p, rotvec)`;
+`align_phase(run, phase, start_latency_s=None, result_latency_s=None) -> Aligned` (None = the
+latencies stored in the run file) with `.pulse_host_t`,
+`.p_m`, `.R` (logged phantom state at each pulse), `.arm_host_t`, `.report` (fit summaries,
+residuals in ms), `.for_event(k)`.
+
+```python
+al = sync.align_phase(rf, "test")
+truth = vpets.truth_moved(*al.for_event(0)[1:], tol_m=0.25e-3, tol_rad=np.deg2rad(0.1))
+```
+Accuracy: board-to-board and controller-to-host are fitted from thousands of points
+(synthetic: < 1 ms end to end). Array-to-host rests on `START_LATENCY_S`, which is
+unmeasured (open question 1).
+
+### vpets
+`sq_distance(wfs, ref) -> (n,)` (int64); `distance_matrix(wfs)` (exact via float64 Gram);
+`medoid(wfs)`; `upper_cluster_threshold(d, k)`; `Reference` (`.wf`, `.index`, `.set_idx`,
+`.d_set`, `.threshold(k)`); `make_reference(wfs, set_idx=None)`; `make_references(wfs, groups)`;
+`scores(wfs, refs) -> (n, n_refs)`; `classify(scores, refs, k) -> (n, n_refs) bool`
+(matches reference j); `confusion(pred_moved, truth_moved)`; `sweep_k(scores, refs, ks, truth)`;
+`threshold_at_specificity(score, truth, spec)`; `metrics_at_specificity(score, truth, spec)`;
+`truth_moved(p_m, R, tol_m, tol_rad, p_ref=None, R_ref=None)`. "Moved" is the positive class.
+The reference/threshold arithmetic reproduces resp_gating_host.py:169-205 (tested against a
+verbatim re-implementation).
+
+### session
+`PhaseSpec(name, role, trajectory, events, prf_hz, reference_phase="")`;
+`Devices(arm_host=None, real_array=False, use_power_supply=False, ps_voltage=None, ps_current=None, n_channels=None, seed=0)`;
+`add_device_args(parser)`, `devices_from_args(args)` (supply needs `--array`, V, A and a typed `ENABLE`);
+`run(experiment, phases, devices, calibration_path, out_path=None, params=None) -> path`;
+`plan(phases, n_ch)`; `pose_provider(plog, frames)`; `SigintGuard`.
+
+`run` refuses before touching any device when the calibration is missing/invalid, is a
+dry-run file with a real arm, or names another robot host; when a phase does not start and
+end at home; when any trajectory fails `validate_trajectory`. Then: connect array, upload all
+loops, connect arm, preflight, start logger, servo slowly to home if within 5 mm / 2 deg
+(else refuse), and for each phase: re-validate against the measured pose, prompt (real arm),
+start the stream, run the segments back to back, write each, wait for the stream. Ctrl-C:
+stream stopped, array execution ended, file closed with `aborted = True`.
+
+## 4. Writing an experiment script
+
+```python
+"""exp1: motion regimes. Plain driver script; constants at the top."""
+import argparse
+import numpy as np
+from common import array_io, config as C, geometry as G, session
+
+PRF_HZ     = C.PRF_FAST_HZ                    # Hz
+DIST_M     = C.EXCURSION_M                    # m
+AXIS_A     = (0, 0, 1)                        # acoustic axis
+
+def main():
+    ap = argparse.ArgumentParser(); session.add_device_args(ap); args = ap.parse_args()
+    ev = array_io.interrogation_event()
+    tr = G.excursion(AXIS_A, dist_m=DIST_M, repeats=C.N_REPEATS)
+    phases = [session.PhaseSpec("reference", "reference", G.excursion(AXIS_A, dist_m=DIST_M, repeats=C.REF_CYCLES), [ev], PRF_HZ),
+              session.PhaseSpec("test", "test", tr, [ev], PRF_HZ, reference_phase="reference")]
+    print(session.run("exp1_axial", phases, session.devices_from_args(args), args.calibration, args.out))
+
+if __name__ == "__main__":
+    main()
+```
+Dry run (fake arm, synthetic array, nothing physical):
+```
+~/.venvs/vpets_in_vitro/bin/python session_calibration.py --dry-run --yes --offset-mm 0 0 200 --out /tmp/cal_dry.json
+~/.venvs/vpets_in_vitro/bin/python exp1.py --calibration /tmp/cal_dry.json --channels 32
+```
+Real: `--robot-host <ip>` (needs a real calibration for that host) and/or `--array`
+(cold); add `--power-supply --ps-voltage V --ps-current A` only with Joseph's permission for
+that run. The fake arm runs in wall time, so a dry run lasts as long as the motion.
+
+## 5. Defining a new pulse kind (exp4)
+
+No edit to `common/` is needed: build an `EventSpec` and put it in the phase's event list.
+Every event receives on all usable elements; its records land in `wfs/<name>`.
+
+```python
+from common.array_io import EventSpec, TxGroup, load_element_table
+el = load_element_table()
+sub = np.flatnonzero(np.linalg.norm(el["xyz_m"][:, :2] - [0.05, 0.0], axis=1) < 0.02)   # a sub-aperture
+speckle0 = EventSpec("speckle_0",
+                     (TxGroup(tuple(sub), at_s=0.0, ct_s=0.3e-6, focus_m=(0.0, 0.0, 0.0)),),   # or focus_m=None,
+                     rx_start_s=170e-6, rx_duration_s=50e-6, fs_hz=5e6, gain_db=6.0)          #    delays_s=(...)
+events = [array_io.interrogation_event(), speckle0]       # one iteration; durations from iteration_layout
+```
+- `focus_m` -> `fireAt(loc=..mm)`; `None` -> `fireAt(memidx=0)` (zero phase delay);
+  `delays_s` -> `setAberrationCorrectionDelays` for those elements (untested), with
+  `dont_apply_user_ac=True` unless `rx_apply_user_ac`. Groups in one event must not overlap.
+- `iteration_layout` raises if the events do not fit in 1/PRF; the boards add ~90 us per
+  receiving command (intercommand-budget-retune finding), visible in the board stamps.
+- `segment_plan` accounts for every event's record size.
+- The synthetic model renders the event as defined; check timing against the focal echo
+  (~2 x 0.142 m / 1482 m/s = 192 us after the fire).
+
+## 6. Run-file schema
+
+See `common/runfile.py` docstring (authoritative). Root attrs: schema, experiment, git
+commits + dirty flags of sukesChip / armctl / treatment_script, package versions, params,
+devices, array_info, aborted. Groups: `/calibration` (JSON as used), `/channels`,
+`/phases/<name>/{wfs/<event>, event_index, iteration, segment, board_t, segments/, pages/,
+marks, extra/, trajectory/}`, `/arm_log/{host_t, ctrl_t, seq, actual_tcp, commanded_tcp, qd,
+p_m, rotvec}`. Pulses are in firing order; `wfs/<event>` row i is iteration i. The reference
+set of a test phase is the phase named in its `reference_phase` attribute. Raw values only;
+`sync` derives the time base.
+
+## 7. Calls this layer depends on that have NOT run on hardware
+
+Array (sukesChip, liver): the whole `TransducerSource` path has never run anywhere; it
+mirrors BENCH:96-113 and TF:121-136. Specifically untested here or upstream:
+- `after_loop` with several acquiring sync commands per iteration (pulse order assumed
+  iteration-major; `_assemble` checks each record's length against its event and logs a
+  mismatch) and with records of different lengths in one loop.
+- `fireAt(memidx=0)` on liver (presence-only flag); `setAberrationCorrectionDelays` + 
+  `beginDataAcq(dont_apply_user_ac=True)`; `transfer_data=["now", "after_loop"]` (realtime marker).
+- `setTrig` physical edge (instruction list verified, never scoped; triggers finding).
+- Paged bulk transfer on liver (verified on ICH only); `onBulkSave` overridden to a no-op.
+- `endCurrentExecutionAndGenerateCommandCompletionEvent` as the abort path (used by the
+  robot-arm-control bridge; not by the pig scripts).
+- `executeCommand(return_now=1)` + `pumpEvents` loop with an after_loop program (the bridge
+  ran it with realtime programs).
+
+Arm (armctl, UR5 CB3): servo rotation (never run), speeds above ~20 mm/s, streams longer
+than ~15 s (hw_checkout.py covers these three); read-only connect while jogging
+(session_calibration.py); `arm._states` private buffer reads from a second thread; stop
+from the main thread during a worker stream; behaviour of the controller timestamp vs
+host receipt (fit assumed linear).
+
+## 8. Deviations, workarounds, library problems
+
+- Commanded pose per packet = the setpoint this process last wrote before the packet's
+  host receipt; the controller's own `target_TCP_pose` is not in armctl's RTDE recipe.
+- `stream_poses` is not used: its base-class `settle()` raises MotionError on good streams
+  (1e-3 rad/s below qd noise) and it has no stop_event. `arm_io.stream_trajectory` mirrors
+  it (core/base.py:147-172) with a warning-only settle (5e-3 rad/s, 8 packets).
+- armctl has no public per-packet (state, stamp) read: the logger reads `arm._states`
+  under its condition variable. A public `wait_state()` in armctl would remove this.
+- The default after_loop `onBulkSave` writes `outdata<N>.npz` next to `sys.argv[0]`;
+  the recorder overrides it to a no-op and copies each page in `onData`.
+- sukesChip's ctypes structures emit `_pack_` DeprecationWarnings on Python 3.14
+  (filtered in pytest.ini). treatment_script/CLAUDE.md 5 names `/usr/local/bin/python3.12`;
+  that interpreter has no armctl, so this folder uses the venv (decisions).
+- `phase` (reference/test) vs `segment` (bounded acquisition): the brief used "segment"
+  for both; this layer separates them.
+
+Deltas from `scout_array.md` (claude-docs now at a9a41a6, 2026-11-11): liver runs
+tx-subcmds gateware FW_20261027 + client ab200049 since 2026-10-29 (`subFireAt`
+available; scout said unconfirmed); receive records carry the 2 x SyncLagCorr offset
+(2026-11-04); after_loop buffer-full flush hang (fix 2026-11-10, bench only, not on liver);
+background transfer has now run on the 46-board ICH array (not liver); realtime
+full-waveform rates on liver rose to 133-183 Hz at ~700 samples after the 2026-10-20
+credit-chain fixes, from a LINUX host (the ~20 Hz figure was macOS, 2026-10-09);
+element 17 (board 7) shows no transmit transient and is not masked (it is in the
+238 stored channels).
+
+## 9. Open questions
+
+1. (Revision 2: hw_checkout.py "latency" now estimates it from data; still unmeasured on hardware.)
+   Array-to-host time: `START_LATENCY_S` (executeCommand -> first fire) is unmeasured, so
+   pulse times on the robot clock are only as good as that guess (likely several ms). Fix
+   with the one-time TTL validation (TTL into something on the host clock), or use the
+   untested `realtime_marker` events, or switch to realtime transfer now that liver ran
+   ~150 Hz realtime from Linux. Which?
+2. Transfer gaps: each segment ends with a bulk transfer at ~37 MB/s (~13 s for 20 s of
+   100 Hz data) during which nothing fires; multi-segment phases have gaps. Keep phases to
+   one segment, try `beginBgDataTransfer` (ran on ICH, not liver), or go realtime?
+3. Rotation excursion defaults (`ROT_EXCURSION_RAD`, `ROT_SPEED_RAD_S`) are placeholders;
+   "2.25 cm at 25 mm/s" does not translate to a rotation.
+4. Which physical direction is the liverArrayConfig.csv +X axis in the tank? The lateral
+   taught jog must follow it, or exp4's element geometry is mirrored/rotated.
+5. TCP -> phantom-point offset: entered from a mechanical measurement. A pivot (4-point)
+   calibration could be added if the mount is hard to measure.
+6. Staircase semantics: cumulative levels visited in order (current) or each step from home
+   and back?
+7. Element 17: exclude from stored channels? Is the 50 % board-fill margin acceptable, or
+   is the liver client getting the 2026-11-10 flush fix?
+8. Logger misses: heavy main-thread work (page copies, HDF5 writes, synthetic rendering)
+   can make the logger miss a packet (reported in `packet_report`, ~<1 % in tests); and in
+   the extreme could starve the armctl heartbeat. Acceptable, or move writing to a
+   separate process?
+
+## 10. Revision 2: acquisition modes (decisions "REVISION 2")
+
+Each motion is run twice along the identical commanded path: once LIVE (the method as used
+in vivo: interrogation pulse only, the boards return norms) and once RAW (every waveform of
+the interrogation and speckle events, streamed to disk).
+
+### Modes in the layer
+- `config`: `MODES`, `MODE_LIVE`, `MODE_RAW`, `LIVE_PRFS_HZ = (100, 10)`,
+  `RAW_FAST_HZ = 50` (lower it if the hardware cannot keep up), `RAW_PRFS_HZ = (RAW_FAST_HZ, 10)`,
+  `LIVE_REF_RULE = "medoid"` ("home_medoid" alternative, `LIVE_HOME_TOL_M/_RAD`),
+  `LIVE_REF_MAX_PULSES`, `RESULT_LATENCY_S`, `TX_DEAD_ELEMENTS`, `RAW_PAGE_BYTES_CH`.
+- `events.event_list(prf_hz, mode, speckle=None)`: live -> `[interrogation]`; raw -> interrogation
+  + `speckle_events.build(prf_hz)`. `events.rates(mode)`. `full_event_list` unchanged.
+- `session.PhaseSpec(..., mode="raw"|"live")`. A live phase with role "reference" runs
+  `array_io.build_live_reference_program` (TF:116-152): a loop of reference pulses buffered and
+  fetched (saved like any raw phase), then one realtime pulse whose `host_data_ops` makes the
+  host choose the reference (`session.reference_chooser`: rule from `Devices.live_ref_rule`,
+  medoid by blockwise int-exact Gram, logged pose estimated and always recorded) and load it
+  with `setLongtermRefWf(0, index, reclen)` + the manual resume (RGH:152-167, 201-202). A live
+  "test" phase runs `build_live_test_program` (TF:216-243 without the gate): ch op 6 + board op 0,
+  `return_data_type="ch_vals,board_val"`, `host_data_ops`, `transfer_data="now"`, no
+  waveforms; `onDataProcRes` stamps each result's arrival (perf_counter). A live test's
+  `reference_phase` must be the most recent live reference phase (the boards hold one).
+  `after_loop` + `host_data_ops` (refused by the backend) and the multi-reference board ops
+  are not used.
+- Synthetic: the same kinds; live results come from `array_io.board_norms` (exact int64 per
+  channel cast to float32 at f[RXRegIdx], float32 board sum at f[8], as the client does) on
+  rendered records that are not stored; results "arrive" `SYN_RESULT_LATENCY_S` after the fire.
+  Tests show the live score equals `vpets.sq_distance` on the same pulses to float32 rounding.
+- Raw mode: `session.run` passes `RunWriter.pulse_sink(phase, events)` to `run_segment`;
+  each fetched page (real: per WRITE_CHUNK_PULSES block inside onData; synthetic: per rendered
+  block) is written straight into the HDF5 file. The real source sets
+  `HISTO_BULK_PAGE_BYTES = RAW_PAGE_BYTES_CH` (4 MiB/channel) so the SDK's own page copy stays
+  ~1 GB on this 18 GB host (default page ~16 MB/channel -> ~4 GB copies).
+
+### Run-file additions (schema /2; /1 files still read)
+Root `timing` (assumed `start_latency_s`, `result_latency_s`; synthetic also the true values).
+Per phase `mode`, `trajectory_sha256`. Live test phases: `live/{host_t, pls_n, board_vals
+(n, n_boards, 10) float32, ch_vals (n, n_ch) float32, score (n,) float64}`, no `wfs`.
+Live reference phases: their waveforms as usual plus `live_reference/{wf, set_idx, d_set}` and
+attrs `index, rule, n_set, subsampled, n_candidates, p_m, rotvec`. Reader: `PhaseView.mode`,
+`.trajectory_hash`, `.live`, `.live_reference`; `RunFile.timing`.
+
+### Pairing runs
+`runfile.paired_tag(motion_id, mode, prf_hz)`, `paired_run_path(experiment, motion_id, mode, prf_hz)`
+(e.g. `exp1_axial_r1_live_100hz_101502.h5`), `parse_paired_name(path, experiment=None)`,
+`check_pair(path_a, path_b)` (phase-by-phase `trajectory_sha256` comparison, modes);
+`geometry.trajectory_hash(tr)`. The analysis must still compare the two LOGGED paths.
+
+### Scoring helpers
+`vpets.make_reference(wfs, set_idx=None, candidates=None, max_n=REF_MAX_PULSES)` is now blockwise
+over channels (`CH_BLOCK`), reads h5py datasets, subsamples evenly above `max_n`, and with
+`candidates` restricts the reference to them ("home_medoid"). `home_candidates(p, R, tol_m,
+tol_rad)`, `reference_pose(ref, p, R)`, `choose_reference(wfs, rule, p, R, ...)`,
+`reference_from_live(phase.live_reference)` (a `Reference` whose `d_set` is the host-computed
+reference-phase distances, so `classify`/`sweep_k` apply to `live["score"][:, None]`), and
+`sweep_k_scores(score, d_set, ks, truth)`. `Reference` gained `rule`, `n_candidates` (defaulted).
+
+### Timing
+`sync.align_phase` reads the assumed latencies from the file (`file_timing`). Raw phases: board
+clocks -> reference board -> host through ALL raw phases' segment anchors of the run
+(`fit_run_array_to_host`); the skew is fitted when the anchors span >= 5 s, else slope 1 with
+`LinearFit.bound_s` = 100 ppm x span (reported as `bound_ms`). Live test phases: per-pulse
+host arrival minus `result_latency_s` (real per-pulse host times). `sync.estimate_time_offset(
+pulse_t, score, arm_t, p, R)` recovers the remaining offset from the data (correlation of the
+score with a saturating model of the logged motion; jackknife std); on synthetic runs with a
+25 ms true latency and 0 assumed it returns 23.5 +/- 2.7 ms. hw_checkout.py "latency" uses it.
+
+### Other changes
+- `session.run` creates the output folder, refuses an existing file and opens the run file
+  (marked aborted until the end) BEFORE any device connects.
+- Synthetic: pulses are rendered at their actual fire time (command offset + first group's
+  `at_s`); default phantom adds a dense core (`SYN_CORE_PER_CM3 = 20` within 20 mm of the focus,
+  ~25 per cm^3 there); `Devices.channel_set="rim"` / `--channel-set rim` keeps all 56 rim-cluster
+  elements (`array_io.rim_cluster_elements`, same rule as speckle_events) before filling evenly;
+  `Devices.elements` / `load_channel_map(elements=...)` takes an explicit list.
+- Synthetic focal speckle (third pass): `SYN_FOCAL_PER_CM3 = 1500` within `SYN_FOCAL_RADIUS_M = 4 mm`
+  of the focus (~400 scatterers, ~4 per 2.5 mm^3 focal resolution cell at 750 kHz; rationale in
+  config). Under a 0.5 deg pivot the receive-focused focal signal of a full-aperture event changes
+  0.036 vs 0.61 / 0.60 for the pre/post-focal records (0.53 / 0.50 / 0.53 for a 0.1 mm translation);
+  render 66 -> 75-78 ms per pulse at 238 ch x 500 samples. `--channel-set rim` with `--channels`
+  below 56 is refused by `devices_from_args`.
+- Calibration optional keys `phantom_sound_speed_m_s`, `speckle_t_sys_s`, `tx_dead_elements`
+  (default (17,)); `calibration.tx_dead(cal)`, `ChannelMap.tx_dead`, `ChannelMap.reg_idx`. The
+  synthetic source does not transmit from dead elements.
+- `Devices.start_latency_s` (assumed, written to the file), `syn_start_latency_s` (true,
+  synthetic); flags `--channel-set`, `--assumed-start-latency`, `--live-ref-rule`.
+- Fake arm: noise-free joint-speed proxy (it settles); a missed settle on the fake logs at debug.
+- hw_checkout.py: steps `reverb`, `live_check`, `latency`; `--power-supply --ps-voltage
+  --ps-current` with a typed ENABLE for the array steps.
+
+### Segment length and transfer per mode (estimates: 37 MB/s bulk, 50 % board fill)
+| mode, PRF | events | iterations per segment | acquisition | wire bytes | transfer | duty |
+|---|---|---|---|---|---|---|
+| raw 50 Hz | 10 | 3,916 | 78 s | 8.7 GB | ~236 s | 25 % |
+| raw 10 Hz | 14 | 2,816 | 282 s | 8.7 GB | ~236 s | 54 % |
+| live reference | 1 | up to 32,356 | (reference only) | | | |
+| live test | 1 | unbounded (numbers only) | | | | |
+A raw phase longer than one segment has transfer gaps of minutes; keep raw phases to one
+segment or lower `BOARD_FILL_FRACTION` x duration. Disk at an assumed 400 MB/s: ~19 s per segment.
+
+### What experiment authors must change
+Nothing breaks: all 110 previous tests and tests/test_exp1..4 pass unchanged. To use the modes:
+build each motion twice with `PhaseSpec(..., mode=...)` and `events.event_list(prf, mode)` at
+`events.rates(mode)`, name the runs with `runfile.paired_run_path`, and in analyses read
+`phase.mode` / `phase.live` / `phase.live_reference`. Optional clean-ups: drop the private
+Gram-by-blocks copy (exp1) and REF_MAX_BYTES subsampling (exp3) in favour of
+`vpets.make_reference(..., max_n=)`; drop the explicit `C.SYN_START_LATENCY_S if synthetic else
+C.START_LATENCY_S` (align_phase now reads the file); exp4 can take dead elements from
+`calibration.tx_dead(rf.calibration)` / `ChannelMap.tx_dead` and use `--channel-set rim`.
+Numbers in dry runs change because the default synthetic phantom is denser and pulses are
+rendered at their fire time.
+
+### Not verifiable without hardware (additions)
+The whole live path: `host_data_ops` dispatch of the identify pulse in onData, `setLongtermRefWf`
++ manual resume from our callback, `onDataProcRes` per pulse at 100 Hz on this Mac, the
+RXRegIdx -> f[] slot mapping (hw_checkout live_check verifies it), `"raw_wf,ch_vals,board_val"`
+(live_check only); the board buffer still holding the reference loop when the reference is
+loaded (the pig relies on it); `HISTO_BULK_PAGE_BYTES` paging on liver; HDF5 write speed while
+pages arrive; the result latency (`RESULT_LATENCY_S` = 2 ms, from a Linux-host finding).
+
+## 11. Safety model (fourth pass; read before any hardware run)
+
+**What must be typed, and when** (anything else, Enter, `n`, EOF aborts; nothing moves or fires):
+| prompt | word | when |
+|---|---|---|
+| calibration summary (date/age, robot, mount, tool offset, home pose, envelope, clearance) | `confirm` | every invocation with a real arm, before any device connects |
+| approach home (only if 0.2-5 mm / <2 deg away) | `go` | before the slow servo approach |
+| each phase / each checkout motion | `go` | before that motion; the arm is at home |
+| HV output | `ENABLE` | once per run (per hw_checkout invocation), just before the first HV acquisition |
+| guided axis check moves / save calibration | `go` / `write` | session_calibration.py |
+
+**Refusals before any device:** calibration missing, invalid, a dry-run file with a real arm, another
+robot host, not from today (`CAL_MAX_AGE_DAYS = 0`; `--allow-old-calibration` overrides, the
+summary is still confirmed), axes not confirmed by the guided move (`axes_confirmed`); envelope
+fields outside the hard caps (config `HARD_MAX_*`: excursion 50 mm, rotation 15 deg, speed 50 mm/s,
+15 deg/s, accel 0.5 m/s^2, 90 deg/s^2, TCP 100 mm, fence margin 5 mm / 2 deg, tracking error 10 mm,
+clearance 5-200 mm: rejected, never clamped); a trajectory outside the envelope (incl. clearance:
+the phantom point never goes below z = -(clearance - 5 mm)) or ServoLimits; ct >= 2 us without
+`--allow-high-ct`, ct >= 3 us always; an existing output file; a second real-device run in the
+same process (one run per invocation; loops only with fakes). `--calibration` has no default.
+
+**When HV is live:** `TransducerSource.connect` connects the supply and sets V and I with the
+output OFF. `session.run` turns the output ON (`hv_on`) only after every check and prompt, with
+the arm at home, immediately before the phase's first segment (the arm stream starts right after),
+and OFF (`hv_off`) as soon as the last segment of that phase (including its bulk transfer) has
+returned; again in every `finally`, before any file writing. hw_checkout does the same around
+each acquisition. The sukesChip atexit / Ctrl-C handler also disables it.
+
+**Ctrl-C:** the first press stops the stream, ends the array execution, turns HV off and raises
+`session.RunAborted` (a KeyboardInterrupt carrying the partial file) after cleanup, so a caller's
+loop cannot start the next run. A second press stops the arm and HV directly and hands over to
+the Transducer's own handler.
+
+**What the fence catches:** every commanded target and the newest measured packet against the
+envelope (+ margins), the tracking error, the clearance; a measured packet older than
+`POSE_STALE_S` (150 ms) or a dead pose logger stops the stream. ServoGuard step limits.
+
+**What it cannot catch (the operator must check by eye):** a calibration that is wrong but
+self-consistent: a reversed axis (guarded by the guided axis check), a wrong tool offset (the
+"fixed" phantom point swings ~2 L sin(theta/2); run `hw_checkout --steps pivot_offset`, and watch
+the first pivot), a wrong clearance value, obstacles, the phantom corners (the fence watches the
+phantom POINT only), cables, water level, and anything that changed since calibration.
+
+## 12. Checkout steps (`hw_checkout.py --steps <name>`; JSON in `checkout/<ddMonyy>/`)
+
+| step | flags | measures (reported number) | sets |
+|---|---|---|---|
+| arm_packets | `--robot-host H --hardware --calibration F` | RTDE packet loss, receipt jitter (ms) | nothing (logger sanity) |
+| arm_axes | same | guided 3 mm +z / +x moves, operator-typed directions | re-teach if mismatch (`axes_confirmed`) |
+| arm_rotation | same | pivot tracking lag (ms), TCP swing, phantom-point drift | `config.TRACKING_LAG_S` |
+| arm_speed | same | lag and max tracking error (mm) at 5-25 mm/s | envelope `max_tracking_error_m`, `max_speed_m_s` |
+| arm_long | same | 30 s stream: packet loss, settle | nothing (long-stream sanity) |
+| array_cold | `--array` (no robot, no supply) | board period (ms), cross-board spread (ms), ADC noise RMS | nothing (board/stamp sanity) |
+| trigger | `--array` | pulses sent vs TTL edges counted on a scope | nothing (TTL wiring) |
+| transfer | `--array` | raw after_loop of the full raw event list: transfer s, MB/s | `config.BULK_RATE_BYTES_S` |
+| live_check | `--array` | board vs host norms, per channel/board (rel. diff ~1e-7) | confirms the RXRegIdx -> f[] mapping |
+| array_hv | `--array --power-supply --ps-voltage V --ps-current A` | focal-echo RMS over late RMS (dB), clipped samples | `config.INTERROG_CT_S`, `INTERROG_GAIN_DB` |
+| reverb | same | quiet time after a rim-cluster transmit (us) | `speckle_events.DELTA_EV_S` |
+| latency | `--robot-host H --hardware --array --power-supply ... --calibration F` (alone) | start latency (ms) +/- std; refuses on noise | `config.START_LATENCY_S` |
+| pivot_offset | same (alone) | focal-region axial shift (mm), correlation (UNTESTED) | re-measure `tcp_to_phantom_point` if flagged |
+On hardware run one group (arm / array / one combined step) per invocation; `--list` prints the table.
+
+## 13. Pig scripts as refactored 2026-11-13 (re-verified)
+The commands now live in `pig/17_19Nov2026/treatment_funcs.py` (TF): interrogation constants
+TF:686-711, reference loop + identify TF:116-152, gate TF:192-243; setup in
+TREATMENTScript_20261117.py `setup()` (TS:50-84). Citations in the layer use TF/TS accordingly.
+Differences between the pig code and this layer (all deliberate unless noted):
+- receive start: pig `RESP_GATING_T_ACQ = 150 us` (TS:41); here `RX_START_S = 130 us` (this study's choice, adjustable);
+- pig `setup()` enables the supply at connect; here only around acquisitions (section 11);
+- pig `setup()` no longer calls `clearStartupErrorMsgs`; this layer still does (BENCH:102);
+- pig gate = while loop + `breakLoopIf` + host reply; live test here = plain for loop, no reply (no gate);
+- pig interrogation command has no `setTrig`; here a TTL per interrogation pulse (decisions);
+- pig `identifyRefWf` reads the saved npz and `os.remove`s it; here the pages are kept in memory
+  and saved to the run file (nothing deleted).
+
+## 14. Fifth pass (re-check fixes)
+- session_calibration.py: after the lateral teach the operator jogs back to HOME on the pendant;
+  the pose is measured and the script re-prompts (showing the distance) until it is within
+  `HOME_TOL_M` / `HOME_TOL_RAD` of the taught home; only then does the guided axis check approach
+  home. Any refusal prints "NOT SAVED: ..." and exits 1 (no traceback). The dry run uses ONE fake
+  arm for teaching and checking (it is never reset to home), so this sequence is exercised.
+- The supply output is forced OFF right after `connectToPowerSupply` (it does not reset the
+  output, SC arrayServer.py:3207) and its state is printed; hw_checkout uses the same path.
+- hw_checkout: arm_rotation / arm_speed / arm_long require `axes_confirmed`; a calibration dated in
+  the future is refused.
+- Phantom corners: optional calibration `phantom_corners_m` (8 offsets in A at home relative to
+  the phantom point, `calibration.corners_from_box(size, centre offset)`) and
+  `phantom_face_toward_array`, asked by session_calibration.py (no default; 'unknown' allowed).
+  When present, trajectory validation and the fence limit the NEAREST corner's approach toward the
+  array to min(max_excursion z, clearance - CLEARANCE_MARGIN_M); when absent, the calibration
+  summary shown before every real-arm run warns that corner clearance is NOT checked.
