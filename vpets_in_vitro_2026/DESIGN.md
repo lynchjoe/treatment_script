@@ -62,7 +62,7 @@ Signatures are abbreviated; every function has a full docstring with units and s
 ### config
 Module-scope constants with units: file locations (`SAVE_DIR`, `CALIBRATION_PATH`,
 `LIVER_CONFIG_CSV`), acoustics (`SOUND_SPEED_M_S`, `F0_HZ`), the pig interrogation pulse
-(`INTERROG_*`), receive window (`RX_START_S = 130e-6`, `RX_DURATION_S = 100e-6`,
+(`INTERROG_*`), receive window (`RX_START_S = 120e-6`, `RX_DURATION_S = 80e-6`,
 `RX_FS_HZ = 5e6`), TTL (`TRIG_*`), PRFs, power supply (`USE_POWER_SUPPLY = False`,
 `PS_VOLTAGE = PS_CURRENT = None`), board-memory sizing, robot limits, default motions
 (`EXCURSION_M = 0.0225`, `EXCURSION_SPEED_M_S = 0.025`, ...), hard envelope caps, synthetic
@@ -123,11 +123,14 @@ Schema is in the module docstring (`R_BA` columns = A axes in base; `dry_run` fl
 | `default_limits()`, `servo_params()` | ServoLimits (0.05 m/s, 10 deg/s, first step 1 mm / 0.5 deg), URServoParams(0.1, 300) |
 | `SetpointBox` | last written setpoint (stream thread -> logger thread) |
 | `PoseLogger(arm, setpoints).start()`, `.latest()`, `.log()`, `.stop() -> PoseLog` | every RTDE packet: host stamp, controller timestamp, seq, actual, commanded, qd (same packet) |
+| `PoseLogger.window(t0, t1)`, `.since(i0)` | mid-run reads, O(log n + window) / O(rows since i0); `.log()` is O(n) with the GIL held, after the run only |
 | `PoseLog(host_t, ctrl_t, seq, actual, commanded, qd)` | arrays, (n,) / (n, 6) |
 | `packet_report(log)`, `tracking_report(log, frames)` | dropped/missed packets; lag and tracking error |
 | `stream_trajectory(arm, tcp_poses, *, fence, plog, setpoints, stop_event, limits=None) -> StreamResult` | mirrors `RobotArm.stream_poses` + stop_event + fence + non-raising settle |
 | `ArmWorker(tcp_poses=..., arm=..., fence=..., plog=..., setpoints=..., limits=...)`, `.start()`, `.started`, `.stop_event`, `.join()` | stream on a daemon thread, exception re-raised on join |
-| `FakeURArm(home_tcp, lag_s=0.115, noise_m, skew_ppm=30, drop_prob=0, ...)`, `.inject_offset_m`, `.teleport(tcp)` | 125 Hz packets into armctl's own `_StateBuffer`, pure-delay tracking |
+| `FakeURArm(home_tcp, lag_s=0.115, noise_m, skew_ppm=30, drop_prob=0, ..., freeze_after_moves=None)`, `.inject_offset_m`, `.teleport(tcp)`, `.moves`, `.n_stop`, `.frozen` | 125 Hz packets into armctl's own `_StateBuffer`, pure-delay tracking; blocking `move_pose` (trapezoid, interruptible by `stop()`) |
+| `MoveStep`, `MovePlan`, `move_time_bound`, `plan_duration_bound`, `validate_plan` | blocking-move phases (section 18) |
+| `MoveSequenceWorker(arm, plan, frames=, env=, fence=, plog=, limits=)`, `.start()`, `.started`, `.box`, `.request_stop()`, `.sequence_done()`, `.finish()`, `.record()` | blocking moves on a thread + a monitor thread as the fence (section 18) |
 
 ```python
 with arm_io.open_arm(None) as arm:            # None = fake; "192.168.1.12" = the UR
@@ -158,8 +161,8 @@ update_subsystem_default_settings_vals.h:1350-1356); the buffer counts as full w
 `MAX_RECLEN x 2` = 64 KiB of the end (rcv_funcs.h:245-247); each record costs
 `2 x n_samples + 36` B (preamble, structures.py:1480-1508). The liver client (ab200049,
 2026-10-29) predates the 2026-11-10 fix for the hang when the buffer fills inside a loop,
-so a segment uses at most `BOARD_FILL_FRACTION = 0.5` of the partition: 32,000
-iterations of the 500-sample interrogation event. Since revision 2 the session streams raw
+so a segment uses at most `BOARD_FILL_FRACTION = 0.5` of the partition: ~40,000
+iterations of the 400-sample interrogation event. Since revision 2 the session streams raw
 records to disk, so only the board fill binds; the host-RAM limit
 (`MAX_SEGMENT_HOST_BYTES`) applies only to in-memory segments (`segment_plan(...,
 host_limit=True)`). The fill fraction is a conservative choice of mine, not a measured limit.
@@ -171,7 +174,7 @@ apply_sync_lag=True, scale_event=None, n_scatterers=20000, active_radius_m=0.04,
 `.positions(p, R)`; `.tx_field(event, x)`. Any `EventSpec` renders (transmit subset, focus or
 unsteered, extra delays, ct, own receive window and fs). Model and approximations in the
 module docstring. Speed (revision 2 default, with the dense focal core): ~66 ms per pulse at
-238 channels x 500 samples (~2.1 k active scatterers), i.e. ~130 s for 2000 pulses (was ~46-52 ms
+238 channels x 500 samples, measured before the 400-sample window (~2.1 k active scatterers), i.e. ~130 s for 2000 pulses (was ~46-52 ms
 without the core); use `max_channels` / fewer scatterers in tests.
 
 ### runfile
@@ -186,7 +189,7 @@ path), `.begin_phase(...)`, `.add_segment(phase, seg)`, `.end_phase(phase, strea
 
 ```python
 with runfile.RunFile(path) as rf:
-    test = rf.phase("test"); w = test.wfs("interrogation")          # (n, 238, 500) int16
+    test = rf.phase("test"); w = test.wfs("interrogation")          # (n, 238, 400) int16
     ref = vpets.make_reference(rf.phase(test.reference_phase).wfs("interrogation"))
 ```
 
@@ -220,7 +223,7 @@ The reference/threshold arithmetic reproduces resp_gating_host.py:169-205 (teste
 verbatim re-implementation).
 
 ### session
-`PhaseSpec(name, role, trajectory, events, prf_hz, reference_phase="")`;
+`PhaseSpec(name, role, trajectory, events, prf_hz, reference_phase="", mode, move_plan=None)` (`.move_mode`, `.acq_duration_s`);
 `Devices(arm_host=None, real_array=False, use_power_supply=False, ps_voltage=None, ps_current=None, n_channels=None, seed=0)`;
 `add_device_args(parser)`, `devices_from_args(args)` (supply needs `--array`, V, A and a typed `ENABLE`);
 `run(experiment, phases, devices, calibration_path, out_path=None, params=None) -> path`;
@@ -300,6 +303,26 @@ p_m, rotvec}`. Pulses are in firing order; `wfs/<event>` row i is iteration i. T
 set of a test phase is the phase named in its `reference_phase` attribute. Raw values only;
 `sync` derives the time base.
 
+Stall diagnostics (always written; absent in older files). `/arm_log/logger_lag_s` (n,) float32:
+per row, logger copy time minus host_t (= `arm.get_state_age()` at the copy). armctl exposes
+neither the packet's age at publish nor RTDE's skipped-packet count publicly, so skips are read
+from ctrl_t steps (`packet_report`). `/diagnostics/main_loop_stalls/{host_t, dur_s}`: every
+array `run_segment` pump-loop iteration longer than `config.LOOP_STALL_S` (20 ms; first
+`LOOP_STALL_MAX` kept, attrs `n_total`, `n_iterations`, `max_s`), written even for aborted runs.
+An arm-log host_t gap that overlaps a main-loop stall points at the whole process; a gap with
+the main loop running points at the arm path alone.
+
+Exp 1 staircases (resolution): reference phase = `REF_STILL_S` hold at home (trajectory_meta kind
+`reference_still`, live: `live_reference` = medoid of that stationary set, `d_set` = the other
+pulses' distances = idealised noise floor); test = the steps (live: `live/` only); live runs end
+with a phase `drift` (role `config.ROLE_DRIFT`, mode "live", kind `drift_still`, `DRIFT_STILL_S`
+at home) whose interrogation waveforms are fetched as a raw phase (`PhaseSpec.kind` = "raw":
+`wfs/interrogation`, `board_t`, segments; no `live/`), `reference_phase` = "reference". Params
+`exp1.ref_motion` ("still" | "excursion" | "staircase"), `ref_still_s`, `drift_still_s`,
+`drift_phase`; exp1_analysis picks the threshold rule from `ref_motion` (noise floor
+mean + k std for "still", upper cluster otherwise; absent = old file = upper cluster).
+view_data browses the drift phase and scores it against the live reference.
+
 ## 7. Calls this layer depends on that have NOT run on hardware
 
 Array (sukesChip, liver): the whole `TransducerSource` path has never run anywhere; it
@@ -317,7 +340,9 @@ mirrors BENCH:96-113 and TF:121-136. Specifically untested here or upstream:
   ran it with realtime programs).
 
 Arm (armctl, UR5 CB3): servo rotation (never run), speeds above ~20 mm/s, streams longer
-than ~15 s (hw_checkout.py covers these three); read-only connect while jogging
+than ~15 s (hw_checkout.py covers these three); everything in section 18 (blocking
+`move_pose` through these scripts, its settle, `stop()` of a move in flight from another
+thread, the approach home as a movel); read-only connect while jogging
 (session_calibration.py); `arm._states` private buffer reads from a second thread; stop
 from the main thread during a worker stream; behaviour of the controller timestamp vs
 host receipt (fit assumed linear).
@@ -455,7 +480,7 @@ score with a saturating model of the logged motion; jackknife std); on synthetic
   of the focus (~400 scatterers, ~4 per 2.5 mm^3 focal resolution cell at 750 kHz; rationale in
   config). Under a 0.5 deg pivot the receive-focused focal signal of a full-aperture event changes
   0.036 vs 0.61 / 0.60 for the pre/post-focal records (0.53 / 0.50 / 0.53 for a 0.1 mm translation);
-  render 66 -> 75-78 ms per pulse at 238 ch x 500 samples. `--channel-set rim` with `--channels`
+  render 66 -> 75-78 ms per pulse at 238 ch x 500 samples (the old window). `--channel-set rim` with `--channels`
   below 56 is refused by `devices_from_args`.
 - Calibration optional keys `phantom_sound_speed_m_s`, `speckle_t_sys_s`, `tx_dead_elements`
   (default (17,)); `calibration.tx_dead(cal)`, `ChannelMap.tx_dead`, `ChannelMap.reg_idx`. The
@@ -532,6 +557,9 @@ the Transducer's own handler.
 **What the fence catches:** every commanded target and the newest measured packet against the
 envelope (+ margins), the tracking error, the clearance; a measured packet older than
 `POSE_STALE_S` (150 ms) or a dead pose logger stops the stream. ServoGuard step limits.
+Blocking-move phases (section 18): each move validated from the measured pose before it is
+sent; a monitor thread runs the same measured, stale and logger checks every 4 ms, with the
+tracking error taken against the commanded segment, and halts with `arm.stop()`.
 
 **What it cannot catch (the operator must check by eye):** a calibration that is wrong but
 self-consistent: a reversed axis (guarded by the guided axis check), a wrong tool offset (the
@@ -563,7 +591,7 @@ The commands now live in `pig/17_19Nov2026/treatment_funcs.py` (TF): interrogati
 TF:686-711, reference loop + identify TF:116-152, gate TF:192-243; setup in
 TREATMENTScript_20261117.py `setup()` (TS:50-84). Citations in the layer use TF/TS accordingly.
 Differences between the pig code and this layer (all deliberate unless noted):
-- receive start: pig `RESP_GATING_T_ACQ = 150 us` (TS:41); here `RX_START_S = 130 us` (this study's choice, adjustable);
+- receive start: pig `RESP_GATING_T_ACQ = 150 us` (TS:41); here `RX_START_S = 120 us`, 80 us long for every event (this study's choice, adjustable);
 - pig `setup()` enables the supply at connect; here only around acquisitions (section 11);
 - pig `setup()` no longer calls `clearStartupErrorMsgs`; this layer still does (BENCH:102);
 - pig gate = while loop + `breakLoopIf` + host reply; live test here = plain for loop, no reply (no gate);
@@ -593,6 +621,9 @@ Differences between the pig code and this layer (all deliberate unless noted):
   `RUNS()` (every action on one commented line: calibration, each hw_checkout step, every
   exp1-4 regime/condition x mode x rate, the analyses, `live_view()` / `view_data()` placeholders).
   Uncomment, run. `--print-settings` lists every setting and the module that consumes it.
+  exp3 match lines carry `match_mm=` (one lever arm per line, passed as `--match-mm`), since real
+  devices allow one unit per invocation; omitting it, giving it on another condition, or giving a distance not in
+  `EXP3_MATCH_DISTANCES_M`, is refused.
 - **Dispatch:** for each entry the master prints the command, output folder, planned raw size
   (refuses if free space < 1.2 x planned + 5 GB) and, for exp1, the script's own `--plan`; asks
   `go` / `s` / `q`; runs the entry as its own process with the terminal passed through (the
@@ -632,3 +663,57 @@ Differences between the pig code and this layer (all deliberate unless noted):
 - From `run_vpets.py`: `live_view(...)` takes live_view.py flags and follows REAL_ARRAY /
   USE_POWER_SUPPLY (never the arm); `view_data("exp1".."exp4" | "checkout" | path)` opens today's
   folder on the drive or the given path.
+
+## 17. Stated array axes (`session_calibration.py --axes-base=ZDIR,XDIR`)
+- Alternative to the axial/lateral teach: array +z and +x given as robot-base directions (`+x -x +y -y
+  +z -z`, different base axes; validated before connecting). Only HOME is recorded; `axial` /
+  `lateral_x` are home translated by `STATED_JOG_M` along those directions, so `axes_from_taught`
+  returns them exactly for any TCP offset and `validate` is unchanged. `=` form because argparse
+  reads a bare `-y` as a flag. Master: `CAL_AXES_BASE`.
+- Optional keys `axes_source` ("taught" / "stated") and `axes_base`; files without them still load
+  and the summary says "source not recorded". The guided axis check and `axes_confirmed` are unchanged.
+
+## 18. Blocking-move staircases (exp1 `STAIR_MOVE_MODE = "move_pose"`, default; NEVER RUN ON HARDWARE)
+
+Operator decision: exp1's stepped runs use blocking `move_pose` instead of servo streaming;
+`"servo"` stays selectable (`EXP1_STAIR_MOVE_MODE`) for the at-rest jitter comparison. Other
+regimes and experiments stream as before.
+
+- **Phases.** `PhaseSpec.move_plan` (arm_io.MovePlan) replaces streaming; `trajectory` is still
+  built (servo-equivalent nominal path), validated and stored, never sent. Test = staircase moves
+  (initial hold STAIR_HOLD_S, then per step a movel to the level and back home, each followed by
+  STAIR_HOLD_S timed from the return). Reference and drift: empty plans, no motion command. The
+  approach home before the run is a movel at 5 mm/s (`_go_home_move`). `stair_rotation` and a
+  non-"still" reference are refused in this mode (how movel times a rotation about the phantom
+  point is unverified; a moving reference would mix modes). Motion id `<regime>-movepose-r<n>`.
+- **armctl calls.** `arm.move_pose(Pose.from_vec(tcp), MotionParams(velocity=STAIR_SPEED_M_S,
+  acceleration=EXCURSION_ACCEL_M_S2, blend_radius=0.0), settle=True)`; abort: `arm.stop()` from
+  another thread (move_pose raises MotionError "interrupted"), retried every 50 ms while a move is
+  in flight (`MOVE_STOP_REPEATS`) because a stop written before the robot picks up the command can
+  be lost (AC driver.py:968-975).
+- **Threads.** `MoveSequenceWorker`: mover thread (validate_move from the measured pose,
+  fence.check_target, move_pose, hold) and monitor thread (stale > POSE_STALE_S, dead logger,
+  fence.check_measured, tracking error against the commanded segment). Exceptions land in `box`;
+  the session's `poll()` raises them from the array pump. Ctrl-C / any abort: `request_stop()` in
+  the session's `finally`, after `hv_off`; `open_arm` exit stops again.
+- **Array timing.** The test phase's pulse count = `plan_duration_bound` x PRF: per move armctl's own
+  timeout at slider 100 % (`max(1.5 t_trap + 1, 3)` s, past which move_pose stops the arm and
+  raises) + armctl's settle timeout (2 s) + `MOVE_OVERHEAD_S` (0.5 s), plus every hold. stair_axial,
+  100 moves: 752 s (75 200 pulses at 100 Hz, 7 520 at 10 Hz) against 237 s nominal servo path. The
+  array program always runs its full count; when it ends, `moves/` attrs record
+  `arm_finished_before_array_end` (False is also warned) and the session waits for the arm
+  (remaining bound + 10 s).
+- **Run file.** `phases/<name>/moves/` (runfile docstring): targets, measured start pose, t_issue,
+  t_return, hold_t0/hold_t1 on the perf_counter clock of arm_log and live; attr `move_mode` on every
+  phase. `arm_log/commanded_tcp` is NaN throughout (no setpoints); `tracking_report` then returns
+  `{"n": 0}`.
+- **Live results as they arrive** (all live test phases, both modes): the sources hand new
+  results to `RunWriter.live_sink` every `LIVE_FLUSH_S` (1 s) and once more after an abort;
+  `live/` attrs `complete` (False until the segment returned), `n_flushed`, `host_t_before/after`.
+  Main-thread cost: one append + H5Fflush per second, ~0.5 ms median (max 39 ms, first write) for
+  100 rows x 238 channels on the internal SSD; the T7 is unmeasured.
+- **Not verifiable without hardware:** movel timing and settle on the CB3 (armctl's 1e-3 rad/s
+  settle may time out every move: +2 s and a warning each), stop latency and the 3 m/s^2 stopl,
+  the stop-before-pickup race, the monitor's false-positive rate under the 100 Hz pump, controller
+  behaviour of movel for a combined rotation, the T7's flush time.
+

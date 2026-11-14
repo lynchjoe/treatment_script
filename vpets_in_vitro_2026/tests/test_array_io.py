@@ -61,13 +61,13 @@ def test_element_table_and_channels():
 def test_interrogation_event_matches_pig():
     ev = A.interrogation_event()
     ev.validate()
-    assert len(ev.tx) == 8 and ev.n_samples == 500
+    assert len(ev.tx) == 8 and ev.n_samples == 400
     assert [len(g.elements) for g in ev.tx] == [33, 33, 33, 33, 32, 32, 32, 32]
     assert ev.tx[3].elements[:3] == (3, 11, 19)
     assert ev.tx[7].at_s == pytest.approx(1.7 * 0.5e6 / 700e3 * 1e-6)
     assert ev.tx[7].focus_m == pytest.approx((-0.011, 0.007, 0.003))
     assert all(g.ct_s == 0.4e-6 for g in ev.tx)
-    assert ev.gain_db == 6 and ev.rx_start_s == 130e-6 and ev.trigger
+    assert ev.gain_db == 6 and ev.rx_start_s == 120e-6 and ev.trigger
     assert A.EventSpec.from_dict(ev.to_dict()) == ev
 
 
@@ -105,7 +105,7 @@ def test_iteration_layout_and_segments():
     n_per, n_seg = A.segment_plan([ev], 200000, 238)
     assert n_seg > 1 and n_per * n_seg >= 200000
     board_cap = C.BOARD_FILL_FRACTION * (C.PARTITION_BYTES_CH - C.FULL_MARGIN_BYTES) / ev.record_bytes()
-    assert n_per <= board_cap and n_per * 238 * 1000 <= C.MAX_SEGMENT_HOST_BYTES
+    assert n_per <= board_cap and n_per * 238 * ev.n_samples * 2 <= C.MAX_SEGMENT_HOST_BYTES   # int16
 
 
 def test_build_program_mirrors_pig():
@@ -120,11 +120,11 @@ def test_build_program_mirrors_pig():
     assert fires[1]["loc"] == pytest.approx((-3.0, -11.0, -5.0)) and fires[1]["ct"] == 0.4e-6
     assert list(fires[1]["elements"]) == list(range(1, 260, 8))
     ats = [e[2]["at_val_usec"] for e in log if e[1] == "at_usec" and not e[2]["is_prf"]]
-    assert ats[:8] == pytest.approx(list(C.INTERROG_FIRE_US)) and ats[8] == pytest.approx(27.5) and ats[9] == pytest.approx(130)
+    assert ats[:8] == pytest.approx(list(C.INTERROG_FIRE_US)) and ats[8] == pytest.approx(27.5) and ats[9] == pytest.approx(120)
     trig = [e[2] for e in log if e[1] == "setTrig"][0]
     assert trig == {"trig_num": 0, "duration": 10e-6, "duration_usec": -1}
     acq = [e[2] for e in log if e[1] == "beginDataAcq"][0]
-    assert acq == {"duration": 100e-6, "sampling_freq": 5e6, "gain": 6.0, "transfer_data": "after_loop"}
+    assert acq == {"duration": 80e-6, "sampling_freq": 5e6, "gain": 6.0, "transfer_data": "after_loop"}
     prf = [e[2] for e in log if e[1] == "at_usec" and e[2]["is_prf"]]
     assert prf == [{"at_val_usec": 10.0, "do_fast_modify": 0, "is_prf": 1, "wrt_nuc": False}]
 
@@ -179,13 +179,28 @@ def test_transducer_source_refuses_supply_without_values(channels_small):
         A.TransducerSource(channels_small, use_power_supply=True)
 
 
+def test_transducer_source_refuses_mixed_record_lengths(channels_small):
+    """A raw loop's events must share one record length (sukesChip cuts a bulk page at one)."""
+    ev = A.interrogation_event()
+    short = A.EventSpec("short", (A.TxGroup((0, 1), 0.0, 0.3e-6),), rx_start_s=170e-6, rx_duration_s=50e-6)
+    same = A.EventSpec("same", (A.TxGroup((0, 1), 0.0, 0.3e-6),), rx_start_s=ev.rx_start_s,
+                       rx_duration_s=ev.rx_duration_s)
+    src = A.TransducerSource(channels_small)
+    src.t = RecT([])
+    with pytest.raises(ValueError, match="record length"):
+        src.prepare("L", [ev, short], 100.0, 4)
+    assert "L" not in src._events
+    src.prepare("L", [ev, same], 100.0, 4)              # equal lengths build normally
+    assert src._events["L"][3] == "raw" and len(src.t.log) > 0
+
+
 def test_synthetic_source_segment(channels_small, model_small):
     src = A.SyntheticSource(channels_small, realtime=False, model=model_small)
     src.connect()
     ev = A.interrogation_event()
     src.prepare("p", [ev], 100.0, 12)
     seg = src.run_segment("p", lambda: None)
-    assert seg.wfs["interrogation"].shape == (12, 16, 500) and seg.wfs["interrogation"].dtype == np.int16
+    assert seg.wfs["interrogation"].shape == (12, 16, 400) and seg.wfs["interrogation"].dtype == np.int16
     assert seg.board_t.shape == (12, 16)
     per = np.diff(seg.board_t[:, 0])
     assert per == pytest.approx(0.01, abs=1e-4)
@@ -247,7 +262,7 @@ def test_run_segment_pump_loop(channels_small):
     polls = []
     seg = src.run_segment("L", lambda: polls.append(1))
     assert seg.complete and seg.n_iter == 4 and len(polls) >= 4
-    assert seg.wfs["interrogation"].shape == (4, 16, 500) and seg.wfs["sub"].shape == (4, 16, 250)
+    assert seg.wfs["interrogation"].shape == (4, 16, 400) and seg.wfs["sub"].shape == (4, 16, 250)
     assert list(seg.wfs["sub"][:, 0, 0]) == [1, 3, 5, 7]
     assert seg.extra["reclen_mismatch"] == 0
     assert seg.host_t_before <= seg.host_t_after <= seg.host_t_done

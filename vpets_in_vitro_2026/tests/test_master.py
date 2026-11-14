@@ -35,7 +35,9 @@ def test_master_defaults_equal_module_defaults():
         assert np.allclose(a, b, equal_nan=True) if not isinstance(a, (str, bool)) else a == b, name
 
 
-def test_every_line_parses_and_no_hardware_flag_when_dry(tmp_path):
+def test_every_line_parses_and_no_hardware_flag_when_dry(tmp_path, monkeypatch):
+    for name in ("REAL_ARM", "REAL_ARRAY", "USE_POWER_SUPPLY"):          # independent of the bench SETTINGS
+        monkeypatch.setattr(RV, name, False)
     entries = _all_lines()
     assert len(entries) > 80
     for e in entries:
@@ -44,6 +46,63 @@ def test_every_line_parses_and_no_hardware_flag_when_dry(tmp_path):
         cmd = RV.command(e, str(tmp_path))
         for flag in ("--robot-host", "--array", "--power-supply", "--hardware", "--ps-voltage"):
             assert flag not in cmd, (e.label, cmd)
+
+
+def test_exp3_match_entry_is_one_unit(tmp_path, monkeypatch):
+    import exp3_pivot_about_focus as E3
+    for name in ("REAL_ARM", "REAL_ARRAY", "USE_POWER_SUPPLY"):
+        monkeypatch.setattr(RV, name, False)
+    e = RV.exp3("match_x", "live", 10, match_mm=20)
+    assert e.label == "exp3 match_x 20 mm live 10 Hz"
+    cmd = RV.command(e, str(tmp_path))
+    assert cmd[cmd.index("--match-mm") + 1] == "20" and cmd.count("--match-mm") == 1
+    seen = {}
+
+    class Stop(Exception):
+        pass
+
+    def fake_devices(args):                                        # stop right after the one-run check
+        seen["prf"] = args.prf
+        raise Stop
+
+    real_units = E3.units
+    monkeypatch.setattr(E3, "units", lambda *a, **k: seen.setdefault("units", real_units(*a, **k)))
+    monkeypatch.setattr(E3.session, "devices_from_args", fake_devices)
+    with pytest.raises(Stop):
+        E3.main(cmd[2:])                                           # the emitted form parses
+    assert [u[0] for u in seen["units"]] == ["match_x_20mm"] and seen["prf"] == [10.0]
+
+
+def test_exp3_match_mm_required_only_for_match():
+    with pytest.raises(SystemExit, match=r'exp3\("match_y", "raw", 50\).*10, 20, 40 mm'):
+        RV.exp3("match_y", "raw", 50)
+    with pytest.raises(SystemExit, match="match_\\* conditions only"):
+        RV.exp3("pivot_x", "live", 100, match_mm=20)
+    assert "--match-mm" not in RV.exp3("pivot_x", "live", 100).args
+
+
+def test_exp3_match_mm_must_be_a_listed_distance():
+    with pytest.raises(SystemExit, match=r"15 mm is not in EXP3_MATCH_DISTANCES_M \(10, 20, 40 mm\)"):
+        RV.exp3("match_x", "live", 10, match_mm=15)
+    for mm in (10, 20, 40):
+        assert RV.exp3("match_x", "live", 10, match_mm=mm).args[-2:] == ["--match-mm", f"{mm}"]
+
+
+def test_calibrate_command_passes_axes_base(tmp_path, monkeypatch):
+    import session_calibration
+    for name, val in (("REAL_ARM", False), ("CALIBRATION_FILE", None), ("CAL_AXES_BASE", None),
+                      ("CAL_OFFSET_MM", (0.0, 0.0, 200.0))):
+        monkeypatch.setattr(RV, name, val)
+    assert not any(a.startswith("--axes-base") for a in RV.command(RV.calibrate(), str(tmp_path)))
+    monkeypatch.setattr(RV, "CAL_AXES_BASE", ("-y", "+x"))
+    cmd = RV.command(RV.calibrate(), str(tmp_path))
+    assert "--axes-base=-y,+x" in cmd and cmd[cmd.index("--out") + 1].startswith(str(tmp_path))
+    assert session_calibration.main(cmd[2:]) == 0                     # the emitted form parses (leading '-')
+    cal = json.load(open(cmd[cmd.index("--out") + 1]))
+    assert cal["axes_base"] == ["-y", "+x"] and np.allclose(np.asarray(cal["R_BA"])[:, 2], [0, -1, 0])
+    monkeypatch.setattr(RV, "REAL_ARM", True)
+    real = RV.command(RV.calibrate(), str(tmp_path))                  # built only, never run
+    assert "--robot-host" in real and "--axes-base=-y,+x" in real
 
 
 def test_missing_drive_refuses(tmp_path):
@@ -99,7 +158,7 @@ def test_settings_reach_a_child_and_the_run_file(tmp_path, monkeypatch, cal_path
     plain = subprocess.run([sys.executable, "-c", code], cwd=HERE, env={k: v for k, v in os.environ.items()
                                                                          if k != S.ENV_VAR},
                            capture_output=True, text=True, check=True).stdout.split()
-    assert plain[:3] == ["0.00013", "4e-07", "2"]                      # direct run keeps the in-file defaults
+    assert plain[:3] == ["0.00012", "4e-07", "10"]                      # direct run keeps the in-file defaults
     from common import array_io as A, geometry as G, runfile, session
     monkeypatch.setenv(S.ENV_VAR, p)
     tr = G.excursion((0, 0, 1), dist_m=0.002, speed_m_s=0.01, hold_s=0.2, repeats=1)

@@ -1,8 +1,8 @@
 """Experiment 1, motion regimes: does VPETS call the phantom "home" only when it is home?
 
 One invocation = one regime in one acquisition mode at one PRF = one run file (reference
-phase, then test phase with the same motion family). Regimes, in the array frame A (+z = acoustic axis, away
-from the array; common/geometry.py docstring):
+phase, then test phase; live staircases end with a drift phase). Regimes, in the array frame A
+(+z = acoustic axis, away from the array; common/geometry.py docstring):
 
     axial, lateral_x, lateral_y   excursions home -> +EXCURSION_M -> home along A z / x / y,
                                   N_EXCURSIONS times, HOLD_S at home before, between, after
@@ -13,24 +13,54 @@ from the array; common/geometry.py docstring):
                                   STAIR_REPEATS times, order shuffled with STAIR_SEED + repeat - 1) or
                                   "cumulative" (offsets visited in increasing order, then home)
 
-The reference phase is REF_CYCLES excursions of the same regime. For staircases it is the
-full-amplitude excursion along the same axis (STAIR_REF_MOTION = "excursion", the protocol
-the gating code would use before treatment) or the staircase itself ("staircase").
+The reference phase is REF_CYCLES excursions of the same regime. For staircases (which measure
+resolution) it is, by STAIR_REF_MOTION:
+
+    "still"      (default) REF_STILL_S at home, arm holding: the stationary set. Its medoid is
+                 the reference; the other pulses' distances to it (live_reference/d_set) are the
+                 idealised noise floor
+    "excursion"  the full-amplitude excursion along the same axis (the protocol the gating code
+                 would use before treatment)
+    "staircase"  the staircase itself, one visit per step
+
+Staircase motion, by STAIR_MOVE_MODE (translation staircases; never run on hardware):
+
+    "move_pose"  (default) every step is one BLOCKING linear move (armctl move_pose, movel) to the
+                 target at STAIR_SPEED_M_S / EXCURSION_ACCEL_M_S2, then STAIR_HOLD_S timed from the
+                 moment the move returns, with nothing sent during holds. The still reference and
+                 drift phases send no motion command at all; the approach home is a blocking move.
+                 The test phase's pulse count comes from an upper bound of the sequence duration
+                 (arm_io.plan_duration_bound: armctl's own move timeout + its settle timeout +
+                 config.MOVE_OVERHEAD_S per move, plus the holds); the array runs that full count
+                 and the arm waits at home once done. stair_rotation is refused in this mode (how
+                 movel times a rotation about the phantom point is unverified), as is a reference
+                 other than "still"
+    "servo"      the precomputed trajectory streamed at 125 Hz, holds included (the comparison)
+
+Live staircases end with a "drift" phase (config.ROLE_DRIFT): DRIFT_STILL_S at home with the
+interrogation waveforms fetched (no board norms), scored against the stored reference in
+analysis to show whether the stationary noise floor held over the run. Each staircase visit is
+home -> step -> hold -> home -> hold, so returned-home holds are in the test phase itself. The
+threshold is not chosen here: every score is stored, and params["ref_motion"] tells
+exp1_analysis.py which rule applies (noise floor for "still", upper cluster otherwise).
 
 Acquisition modes (decisions REVISION 2; DESIGN.md 10). Each motion is run twice along the
 identical commanded path:
 
     live   interrogation pulse only; the reference phase is saved and the boards are given
-           its medoid; the test phase returns board norms only. Rates events.rates("live").
+           its medoid; the test phase returns board norms only; the drift phase (staircases)
+           is saved. Rates events.rates("live").
     raw    every waveform of the interrogation and speckle events, streamed to disk. Rates
            events.rates("raw"). Each raw phase must fit ONE board segment (a second segment
            would leave a transfer gap of minutes inside the motion): checked with
-           session.plan in --plan and before anything starts.
+           session.plan in --plan and before anything starts. A staircase with STAIR_REPEATS
+           = 10 does not fit at 50 Hz and is refused (raw staircases are deferred).
 
 Runs are named with runfile.paired_run_path; the motion id is runfile.motion_id("<regime>-r<repeat>",
 commanded paths), e.g. exp1_axial-r1-1a2b3c4d_live_100hz_HHMMSS.h5, so only runs of identical
 commanded paths share an id. The paths depend only on the constants and the repeat number
-(staircase order seed), not on mode or rate.
+(staircase order seed), not on mode or rate; the one exception is the drift phase, which only
+live staircases have, so a live and a raw staircase run never share an id.
 
 Dry run (fake arm, synthetic array; nothing physical)::
 
@@ -56,7 +86,7 @@ import sys
 
 import numpy as np
 
-from common import array_io, config as C, events as EV, geometry as G, runfile, session
+from common import arm_io, array_io, config as C, events as EV, geometry as G, runfile, session
 
 EXPERIMENT          = "exp1"
 
@@ -79,14 +109,17 @@ ROT_AXIS_A          = (0.0, 0.0, 1.0)                                 # acoustic
 
 # ---- staircase -----------------------------------------------------------------------
 STAIR_MODE          = "from_home"                                     # "from_home" | "cumulative"
-STAIR_STEPS_M       = np.array([0.25, 0.5, 1.0, 2.0, 3.0, 5.0]) * 1e-3   # m
+STAIR_STEPS_M       = np.array([0.25, 0.5, 1.0, 2.0, 3.0]) * 1e-3        # m
 STAIR_STEPS_RAD     = np.deg2rad([0.1, 0.25, 0.5, 1.0, 2.0, 4.0])     # rad, PLACEHOLDER rotation analogue
-STAIR_REPEATS       = 2                                               # visits per step per run ("from_home"); 2 keeps a raw 50 Hz phase in one segment
+STAIR_REPEATS       = 10                                              # visits per step per run ("from_home"); a raw staircase then needs > 1 segment and is refused
 STAIR_SEED          = 1                                               # order seed of repeat 1 (repeat r uses STAIR_SEED + r - 1); order stored in the file
 STAIR_HOLD_S        = C.STAIR_HOLD_S                                  # s, at each step and at home
 STAIR_SPEED_M_S     = C.STAIR_SPEED_M_S                               # m/s
 STAIR_ROT_SPEED_RAD_S = np.deg2rad(2.0)                               # rad/s
-STAIR_REF_MOTION    = "excursion"                                     # "excursion" | "staircase"
+STAIR_REF_MOTION    = "still"                                         # "still" | "excursion" | "staircase"
+STAIR_MOVE_MODE     = "servo"                                         # "move_pose" (blocking movel per step) | "servo" (streamed)
+REF_STILL_S         = 10.0                                            # s, stationary reference set ("still")
+DRIFT_STILL_S       = 10.0                                            # s, drift set at home after the test phase (live staircases)
 
 # ---- dry runs --------------------------------------------------------------------------
 DRY_ARM_NOISE_M     = 10e-6                                           # m, fake-arm pose noise (FakeURArm default is 1 um)
@@ -191,10 +224,90 @@ def staircase_trajectory(regime: str, mode: str | None = None, repeats: int | No
     return tr
 
 
+def still_trajectory(duration_s: float, kind: str) -> G.Trajectory:
+    """Arm holding at home; it is still streamed so the pose is logged.
+
+    :param duration_s: hold time
+    :type duration_s: float, s
+    :param kind: trajectory_meta "kind" ("reference_still" or "drift_still")
+    :type kind: str
+    :returns: pure hold at p = 0, R = I
+    :rtype: G.Trajectory
+    """
+    tr = G.hold(np.zeros(3), np.eye(3), duration_s)
+    tr.meta = {"kind": kind, "duration_s": duration_s}
+    return tr
+
+
+def staircase_moves(regime: str, order: list, mode: str | None = None) -> list:
+    """The blocking moves of a translation staircase: "from_home" = out to each level of
+    ``order`` and back home, "cumulative" = each level in turn, then home; STAIR_HOLD_S after each.
+
+    :param regime: a translation stair_* regime
+    :type regime: str
+    :param order: levels in visit order (staircase_trajectory meta["order"]), m
+    :type order: list of float
+    :param mode: STAIR_MODE override
+    :type mode: str or None
+    :returns: moves
+    :rtype: list of arm_io.MoveStep
+    """
+    info = regime_info(regime)
+    if info["dof"] != "translation":
+        raise ValueError(f"{regime}: blocking-move staircases are translations only")
+    mode = STAIR_MODE if mode is None else mode
+    u, I = np.asarray(info["axis"], float), np.eye(3)
+    home = lambda: arm_io.MoveStep(np.zeros(3), I, STAIR_HOLD_S, 0.0, "home")  # noqa: E731
+    steps = []
+    for lv in order:
+        steps.append(arm_io.MoveStep(float(lv) * u, I, STAIR_HOLD_S, float(lv), "step"))
+        if mode == "from_home":
+            steps.append(home())
+    if mode == "cumulative":
+        steps.append(home())
+    return steps
+
+
+def move_plans(regime: str, test: G.Trajectory, ref: G.Trajectory, drift: bool) -> dict:
+    """Blocking-move plans of a staircase in "move_pose" mode: test = the staircase's moves
+    (initial hold STAIR_HOLD_S at home, as the servo path); reference and drift = no motion.
+
+    :param regime: stair_* regime
+    :type regime: str
+    :param test: the staircase trajectory (its meta["order"] gives the visits)
+    :type test: G.Trajectory
+    :param ref: the still reference trajectory
+    :type ref: G.Trajectory
+    :param drift: a drift phase follows
+    :type drift: bool
+    :returns: phase name -> arm_io.MovePlan
+    :rtype: dict
+    """
+    if regime_info(regime)["dof"] == "rotation":
+        raise ValueError(f"{regime} with STAIR_MOVE_MODE 'move_pose' is not built: how movel times a rotation about "
+                         "the phantom point (one velocity for translation and rotation) is unverified; set "
+                         "STAIR_MOVE_MODE = 'servo' (EXP1_STAIR_MOVE_MODE)")
+    if STAIR_REF_MOTION != "still":
+        raise ValueError(f"STAIR_MOVE_MODE 'move_pose' needs STAIR_REF_MOTION 'still' (got {STAIR_REF_MOTION!r}); a moving "
+                         "reference would be streamed, mixing modes in one run")
+    v, a = STAIR_SPEED_M_S, EXCURSION_ACCEL_M_S2
+    steps = staircase_moves(regime, test.meta["order"])
+    bound = arm_io.plan_duration_bound(steps, v, a, STAIR_HOLD_S)
+    note = (f"{len(steps)} moves x (armctl move_timeout at slider 100 % + armctl settle timeout "
+            f"{arm_io.AC_SETTLE_TIMEOUT_S:g} s + MOVE_OVERHEAD_S {C.MOVE_OVERHEAD_S:g} s) + holds; nominal servo "
+            f"path {test.duration_s:.1f} s")
+    still = lambda tr: arm_io.MovePlan([], v, a, 0.0, tr.duration_s, "arm still, no motion command")  # noqa: E731
+    plans = {"test": arm_io.MovePlan(steps, v, a, STAIR_HOLD_S, bound, note), "reference": still(ref)}
+    if drift:
+        plans["drift"] = still(still_trajectory(DRIFT_STILL_S, "drift_still"))
+    return plans
+
+
 def build_phases(regime: str, prf_hz: float, events: list, mode: str = C.MODE_LIVE,
                  repeat: int = 1) -> tuple[list[session.PhaseSpec], dict]:
-    """Reference and test phases for one regime at one PRF in one mode, plus the parameters
-    stored in the file. The trajectories do not depend on mode or PRF (pairing).
+    """Reference and test phases (and, for live staircases, the drift phase) for one regime at
+    one PRF in one mode, plus the parameters stored in the file. The reference and test
+    trajectories do not depend on mode or PRF (pairing).
 
     :param regime: one of REGIMES
     :type regime: str
@@ -213,7 +326,9 @@ def build_phases(regime: str, prf_hz: float, events: list, mode: str = C.MODE_LI
     seed = STAIR_SEED + repeat - 1
     if info["staircase"]:
         test = staircase_trajectory(regime, seed=seed)
-        if STAIR_REF_MOTION == "excursion":
+        if STAIR_REF_MOTION == "still":
+            ref = still_trajectory(REF_STILL_S, "reference_still")
+        elif STAIR_REF_MOTION == "excursion":
             ref = excursion_trajectory(regime, REF_CYCLES)
         elif STAIR_REF_MOTION == "staircase":
             ref = staircase_trajectory(regime, repeats=1, seed=seed + 1000)
@@ -221,8 +336,19 @@ def build_phases(regime: str, prf_hz: float, events: list, mode: str = C.MODE_LI
             raise ValueError(f"STAIR_REF_MOTION {STAIR_REF_MOTION!r}")
     else:
         test, ref = excursion_trajectory(regime, N_EXCURSIONS), excursion_trajectory(regime, REF_CYCLES)
-    phases = [session.PhaseSpec("reference", "reference", ref, events, prf_hz, mode=mode),
-              session.PhaseSpec("test", "test", test, events, prf_hz, reference_phase="reference", mode=mode)]
+    ref_motion = STAIR_REF_MOTION if info["staircase"] else "excursion"
+    drift = info["staircase"] and mode == C.MODE_LIVE
+    move_mode = STAIR_MOVE_MODE if info["staircase"] else "servo"
+    if move_mode not in ("move_pose", "servo"):
+        raise ValueError(f"STAIR_MOVE_MODE {move_mode!r}: use 'move_pose' or 'servo'")
+    plans = move_plans(regime, test, ref, drift) if move_mode == "move_pose" else {}
+    phases = [session.PhaseSpec("reference", "reference", ref, events, prf_hz, mode=mode,
+                                move_plan=plans.get("reference")),
+              session.PhaseSpec("test", "test", test, events, prf_hz, reference_phase="reference", mode=mode,
+                                move_plan=plans.get("test"))]
+    if drift:
+        phases.append(session.PhaseSpec("drift", C.ROLE_DRIFT, still_trajectory(DRIFT_STILL_S, "drift_still"), events,
+                                        prf_hz, reference_phase="reference", mode=mode, move_plan=plans.get("drift")))
     params = {"regime": regime, **info, "prf_hz": prf_hz, "mode": mode, "repeat": repeat,
               "excursion_m": EXCURSION_M, "excursion_speed_m_s": EXCURSION_SPEED_M_S,
               "excursion_accel_m_s2": EXCURSION_ACCEL_M_S2, "hold_s": HOLD_S, "n_excursions": N_EXCURSIONS,
@@ -231,16 +357,22 @@ def build_phases(regime: str, prf_hz: float, events: list, mode: str = C.MODE_LI
               "stair_steps_m": STAIR_STEPS_M.tolist(), "stair_steps_rad": np.asarray(STAIR_STEPS_RAD).tolist(),
               "stair_repeats": STAIR_REPEATS, "stair_seed": seed, "stair_hold_s": STAIR_HOLD_S,
               "stair_speed_m_s": STAIR_SPEED_M_S, "stair_rot_speed_rad_s": STAIR_ROT_SPEED_RAD_S,
-              "stair_ref_motion": STAIR_REF_MOTION, "events": [e.name for e in events]}
+              "stair_ref_motion": STAIR_REF_MOTION, "ref_motion": ref_motion, "ref_still_s": REF_STILL_S,
+              "drift_still_s": DRIFT_STILL_S, "drift_phase": drift, "events": [e.name for e in events],
+              "stair_move_mode": move_mode, "stair_accel_m_s2": EXCURSION_ACCEL_M_S2,
+              "move_plans": {k: v.meta() for k, v in plans.items()}}
     return phases, params
 
 
 def motion_id(regime: str, repeat: int, phases: list[session.PhaseSpec]) -> str:
     """:returns: the paired-run motion id, runfile.motion_id("<regime>-r<repeat>", paths), e.g.
-        "stair-lateral-x-r1-1a2b3c4d" (identical for the live and raw runs of these paths)
+        "stair-lateral-x-r1-1a2b3c4d" (identical for the live and raw runs of these paths); with
+        blocking moves "<regime>-movepose-r<repeat>-...", since its trajectories (the nominal servo
+        path) equal the servo run's and must not pair with it
     :rtype: str
     """
-    return runfile.motion_id(f"{regime.replace('_', '-')}-r{repeat}", [p.trajectory for p in phases])
+    mp = "-movepose" if any(p.move_plan is not None for p in phases) else ""
+    return runfile.motion_id(f"{regime.replace('_', '-')}{mp}-r{repeat}", [p.trajectory for p in phases])
 
 
 def check_plan(phases: list[session.PhaseSpec]) -> tuple[dict, list[str]]:
@@ -259,9 +391,9 @@ def check_plan(phases: list[session.PhaseSpec]) -> tuple[dict, list[str]]:
     for ph in phases:
         p = pl[ph.name]
         if p["kind"] == "raw" and p["n_seg"] > 1:
-            problems.append(f"raw phase {ph.name}: {ph.trajectory.duration_s:.1f} s at {ph.prf_hz:g} Hz needs "
+            problems.append(f"raw phase {ph.name}: {ph.acq_duration_s:.1f} s at {ph.prf_hz:g} Hz needs "
                             f"{p['n_seg']} segments (one holds {p['n_per'] / ph.prf_hz:.0f} s); shorten the motion "
-                            "(STAIR_REPEATS, N_EXCURSIONS, HOLD_S) or lower the rate")
+                            "(STAIR_REPEATS, N_EXCURSIONS, HOLD_S, REF_STILL_S, DRIFT_STILL_S) or lower the rate")
     return pl, problems
 
 
@@ -272,9 +404,12 @@ def print_plan(regime: str, mode: str, prf_hz: float, events: list, repeat: int)
     for ph in phases:
         p = pl[ph.name]
         warn = "  <- MORE THAN ONE SEGMENT" if p["kind"] == "raw" and p["n_seg"] > 1 else ""
-        print(f"{runfile.paired_tag(motion_id(regime, repeat, phases), mode, prf_hz):<42} {ph.name:<10} "
-              f"{p['kind']:<9} {ph.trajectory.duration_s:6.1f} s {p['n_iter']:7d} iter  "
-              f"{p['n_seg']} x {p['n_per']}{warn}")
+        how = "" if ph.move_plan is None else (f"  move_pose: {len(ph.move_plan.steps)} moves, bound (nominal servo path "
+                                                f"{ph.trajectory.duration_s:.1f} s)" if ph.move_plan.steps else
+                                                "  move_pose: arm still")
+        print(f"{runfile.paired_tag(motion_id(regime, repeat, phases), mode, prf_hz):<50} {ph.name:<10} "
+              f"{p['kind']:<9} {ph.acq_duration_s:6.1f} s {p['n_iter']:7d} iter  "
+              f"{p['n_seg']} x {p['n_per']}{warn}{how}")
     return problems
 
 
@@ -314,7 +449,10 @@ def main(argv: list[str] | None = None) -> list[str]:
     if args.plan:
         problems = []
         for regime, mode, prf in jobs:
-            problems += print_plan(regime, mode, prf, events_for(prf, mode), args.repeat)
+            try:
+                problems += print_plan(regime, mode, prf, events_for(prf, mode), args.repeat)
+            except ValueError as exc:
+                problems.append(f"{regime}: {exc}")
         for p in problems:
             print("PROBLEM:", p)
         return []
@@ -325,7 +463,10 @@ def main(argv: list[str] | None = None) -> list[str]:
     built = []
     for regime, mode, prf in jobs:
         events = events_for(prf, mode)
-        phases, params = build_phases(regime, prf, events, mode, args.repeat)
+        try:
+            phases, params = build_phases(regime, prf, events, mode, args.repeat)
+        except ValueError as exc:
+            ap.error(f"{regime}: {exc}")
         _, problems = check_plan(phases)
         if problems:
             ap.error("; ".join(problems))
@@ -347,8 +488,8 @@ def main(argv: list[str] | None = None) -> list[str]:
             out = runfile.paired_run_path(EXPERIMENT, mid, mode, prf)
         if os.path.exists(out):
             ap.error(f"{out} exists; run files are never overwritten")
-        print(f"{tag}: reference {phases[0].trajectory.duration_s:.1f} s, test {phases[1].trajectory.duration_s:.1f} s "
-              f"-> {out}", flush=True)
+        print(f"{tag}: " + ", ".join(f"{p.name} {p.acq_duration_s:.1f} s" for p in phases) + f" -> {out}",
+              flush=True)
         paths.append(session.run(EXPERIMENT, phases, devices, args.calibration, out,
                                  params={"exp1": {**params, "motion_id": mid, "run_tag": tag}}))
         print(paths[-1], flush=True)

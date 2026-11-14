@@ -22,7 +22,7 @@ def _render(m, ev, p, R=None):
 def test_scale_and_dtype(model_small):
     ev = A.interrogation_event()
     w = model_small.render(ev, np.zeros((2, 3)), np.repeat(np.eye(3)[None], 2, 0), rng=np.random.default_rng(1))
-    assert w.dtype == np.int16 and w.shape == (2, 16, 500)
+    assert w.dtype == np.int16 and w.shape == (2, 16, 400)
     rms = np.sqrt(np.mean(w.astype(float) ** 2))
     assert 0.5 * C.SYN_ECHO_RMS_COUNTS < rms < 2 * C.SYN_ECHO_RMS_COUNTS
     assert not np.array_equal(w[0], w[1])  # independent noise
@@ -63,15 +63,15 @@ def test_rotation_about_phantom_point(channels_small, element_table):
 def test_window_selects_depth(channels_small, element_table):
     ev = A.interrogation_event()
     peaks = {}
-    for z in (-0.02, 0.0, 0.02, 0.06):
+    for z in (-0.02, 0.0, 0.002, 0.02, 0.06):
         m = SyntheticModel(channels_small.xyz_m, channels_small.sync_lag, element_table["xyz_m"],
                            ~element_table["bad_tx"], scatterers=(np.array([[0, 0, z]]), np.ones(1)),
                            active_radius_m=0.2, apply_sync_lag=False)
         w = _render(m, ev, np.zeros(3))[0]
         peaks[z] = (np.abs(w).max(), int(np.argmax(np.abs(w).max(axis=0))))
-    assert peaks[-0.02][1] < peaks[0.0][1] < peaks[0.02][1]
-    # 2 * 6 cm beyond the focus is ~81 us past the focal echo: outside the 100 us window
-    assert peaks[0.06][0] < 1e-6 * peaks[0.0][0]
+    assert peaks[-0.02][1] < peaks[0.0][1] < peaks[0.002][1]
+    # the window ends ~8 us (~6 mm) past the focal echo: 2 cm and 6 cm beyond the focus fall outside it
+    assert peaks[0.02][0] < 1e-6 * peaks[0.0][0] and peaks[0.06][0] < 1e-6 * peaks[0.0][0]
     # focal echo ~ 2 R / c after the fire, within the window
     t_peak = C.RX_START_S + peaks[0.0][1] / C.RX_FS_HZ
     assert t_peak == pytest.approx(2 * C.ARRAY_RADIUS_M / C.SOUND_SPEED_M_S, abs=6e-6)
@@ -101,7 +101,7 @@ def test_arbitrary_event(model_small):
 
 
 def test_render_speed_full_channels(element_table):
-    """2000 pulses x 238 channels x 500 samples should render in about two minutes."""
+    """2000 pulses x 238 channels x 400 samples should render in about two minutes."""
     ch = A.load_channel_map()
     ev = A.interrogation_event()
     m = SyntheticModel(ch.xyz_m, ch.sync_lag, element_table["xyz_m"], ~element_table["bad_tx"], scale_event=ev)

@@ -852,6 +852,125 @@ def validate_trajectory(tr: Trajectory, frames: Frames, env: Envelope, limits=No
     return rep
 
 
+def trapezoid_profile(dist: float, v: float, a: float, dt: float) -> np.ndarray:
+    """Rest-to-rest 1-D trapezoidal (or triangular) profile from 0 to ``dist``: constant
+    acceleration ``a`` to speed ``v``, the profile a UR movel follows (armctl's
+    ``trapezoid_time``, AC backends/universal_robots/driver.py:137-146, assumes the same).
+
+    :param dist: distance or angle, >= 0
+    :type dist: float, m or rad
+    :param v: cruise speed
+    :type v: float > 0
+    :param a: acceleration
+    :type a: float > 0
+    :param dt: sample period
+    :type dt: float, s
+    :returns: positions at 0, dt, 2 dt, ...; the last sample is exactly ``dist``
+    :rtype: ndarray (n,)
+    """
+    d = abs(float(dist))
+    if d == 0.0:
+        return np.zeros(1)
+    vp = min(v, np.sqrt(a * d))
+    Ta = vp / a
+    Tc = d / vp - Ta
+    T = 2.0 * Ta + Tc
+    t = np.minimum(np.arange(0.0, T + dt, dt), T)
+    x = np.where(t <= Ta, 0.5 * a * t**2,
+                 np.where(t <= Ta + Tc, 0.5 * a * Ta**2 + vp * (t - Ta), d - 0.5 * a * (T - t) ** 2))
+    x[-1] = d
+    return x
+
+
+def movel_model(frames: Frames, from_tcp: np.ndarray, to_tcp: np.ndarray, v: float, a: float,
+                rate_hz: float = C.RTDE_RATE_HZ) -> Trajectory:
+    """The phantom path of one blocking linear move, as validate_trajectory input.
+
+    Model of movel: TCP position on the straight line, orientation interpolated on the
+    geodesic, both on one trapezoidal profile whose duration is the longer of the distance
+    and the angle timed with the same (v, a), as armctl's own estimate assumes (AC
+    driver.py:595-602). How the controller really parameterises a combined
+    translation + rotation is unverified; only translation staircases and small home
+    corrections use it. One rest sample is added at each end.
+
+    :param frames: calibration frames
+    :type frames: Frames
+    :param from_tcp: start TCP pose (measured), (6,)
+    :type from_tcp: ndarray
+    :param to_tcp: target TCP pose, (6,)
+    :type to_tcp: ndarray
+    :param v: movel speed, m/s (rad/s for a rotation-dominated move)
+    :type v: float
+    :param a: movel acceleration, m/s^2 (rad/s^2)
+    :type a: float
+    :param rate_hz: sample rate
+    :type rate_hz: float, Hz
+    :returns: phantom states in A
+    :rtype: Trajectory
+    """
+    t0, t1 = np.asarray(from_tcp, float), np.asarray(to_tcp, float)
+    R0, R1 = rotvec_to_R(t0[3:]), rotvec_to_R(t1[3:])
+    rv = R_to_rotvec(R0.T @ R1)
+    d, ang = float(np.linalg.norm(t1[:3] - t0[:3])), float(np.linalg.norm(rv))
+    x = trapezoid_profile(d if d >= ang else ang, v, a, 1.0 / rate_hz)
+    s = x / x[-1] if x[-1] > 0 else np.zeros(1)
+    s = np.concatenate([[0.0], s, [s[-1]]])                                  # at rest at both ends
+    tcp = np.empty((len(s), 6))
+    tcp[:, :3] = t0[:3] + s[:, None] * (t1[:3] - t0[:3])
+    tcp[:, 3:] = R_to_rotvec(R0 @ rotvec_to_R(s[:, None] * rv))
+    p, R = frames.array_from_tcp(tcp)
+    return Trajectory(p, R, np.full(len(s), MARK_MOVE, np.uint8), rate_hz,
+                      {"kind": "movel_model", "v": v, "a": a, "dist_m": d, "angle_rad": ang})
+
+
+def validate_move(frames: Frames, env: Envelope, limits, from_tcp: np.ndarray, to_tcp: np.ndarray,
+                  v: float, a: float) -> dict:
+    """Check one blocking linear move before it is sent; raise EnvelopeError on a violation.
+
+    The same limits as a streamed trajectory: validate_trajectory on movel_model (excursion,
+    radius, rotation, clearance, phantom speed and acceleration, TCP excursion, TCP step vs
+    ServoLimits, first pose vs the measured pose), plus the movel arguments themselves:
+    v <= env.max_speed_m_s and <= ServoLimits.max_speed_mps, a <= env.max_accel_m_s2.
+
+    :param frames: calibration frames
+    :type frames: Frames
+    :param env: envelope
+    :type env: Envelope
+    :param limits: armctl ServoLimits (TCP speed cap); None skips the TCP checks
+    :type limits: armctl.ServoLimits or None
+    :param from_tcp: measured TCP pose now, (6,)
+    :type from_tcp: ndarray
+    :param to_tcp: target TCP pose, (6,)
+    :type to_tcp: ndarray
+    :param v: movel speed, m/s
+    :type v: float
+    :param a: movel acceleration, m/s^2
+    :type a: float
+    :returns: validate_trajectory's maxima
+    :rtype: dict
+    """
+    if not (np.all(np.isfinite(to_tcp)) and v > 0 and a > 0):
+        raise EnvelopeError(f"move target not finite or v={v}, a={a} not positive; nothing was sent")
+    if v > env.max_speed_m_s * (1 + 1e-9):
+        raise EnvelopeError(f"move speed {v:.6g} m/s > envelope {env.max_speed_m_s:.6g} m/s; nothing was sent")
+    if a > env.max_accel_m_s2 * (1 + 1e-9):
+        raise EnvelopeError(f"move acceleration {a:.6g} m/s^2 > envelope {env.max_accel_m_s2:.6g}; nothing was sent")
+    if limits is not None and v > limits.max_speed_mps:
+        raise EnvelopeError(f"move speed {v:.6g} m/s > ServoLimits {limits.max_speed_mps:.6g} m/s; nothing was sent")
+    return validate_trajectory(movel_model(frames, from_tcp, to_tcp, v, a), frames, env, limits, current_tcp=from_tcp)
+
+
+def point_segment_distance(p: np.ndarray, a: np.ndarray, b: np.ndarray) -> float:
+    """:returns: distance from point ``p`` to the segment a-b (a point if a == b), m
+    :rtype: float
+    """
+    p, a, b = (np.asarray(x, float) for x in (p, a, b))
+    ab = b - a
+    L2 = float(ab @ ab)
+    s = 0.0 if L2 == 0.0 else min(max(float((p - a) @ ab) / L2, 0.0), 1.0)
+    return float(np.linalg.norm(p - (a + s * ab)))
+
+
 class RuntimeFence:
     """Checks every commanded target and every measured pose during streaming.
 

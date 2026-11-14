@@ -16,8 +16,10 @@ interface reference; its section 11 is the safety model.
 - That point's offset from the installed robot TCP is applied in Python only and lives in
   the session calibration file, along with the array axes in the robot frame, the home
   pose, your movement envelope and the clearance to the array face.
-- All motion is servo streaming at 125 Hz. Ground truth is the logged pose of the phantom
-  point in array axes, never the command.
+- Motion is servo streaming at 125 Hz, except Exp 1 staircases, which by default are blocking
+  linear moves (`EXP1_STAIR_MOVE_MODE = "move_pose"`, never run on hardware; `"servo"` keeps the
+  stream for comparison). Ground truth is the logged pose of the phantom point in array axes,
+  never the command.
 
 ```bash
 PY=~/.venvs/vpets_in_vitro/bin/python     # Python 3.14; the only env with histotripsy + armctl
@@ -31,7 +33,7 @@ cd ~/research/treatment_script/vpets_in_vitro_2026
 | `run_vpets.py` | **The one script to edit and run.** Your settings at the top; below them every action as a commented line. Uncomment what to run; each runs as its own process and asks go / skip / quit |
 | `live_view.py` | Live receive image (BasicPlotter) of any experiment pulse, with the running L2 score against a captured reference |
 | `view_data.py` | Viewer for a run file, a folder of runs, or checkout results |
-| `session_calibration.py` | Teach home and the array axes, state the envelope, guided direction check; writes the calibration file |
+| `session_calibration.py` | Teach home and the array axes (or state the axes as robot-base directions with `--axes-base=+y,-x`, set by `CAL_AXES_BASE`), state the envelope, guided direction check; writes the calibration file |
 | `hw_checkout.py` | Separately runnable hardware checks per subsystem (`--list`) |
 | `exp1_motion_regimes.py`, `exp1_analysis.py` | Experiment 1 |
 | `exp2_closed_loop.py`, `exp2_analysis.py` | Experiment 2 |
@@ -54,7 +56,8 @@ Each motion is run twice along the identical commanded path.
 | `live` | Interrogation pulse only. The boards compute the L2 norm against a reference held on the boards and return numbers; no test waveforms | 100 Hz, 10 Hz | The method as used in vivo. Reference phase waveforms are saved. Runs can be long |
 | `raw` | Every waveform: interrogation pulse plus the speckle events, written straight to disk | `RAW_FAST_HZ` (50 Hz), 10 Hz | For offline analyses and speckle tracking. One phase must fit one board buffer: about 78 s at 50 Hz, 282 s at 10 Hz, then a transfer of about 4 minutes |
 
-Every run is a reference phase (a few cycles of the motion) followed by a test phase. Run
+Every run is a reference phase (a few cycles of the motion) followed by a test phase; Exp 1
+staircases differ (below). Run
 names carry a fingerprint of the commanded path, and the analyses only treat a live run and
 a raw run as a pair when the phases and fingerprints are identical.
 
@@ -66,8 +69,22 @@ Does VPETS call the phantom "home" only when it is home, and how far must it mov
 
 - **Motions:** out-and-back excursions along the acoustic axis, each lateral axis, and
   rotation about the acoustic axis (22.5 mm at 25 mm/s; rotation values are placeholders),
-  with holds at home; and staircases of small steps (0.25 to 5 mm), each step out and back
-  in shuffled order.
+  with holds at home; and staircases of small steps (0.25, 0.5, 1, 2, 3 mm; rotation steps
+  are placeholders), each step out and back, 10 visits per step in shuffled order (stored seed).
+- **Staircases measure resolution.** Reference = 10 s with the arm holding at home (the
+  stationary set; its medoid goes to the boards). Test = the steps, live scores only. Live runs
+  then add a 10 s "drift" set at home with full waveforms (`REF_STILL_S`, `DRIFT_STILL_S`). A
+  10-visit raw staircase does not fit one 50 Hz segment and is refused (raw staircases deferred).
+- **Staircase moves (`EXP1_STAIR_MOVE_MODE`).** `"move_pose"` (default): each step is one blocking
+  move, then the hold, nothing sent while holding; reference and drift send no motion command.
+  The array program is sized from an upper bound of the sequence (752 s for 100 moves, against
+  ~4-8 min of real motion) and always runs to the end; the arm then sits at home. Commanded
+  targets and move/hold times are in `phases/test/moves`. `stair_rotation` is refused in this
+  mode (use `"servo"`). Run names carry `-movepose-`. Never run on hardware.
+- **Threshold chosen in analysis, not at acquisition.** For a stationary reference:
+  mean + k std of the set's distances to its medoid, k swept. Reported noise floors: ideal
+  (reference set), practical (returned-home holds of the test), the drift set to its own medoid,
+  and the drift set to the first reference. Detection vs step uses the logged displacement.
 - **Run:** `$PY exp1_motion_regimes.py --calibration <file> --regime axial --mode live --rate 100`
   (`--plan` prints durations and segments without touching a device).
 - **Outputs:** score against logged displacement with the decision shaded; accuracy,
@@ -103,6 +120,8 @@ Does VPETS respond when material away from the focus moves while the focal point
   that lever arm travels, same time course), `misset_<axis>` (the same ramps about a point
   3 mm off the focus).
 - **Run:** `$PY exp3_pivot_about_focus.py --calibration <file> --mode live --prf 100 --conditions pivot_x`
+  (a match condition with real devices also needs one `--match-mm`; in `run_vpets.py` that is
+  `exp3("match_x", "live", 100, match_mm=20)`, one line per lever arm)
 - **Outputs:** angle at first detection with the residual focal translation and the
   displacement of material at several depths at that moment; detection probability against
   angle; rotation-versus-translation lever arm; and, for raw runs, the split of the
@@ -136,10 +155,13 @@ variants) as the baseline, from the raw runs of any experiment.
 - You type `confirm` for the calibration summary, `go` before each motion, `ENABLE` once
   per run for high voltage. Anything else aborts.
 - High voltage is on only from just before a phase's acquisition until its data is back.
-- Every trajectory is validated against your envelope and the clearance before anything
-  connects; a runtime fence checks each setpoint and the measured pose.
-- Ctrl-C stops the stream, ends the array execution, switches the supply off and ends the
-  whole invocation.
+- Every trajectory, and every blocking move (again from the measured pose right before it is
+  sent), is validated against your envelope and the clearance before anything connects; a
+  runtime fence checks each setpoint and the measured pose (in blocking-move phases a monitor
+  thread checks the measured pose and its age every 4 ms and stops the arm).
+- Ctrl-C stops the stream (or the blocking move in flight, by `arm.stop()`), ends the array
+  execution, switches the supply off and ends the whole invocation. Live scores already
+  received are in the file (written every second), marked incomplete.
 - The supply output is forced off right after connecting, in case it was left on.
 - The fence checks the phantom's corners against the array only if you gave its dimensions
   at calibration. It cannot see a calibration that is wrong but self-consistent (a wrong
@@ -173,7 +195,7 @@ module that uses it). The table gives where each lives when a script is run dire
 
 | What | Where | Now |
 |---|---|---|
-| Receive window | `common/config.py` `RX_START_S`, `RX_DURATION_S` | 130 us + 100 us (the pig script uses 150 us) |
+| Receive window | `common/config.py` `RX_START_S`, `RX_DURATION_S` | 120 us + 80 us = 400 samples, every event (the pig script uses 150 us) |
 | Interrogation charge time and gain | `INTERROG_CT_S`, `INTERROG_GAIN_DB` | 0.4 us, 6 dB |
 | Raw high rate | `RAW_FAST_HZ` | 50 Hz; lower if the hardware cannot keep up |
 | Reference rule in live mode | `LIVE_REF_RULE` | `medoid` |
@@ -184,6 +206,6 @@ module that uses it). The table gives where each lives when a script is run dire
 
 ## Differences from the current pig scripts (deliberate)
 
-Receive starts at 130 us, not 150 us. The supply is enabled only around acquisitions. The
+Receive starts at 120 us, not 150 us. The supply is enabled only around acquisitions. The
 live test loop is a plain loop with no gate. A trigger fires on every interrogation pulse.
 The reference set is kept in the run file.

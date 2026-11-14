@@ -49,6 +49,17 @@ below then use it. Flags: `--robot-host <ROBOT_IP> --hardware --calibration <fil
 | `arm_rotation` | Small pivots about the phantom point: lag, tool swing, drift of the phantom point as logged | Lag ms, drift mm | `config.TRACKING_LAG_S`. Servo rotation has never been run on this arm |
 | `arm_long` | A 30 s stream: packet loss, settle | Loss %, settled yes/no | Pass: completes; streams over 15 s have never been run |
 
+**Blocking moves (exp1 staircases, `EXP1_STAIR_MOVE_MODE = "move_pose"`): NEVER RUN ON HARDWARE from
+this folder.** No checkout step covers them yet. Before the first staircase, with the arm alone,
+check by hand on the pendant log and the run file:
+
+| Item | Why |
+|---|---|
+| A 1 mm `move_pose` returns, and the logged pose settles on the target | armctl's own settle (1e-3 rad/s) may be below actual_qd noise: every move would then wait its full 2 s and log a warning; the hold still starts at the return |
+| Ctrl-C during a move stops the arm within ~40 ms | Stop of a blocking move from another thread is verified in armctl only, not through these scripts; armctl's stopl uses a hard-coded 3 m/s^2 |
+| The approach home is a blocking move in this mode | 5 mm/s, from at most 5 mm / 2 deg |
+| At-rest jitter: logged pose during holds versus a servo run | The reason for this mode; compare `arm_log/p_m` in the holds (`phases/test/moves`) |
+
 Also measure by hand, since no script can:
 
 | Item | How | Why |
@@ -70,6 +81,11 @@ asks you to jog back to home, then does the guided 3 mm check. It also asks for 
 edge lengths, the offset of its centre from the phantom point, and which face points at the
 array; none of these has a default. Typing `unknown` for the dimensions skips the corner
 check, and every run then prints a warning to verify corner clearance by eye.
+
+If you know the array axes as robot-base directions, state them instead of jogging:
+`--axes-base=<+z dir>,<+x dir>` (e.g. `--axes-base=+y,-x`; keep the `=`), or `CAL_AXES_BASE` in
+`run_vpets.py`. Only home is recorded and the arm stays there; the guided 3 mm check is the same
+and still catches a wrong sign. The calibration summary says whether the axes were stated or taught.
 
 | Item | Record | Notes |
 |---|---|---|
@@ -121,7 +137,7 @@ hardware; start it cold (`--array` only) first.
 
 | Item | Record | Sets |
 |---|---|---|
-| Arrival time of the focal echo | us after transmit | `config.RX_START_S` / `RX_DURATION_S` (now 130 us + 100 us; the pig uses 150 us) and the speckle gate centre `speckle_t_sys_s` |
+| Arrival time of the focal echo | us after transmit | `config.RX_START_S` / `RX_DURATION_S` (now 120 us + 80 us; the pig uses 150 us) and the speckle gate centre `speckle_t_sys_s` |
 | Rim-cluster echo SNR (7 elements each) | dB | `speckle_events.CT_SPECKLE_S` and gain (placeholders: 0.4 us, 6 dB) |
 | Full-aperture pulse level | Clipping yes/no | `speckle_events.CT_FULL_S` (placeholder 0.12 us) |
 | Element bandwidth | Fractional bandwidth of a focal echo | Speckle precision estimates assumed 0.4 |
@@ -160,6 +176,7 @@ Do these short, in this order, one invocation each:
 2. One raw run of the same motion at 10 Hz, then at `RAW_FAST_HZ`.
 3. The analysis on the 10 Hz pair: board scores against host scores, and the two logged paths.
 4. Look at where the automatic reference landed (the analysis prints its logged pose). If it is not at home, set `LIVE_REF_RULE = "home_medoid"`.
+5. One live staircase at 10 Hz (`--regime stair_axial --mode live --rate 10`): three phases (10 s still reference, steps, 10 s drift). With the default blocking moves the test phase's array program is sized from an upper bound, 752 s (12.5 min) for 100 moves, while the arm finishes after roughly 4-8 min and waits at home; check `phases/test/moves` attrs `arm_finished_before_array_end` is true. Live results are written every second, so an abort keeps them. Check the drift phase has waveforms (`view_data.py`): a raw (after_loop) program run after the live test program in the same session has not run on hardware. Raw staircases at 50 Hz are refused (more than one segment). `stair_rotation` needs `EXP1_STAIR_MOVE_MODE = "servo"`. For the servo comparison, run the same staircase with `"servo"` (about 4 min).
 
 ## 8. Things only real data can settle
 

@@ -165,8 +165,7 @@ def stream(tr: Trajectory, ctx: dict) -> dict:
         w.thread.join(3.0)
         raise
     res = w.join(1.0)
-    log = ctx["plog"].log()
-    sub = arm_io.PoseLog(*(getattr(log, k)[n0:] for k in ("host_t", "ctrl_t", "seq", "actual", "commanded", "qd")))
+    sub = ctx["plog"].since(n0)                     # not log(): the logger keeps running (arm_io.PoseLogger)
     rep = {"stream": res.__dict__, **arm_io.tracking_report(sub, ctx["frames"])}
     print(f"  sent {res.n_sent}/{res.n_total}, settled {res.settled}, lag {rep.get('best_lag_s', np.nan) * 1e3:.0f} ms, "
           f"max err {rep.get('max_err_zero_lag_m', np.nan) * 1e3:.2f} mm, "
@@ -206,9 +205,7 @@ def step_arm_packets(ctx: dict, ask) -> dict | None:
     plog = ctx["plog"]
     n0 = plog.n_rows()
     time.sleep(IDLE_S)
-    log = plog.log()
-    rep = arm_io.packet_report(arm_io.PoseLog(*(getattr(log, k)[n0:] for k in
-                                                ("host_t", "ctrl_t", "seq", "actual", "commanded", "qd"))))
+    rep = arm_io.packet_report(plog.since(n0))
     print("  packets:", rep)
     return rep
 
@@ -265,9 +262,7 @@ def step_arm_long(ctx: dict, ask) -> dict | None:
     tr = tilted_ellipse((0, 0, 1), (1, 0, 0), C.ELLIPSE_A_M * LONG_SCALE, C.ELLIPSE_B_M * LONG_SCALE, n_cycles=n)
     n0 = ctx["plog"].n_rows()
     rep = stream(tr, ctx)
-    log = ctx["plog"].log()
-    rep["packets"] = arm_io.packet_report(arm_io.PoseLog(*(getattr(log, k)[n0:] for k in
-                                                           ("host_t", "ctrl_t", "seq", "actual", "commanded", "qd"))))
+    rep["packets"] = arm_io.packet_report(ctx["plog"].since(n0))
     return rep
 
 

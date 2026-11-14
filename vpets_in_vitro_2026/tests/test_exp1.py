@@ -8,7 +8,13 @@ import pytest
 
 import exp1_analysis as A
 import exp1_motion_regimes as M
-from common import arm_io, config as C, events, geometry as G, runfile
+from common import arm_io, config as C, events, geometry as G, runfile, session, vpets as V
+
+
+@pytest.fixture(autouse=True)
+def servo_staircases(monkeypatch):
+    """These tests cover the streamed staircases (STAIR_MOVE_MODE "servo"); blocking moves: test_move_pose.py."""
+    monkeypatch.setattr(M, "STAIR_MOVE_MODE", "servo")
 
 
 # ---- acquisition script --------------------------------------------------------------
@@ -19,7 +25,8 @@ def test_all_regimes_valid(mode, monkeypatch, frames, envelope):
     for regime in M.REGIMES:
         phases, params = M.build_phases(regime, 100.0, ev, C.MODE_LIVE)
         assert all(p.mode == C.MODE_LIVE for p in phases)
-        assert [p.role for p in phases] == ["reference", "test"] and phases[1].reference_phase == "reference"
+        roles = ["reference", "test"] + ([C.ROLE_DRIFT] if regime.startswith("stair_") else [])
+        assert [p.role for p in phases] == roles and all(p.reference_phase == "reference" for p in phases[1:])
         for ph in phases:
             tr = ph.trajectory
             assert np.allclose(tr.p[[0, -1]], 0) and np.allclose(tr.R[[0, -1]], np.eye(3))
@@ -54,16 +61,22 @@ def test_staircase_order():
     assert cum.meta["order"] == sorted(cum.meta["order"])
 
 
-def test_pairing_and_one_segment():
-    """Live and raw runs of one motion share every phase's commanded path; defaults fit one raw segment."""
+def test_pairing_and_segments():
+    """Live and raw runs of one motion share the reference and test paths; excursion regimes fit one
+    raw segment; a 10-visit raw staircase at RAW_FAST_HZ does not and is refused; live never is."""
     for regime in M.REGIMES:
         hashes = []
         for mode in M.MODES:
             for prf in events.rates(mode):
                 phases, _ = M.build_phases(regime, prf, events.event_list(prf, mode), mode, repeat=2)
-                hashes.append(tuple(G.trajectory_hash(p.trajectory) for p in phases))
+                hashes.append(tuple(G.trajectory_hash(p.trajectory) for p in phases[:2]))
+                assert [p.name for p in phases[2:]] == (["drift"] if regime.startswith("stair_") and mode == "live"
+                                                        else [])
                 _, problems = M.check_plan(phases)
-                assert not problems, problems
+                if not regime.startswith("stair_") or mode == C.MODE_LIVE:
+                    assert not problems, problems
+                elif prf == C.RAW_FAST_HZ:
+                    assert problems and "raw phase test" in problems[0]
         assert len(set(hashes)) == 1
     phases = M.build_phases("stair_axial", 50.0, events.event_list(50.0, "raw"), "raw", repeat=2)[0]
     mid = M.motion_id("stair_axial", 2, phases)
@@ -98,7 +111,46 @@ def test_cli_refusals(cal_path, capsys):
         M.main(["--calibration", cal_path, "--all", "--plan", "--robot-host", "192.0.2.1"])
     assert M.main(["--calibration", cal_path, "--all", "--plan"]) == []
     out = capsys.readouterr().out
-    assert "_raw_50hz" in out and "stair-rotation-r1-" in out and "_live_100hz" in out and "PROBLEM" not in out
+    assert "_raw_50hz" in out and "stair-rotation-r1-" in out and "_live_100hz" in out
+    probs = [ln for ln in out.splitlines() if ln.startswith("PROBLEM")]
+    assert probs and all(ln.startswith("PROBLEM: raw phase test") for ln in probs)   # only raw staircases
+
+
+def test_staircase_defaults():
+    """Translation steps 0.25-3 mm (no 5 mm), 10 visits each, shuffled by the seed; rotation steps untouched."""
+    assert np.allclose(M.STAIR_STEPS_M, np.array([0.25, 0.5, 1.0, 2.0, 3.0]) * 1e-3)
+    assert np.allclose(C.STAIR_LEVELS_M, M.STAIR_STEPS_M)
+    assert np.allclose(M.STAIR_STEPS_RAD, np.deg2rad([0.1, 0.25, 0.5, 1.0, 2.0, 4.0]))
+    assert M.STAIR_REPEATS == 10 and M.STAIR_REF_MOTION == "still"
+    for regime, levels in (("stair_axial", M.STAIR_STEPS_M), ("stair_rotation", M.STAIR_STEPS_RAD)):
+        order = np.array(M.staircase_trajectory(regime, mode="from_home").meta["order"])
+        assert len(order) == 10 * len(levels)
+        assert all(np.sum(np.isclose(order, lv)) == 10 for lv in levels)
+        assert order.tolist() == M.staircase_trajectory(regime, mode="from_home").meta["order"]   # stored seed
+
+
+def test_still_reference_and_drift_phases():
+    """Live staircase: pure-hold reference (live_ref), test (live_test), pure-hold drift fetched as raw."""
+    ev = events.event_list(100.0, C.MODE_LIVE)
+    phases, params = M.build_phases("stair_axial", 100.0, ev, C.MODE_LIVE)
+    ref, test, drift = phases
+    for ph, dur in ((ref, M.REF_STILL_S), (drift, M.DRIFT_STILL_S)):
+        tr = ph.trajectory
+        assert np.all(tr.p == 0) and np.all(tr.R == np.eye(3)) and np.all(tr.mark == G.MARK_HOLD)
+        assert tr.duration_s == pytest.approx(dur)
+    assert (ref.kind, test.kind, drift.kind) == ("live_ref", "live_test", "raw")
+    assert drift.role == C.ROLE_DRIFT and drift.mode == C.MODE_LIVE and drift.reference_phase == "reference"
+    session._check_phases(phases)                                         # drift names the loaded reference
+    pl = session.plan(phases, 238)
+    assert pl["reference"]["n_iter"] == int(M.REF_STILL_S * 100) and pl["drift"]["n_iter"] == int(M.DRIFT_STILL_S * 100)
+    assert pl["drift"]["n_seg"] == 1
+    assert params["ref_motion"] == "still" and params["drift_phase"]
+    assert params["ref_still_s"] == M.REF_STILL_S and params["drift_still_s"] == M.DRIFT_STILL_S
+    raw, rp = M.build_phases("stair_axial", 10.0, events.event_list(10.0, C.MODE_RAW), C.MODE_RAW)
+    assert [p.name for p in raw] == ["reference", "test"] and not rp["drift_phase"] and rp["ref_motion"] == "still"
+    exc, ep = M.build_phases("axial", 100.0, ev, C.MODE_LIVE)
+    assert [p.name for p in exc] == ["reference", "test"] and ep["ref_motion"] == "excursion"
+    assert exc[0].trajectory.meta["kind"] == "excursion"
 
 
 # ---- analysis helpers -----------------------------------------------------------------
@@ -159,12 +211,69 @@ def test_psychometric_recovers():
     assert allhit["p50"]["bound"] == "<=" and allhit["p50"]["x_interp"] == pytest.approx(lv[0])
 
 
+def test_noise_floor_rule():
+    d = np.array([10.0, 12.0, 14.0, 16.0])
+    assert V.noise_floor_threshold(d, 2.0) == pytest.approx(d.mean() + 2 * d.std())
+    assert np.allclose(V.rule_threshold(d, [0, 1], V.RULE_FLOOR), d.mean() + np.array([0, 1]) * d.std())
+    assert V.rule_threshold(d, 1.0, V.RULE_UPPER) == pytest.approx(V.upper_cluster_threshold(d, 1.0))
+    with pytest.raises(ValueError):
+        V.rule_threshold(d, 1.0, "guess")
+    # the rule comes from the stored attribute only; files without it keep the old rule
+    assert A.threshold_rule_of({"ref_motion": "still"}) == V.RULE_FLOOR
+    assert A.threshold_rule_of({"ref_motion": "excursion"}) == V.RULE_UPPER
+    assert A.threshold_rule_of({"stair_ref_motion": "excursion"}) == V.RULE_UPPER == A.threshold_rule_of({})
+    ref = V.Reference(np.zeros((1, 1)), 0, np.arange(5), d)
+    ops = A.operating_points(ref, np.array([1.0, 50.0]), np.array([0, 1]), rule=V.RULE_FLOOR)
+    assert ops["k=3"]["threshold"] == pytest.approx(d.mean() + 3 * d.std())
+    assert A.k_equivalent(ref, ops["k=3"]["threshold"], V.RULE_FLOOR) == pytest.approx(3.0)
+    sw = V.sweep_k_scores(np.array([11.0, 40.0]), d, np.array([0.0, 3.0]), np.array([False, True]), V.RULE_FLOOR)
+    assert np.allclose(sw["threshold"], d.mean() + np.array([0.0, 3.0]) * d.std())
+    # practical floor: held home pulses AFTER the first displaced one (initial hold excluded)
+    lab = np.array([0, 0, 1, 1, -1, 0, 0, 1, 0])
+    held = np.array([1, 1, 1, 0, 0, 1, 0, 1, 1], bool)
+    assert A.returned_home_mask(lab, held).tolist() == [0, 0, 0, 0, 0, 1, 0, 0, 1]
+    assert not A.returned_home_mask(np.zeros(4, int), np.ones(4, bool)).any()
+    fs = A.floor_stats(np.array([1.0, 2.0, 3.0, np.nan]), {"k=3": 2.5})
+    assert fs["n"] == 4 and fs["n_invalid"] == 1 and fs["median"] == 2.0
+    assert fs["frac_called_displaced"]["k=3"] == pytest.approx(0.5)            # 3.0 and the NaN
+
+
+def _stair_rd(gain: float) -> dict:
+    """Synthetic translation staircase: holds at gain x each commanded step with home holds between;
+    the score is 'displaced' exactly when the LOGGED displacement exceeds 0.8 mm."""
+    levels = np.array([0.25, 0.5, 1.0, 2.0, 3.0]) * 1e-3
+    prf, seg = 50.0, 100                                                # 2 s holds
+    disp = np.concatenate([np.zeros(seg)] + [np.r_[np.full(seg, gain * lv), np.zeros(seg)] for lv in levels])
+    t = np.arange(len(disp)) / prf
+    p = np.zeros((len(t), 3))
+    p[:, 2] = disp
+    arm_t = np.arange(0, t[-1], 1 / 125)
+    arm_p = np.zeros((len(arm_t), 3))
+    arm_p[:, 2] = np.interp(arm_t, t, disp)
+    return {"params": {"staircase": True, "dof": "translation", "stair_steps_m": levels.tolist()}, "t": t, "p_m": p,
+            "ang_rad": np.zeros(len(t)), "arm_t": arm_t, "arm_p": arm_p, "arm_ang": np.zeros(len(arm_t)),
+            "score": np.where(disp > 0.8e-3, 100.0, 1.0)}
+
+
+def test_staircase_curve_uses_logged_displacement():
+    """The x axis of detection vs step is the logged displacement; the commanded steps are kept."""
+    rd = _stair_rd(0.9)                                                  # the arm reaches 90 % of each step
+    s = np.linalg.norm(rd["p_m"], axis=1)
+    st = A.staircase_curve(rd, s, A.truth_labels(rd["p_m"], rd["ang_rad"], rd["t"]), {"k=3": {"threshold": 10.0}})
+    assert st["x_axis"] == "logged" and np.allclose(st["levels"], np.array([0.25, 0.5, 1, 2, 3]) * 1e-3)
+    assert np.allclose(st["x_logged"], 0.9 * st["levels"])
+    cu = st["curves"]["k=3"]
+    assert cu["p"].tolist() == [0.0, 0.0, 1.0, 1.0, 1.0]
+    assert cu["fit"]["bracket"] == pytest.approx([0.45e-3, 0.9e-3])       # logged, not the commanded 0.5-1 mm
+
+
 # ---- end to end (fake arm, synthetic array, short motions) ---------------------------------
 @pytest.fixture
 def short_motion(monkeypatch):
     for k, v in {"EXCURSION_M": 0.004, "EXCURSION_SPEED_M_S": 0.01, "HOLD_S": 0.5, "N_EXCURSIONS": 2,
                  "REF_CYCLES": 1, "ROT_EXCURSION_RAD": np.deg2rad(2.0), "STAIR_STEPS_RAD": np.deg2rad([0.3, 1.5]),
-                 "STAIR_STEPS_M": np.array([0.3e-3, 1.5e-3]), "STAIR_REPEATS": 1, "STAIR_HOLD_S": 0.5}.items():
+                 "STAIR_STEPS_M": np.array([0.3e-3, 1.5e-3]), "STAIR_REPEATS": 1, "STAIR_HOLD_S": 0.5,
+                 "REF_STILL_S": 2.0, "DRIFT_STILL_S": 2.0}.items():
         monkeypatch.setattr(M, k, v)
 
 
@@ -183,6 +292,20 @@ def test_end_to_end(tmp_path, cal_path, short_motion, capsys, monkeypatch):
     with runfile.RunFile(paths[0]) as rf:
         assert rf.params["exp1"]["motion_id"] == names[0]["motion_id"] and rf.phase("test").mode == "live"
         assert rf.phase_names == ["reference", "test"] and not rf.attrs["aborted"]
+    with runfile.RunFile(paths[2]) as rf:                                   # live staircase: still ref, test, drift
+        assert rf.phase_names == ["reference", "test", "drift"] and rf.params["exp1"]["ref_motion"] == "still"
+        ref, drift = rf.phase("reference"), rf.phase("drift")
+        tr = ref.g["trajectory"]
+        assert np.all(tr["p_m"][()] == 0) and np.all(tr["rotvec"][()] == 0) and ref.trajectory_meta["kind"] == "reference_still"
+        wfs = ref.wfs("interrogation")
+        lr = ref.live_reference
+        assert wfs.shape[:2] == (20, 16) and lr["n_set"] == 20 and lr["rule"] == "medoid"
+        assert lr["index"] == V.medoid(wfs) and np.array_equal(lr["wf"], wfs[lr["index"]])   # the medoid was loaded
+        assert np.allclose(lr["d_set"], np.delete(V.sq_distance(wfs, lr["wf"]), lr["index"]))
+        dw = drift.wfs("interrogation")
+        assert drift.role == C.ROLE_DRIFT and drift.mode == "live" and drift.reference_phase == "reference"
+        assert dw.shape == (20, 16, drift.events[0].n_samples) and drift.live == {} and drift.board_t.shape == (20, 16)
+        assert drift.table("segments")["complete"].all()
     with pytest.raises(SystemExit):                                         # run files are never overwritten
         M.main(common + ["--regime", "axial", "--mode", "live"])
 
@@ -202,6 +325,17 @@ def test_end_to_end(tmp_path, cal_path, short_motion, capsys, monkeypatch):
     assert raw["alt"]["home_medoid"]["medoid"]["disp_mm"] <= C.LIVE_HOME_TOL_M * 1e3 + 1e-9
     assert "offset_ms" in raw["time_offset"] and "offset_ms" in live["time_offset"]
     assert st["dof"] == "rotation" and st["staircase_curve"]["n"].min() > 0
+    assert live["threshold_rule"] == raw["threshold_rule"] == V.RULE_UPPER and live["noise_floors"] is None
+    assert st["threshold_rule"] == V.RULE_FLOOR and st["staircase_curve"]["x_axis"] == "logged"
+    assert np.all(np.isfinite(st["staircase_curve"]["x_logged"]))
+    nf = st["noise_floors"]
+    assert nf["ideal"]["n"] == 19 and nf["ideal"]["n_not_home_logged"] == 0
+    assert nf["drift"]["n"] + nf["drift"]["n_not_home_logged"] == 20 and nf["drift"]["n"] > 10
+    assert nf["practical"]["n"] > 0 and np.isfinite(nf["practical"]["median"])
+    assert nf["drift"]["frac_called_displaced"]["k=3"] < 0.5                  # the floor held in a still synthetic run
+    assert nf["drift_own"]["n"] == 19 and nf["drift_own"]["n_set"] == 20      # second set's own floor, medoid excluded
+    assert 0 <= nf["drift_own"]["medoid_index"] < 20 and np.isfinite(nf["drift_own"]["median"])
+    assert (tmp_path / "an" / st["name"] / "figures" / "noise_floors.png").exists()
     (pair,) = out["pairs"]
     assert pair["same_commanded_paths"] and pair["path"]["max_mm"] < 0.3
     held = pair["scores"]["same_ref"]["held"]

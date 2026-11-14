@@ -248,12 +248,12 @@ def test_lazy_pulse_reads_raw(runs, wfs_reads, monkeypatch):
         n = m.n_pulses("test", "interrogation")
         assert n > 20
         rec = m.pulse("test", "interrogation", 7)
-        assert rec.shape == (16, 500) and rec.dtype == np.int16
+        assert rec.shape == (16, 400) and rec.dtype == np.int16
         assert wfs_reads == [("/phases/test/wfs/interrogation", 1)]
         with runfile.RunFile(runs["raw"]) as rf:
             assert np.array_equal(rec, rf.phase("test").wfs("interrogation", slice(7, 8))[0])
         wfs_reads.clear()
-        monkeypatch.setattr(view_data, "SCORE_MAX_BYTES", 16 * 500 * 2 * (n // 4))   # force subsampling
+        monkeypatch.setattr(view_data, "SCORE_MAX_BYTES", 16 * 400 * 2 * (n // 4))   # force subsampling
         monkeypatch.setattr(view_data, "VIEW_REF_MAX_PULSES", 8)
         monkeypatch.setattr(view_data, "SCORE_CHUNK", 3)
         tl = m.timeline("test", "interrogation")
@@ -279,10 +279,10 @@ def test_live_run_timeline(runs, wfs_reads):
         assert np.array_equal(tl["score"], stored) and (tl["idx"] == -1).all()
         assert not [r for r in wfs_reads if r[0].startswith("/phases/test/")]
         wf, d_set, note = m.reference("test", "interrogation")
-        assert wf.shape == (16, 500) and "live reference" in note and tl["threshold"] is not None
+        assert wf.shape == (16, 400) and "live reference" in note and tl["threshold"] is not None
         assert np.nanmax(tl["score"]) > 10 * np.nanmin(tl["score"])
         rec = m.pulse("reference", "interrogation", 2)
-        assert rec.shape == (16, 500)
+        assert rec.shape == (16, 400)
     finally:
         m.close()
 

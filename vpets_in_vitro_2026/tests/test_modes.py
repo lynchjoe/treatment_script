@@ -180,7 +180,7 @@ def test_live_run_file(paired_runs):
         ref, test = rf.phase("reference"), rf.phase("test")
         assert ref.mode == test.mode == C.MODE_LIVE
         lr = ref.live_reference
-        assert lr["rule"] == "home_medoid" and lr["wf"].shape == (16, 500)
+        assert lr["rule"] == "home_medoid" and lr["wf"].shape == (16, 400)
         assert np.linalg.norm(lr["p_m"]) < C.LIVE_HOME_TOL_M
         assert np.array_equal(ref.wfs("interrogation")[lr["index"]], lr["wf"])
         lv = test.live
@@ -204,7 +204,7 @@ def test_raw_run_streamed_and_paired(paired_runs):
     with runfile.RunFile(paired_runs[C.MODE_RAW]) as rf:
         t = rf.phase("test")
         n = rf.params["phases"]["test"]["n_iter"]
-        assert t.mode == C.MODE_RAW and t.wfs("interrogation").shape == (n, 16, 500)
+        assert t.mode == C.MODE_RAW and t.wfs("interrogation").shape == (n, 16, 400)
         assert t.board_t.shape == (n, 16) and len(t.table("extra")["true_host_fire_t"]) == n
         al = sync.align_phase(rf, "test")
         assert np.abs(al.pulse_host_t - t.table("extra")["true_host_fire_t"]).max() < 1e-3

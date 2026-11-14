@@ -98,7 +98,7 @@ def test_rim_rule_matches_spec_and_layout():
         for e in ev:
             e.validate()
             assert all(good_tx[list(g.elements)].all() for g in e.tx)
-            assert e.n_samples == 400 and e.rx_start_s - e.tx[0].at_s == pytest.approx(150e-6)
+            assert e.n_samples == 400 and e.rx_start_s - e.tx[0].at_s == pytest.approx(120e-6)
             assert not e.trigger and e.tx[0].focus_m is None
         fo = dict(zip([e.name for e in full], SE.fire_offsets(full, prf)))
         if SE.wants_repeats(prf):

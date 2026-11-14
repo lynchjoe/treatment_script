@@ -18,11 +18,27 @@ MotionError after good streams, docs/hardware_tests.md:152,155).
 
 "Commanded pose" per packet is the setpoint this process last wrote before the packet's
 host receipt. The controller's own target_TCP_pose is not in armctl's recipe
-(backends/universal_robots/recipes.xml) and adding it needs an armctl change.
+(backends/universal_robots/recipes.xml) and adding it needs an armctl change. During
+blocking moves (MoveSequenceWorker) no setpoint is in effect, so it is NaN.
+
+Blocking moves (exp1 staircases with STAIR_MOVE_MODE "move_pose"; never run on hardware):
+
+- ``arm.move_pose(Pose, MotionParams(velocity, acceleration, blend_radius=0.0), settle=True)``
+  (AC driver.py:562-573): one movel through armctl.urp's register handshake on the same RTDE
+  connection as servo (AC docs/ur_driver_notes.md:614-643); blocks until done_seq, then
+  armctl's settle (|qd| < 1e-3 rad/s for 4 packets, or warns after 2 s, AC driver.py:1006-1027).
+  Raises URTimeoutError (arm already stopped) past ``move_timeout`` (AC driver.py:154-158).
+- Stop: ``arm.stop()`` from another thread writes IDLE; the script kills the motion thread and
+  runs stopl at its hard-coded 3 m/s^2 (AC polyscope/armctl_lib.script:57-58, 121-130); the
+  blocked move_pose then raises MotionError "interrupted" (hardware-verified in armctl
+  2026-11-04, ~40 ms). A stop written in the window between move_pose's mode write and its seq
+  write can be lost (AC driver.py:968-975, unlocked); MoveSequenceWorker._halt repeats stop()
+  every 50 ms while a move is in flight to cover it.
 """
 
 from __future__ import annotations
 
+import bisect
 import contextlib
 import logging
 import threading
@@ -32,13 +48,15 @@ from types import SimpleNamespace
 from typing import Callable, Iterator
 
 import numpy as np
-from armctl import JointState, Pose, ServoLimits
+from armctl import JointState, MotionParams, Pose, ServoLimits
 from armctl.core.base import RobotArm, ServoGuard
 from armctl.core.exceptions import ArmConnectionError, MotionError, SafetyError
-from armctl.backends.universal_robots.driver import _StateBuffer
+from armctl.backends.universal_robots.driver import SETTLE_TIMEOUT_S as AC_SETTLE_TIMEOUT_S
+from armctl.backends.universal_robots.driver import _StateBuffer, move_timeout, trapezoid_time
 
 from . import config as C
-from .geometry import FenceViolation, RuntimeFence, rot_angle, rotvec_to_R
+from .geometry import (FenceViolation, Frames, RuntimeFence, R_to_rotvec, point_segment_distance, rot_angle,
+                       rotvec_to_R, trapezoid_profile, validate_move)
 
 logger = logging.getLogger(__name__)
 
@@ -155,6 +173,9 @@ class PoseLog:
     :ivar actual: actual_TCP_pose, (n, 6)
     :ivar commanded: setpoint in effect at receipt, NaN if none, (n, 6)
     :ivar qd: actual_qd, (n, 6) rad/s
+    :ivar logger_lag_s: per row, perf_counter when the logger copied the packet minus host_t
+        (what ``arm.get_state_age()`` returned at that moment), (n,) float32 s; None when not
+        recorded (windows, slices, older files)
     """
     host_t: np.ndarray
     ctrl_t: np.ndarray
@@ -162,6 +183,7 @@ class PoseLog:
     actual: np.ndarray
     commanded: np.ndarray
     qd: np.ndarray
+    logger_lag_s: np.ndarray | None = None
 
     @classmethod
     def from_rows(cls, rows: np.ndarray) -> "PoseLog":
@@ -182,7 +204,17 @@ class PoseLogger:
     Waits on the driver's state buffer and copies (state, stamp, seq) under its lock,
     so the pose and its host time are from the same packet (fixes the race the scout
     found in PoseTrace, robot-arm-control examples/histotripsy_experiment.py:184-198).
-    The work per packet is one tuple append.
+    The work per packet is one tuple append (plus one float for the logger lag).
+
+    Mid-run readers must not convert the whole log: ``log()`` is one GIL-holding numpy call
+    over every row (~45 ms at 100k rows), and armctl's reader keeps only the newest packet,
+    so any hold > 8 ms drops packets. Use ``latest()``, ``window(t0, t1)`` or ``since(i0)``;
+    ``log()`` / ``stop()`` are for after the run. Rows are append-only and sorted by host_t
+    (the reader's perf_counter stamp at publish).
+
+    Not recorded: the packet's age when the reader published it and armctl's skipped-packet
+    count. armctl exposes neither publicly (the RTDE object's ``skipped_package_count`` sits
+    on the private ``URArm._con``); skips show as ctrl_t steps (packet_report ``ctrl_dropped``).
 
     :param arm: connected arm (URArm or FakeURArm)
     :type arm: RobotArm
@@ -194,6 +226,7 @@ class PoseLogger:
         self.arm = arm
         self.setpoints = setpoints
         self._rows: list[tuple] = []
+        self._lag: list[float] = []          # appended before its row, so len(_lag) >= len(_rows) mid-run
         self._stop = threading.Event()
         self._latest: tuple | None = None
         self._latest_lock = threading.Lock()
@@ -221,11 +254,54 @@ class PoseLogger:
         return self.log()
 
     def log(self) -> PoseLog:
-        """:returns: a snapshot of the log so far
+        """Snapshot of the whole log. O(n) with the GIL held: after the run only (class docstring).
+
+        :returns: every row so far, with logger_lag_s
         :rtype: PoseLog
         """
         rows = list(self._rows)
-        return PoseLog.from_rows(np.array(rows) if rows else np.zeros((0, LOG_COLS)))
+        n = len(rows)
+        lag = np.array(self._lag[:n], np.float32)
+        log = PoseLog.from_rows(np.array(rows) if rows else np.zeros((0, LOG_COLS)))
+        log.logger_lag_s = lag if len(lag) == n else None
+        return log
+
+    def window(self, t0: float, t1: float) -> PoseLog:
+        """Rows with host_t in [t0, t1], plus one row either side, and at least two rows when the
+        log has two, so interpolation and clipping to the window ends give the same result as on
+        the whole log. Cost O(log n + window): binary search, then only the slice is converted.
+
+        :param t0: window start, host perf_counter s
+        :type t0: float
+        :param t1: window end, host perf_counter s (swapped with t0 if smaller)
+        :type t1: float
+        :returns: the rows (empty only when the log is empty); logger_lag_s None
+        :rtype: PoseLog
+        """
+        rows = self._rows
+        n = len(rows)
+        if n == 0:
+            return PoseLog.from_rows(np.zeros((0, LOG_COLS)))
+        t0, t1 = (t0, t1) if t0 <= t1 else (t1, t0)
+        key = lambda r: r[0]  # noqa: E731
+        i0 = max(0, bisect.bisect_left(rows, t0, 0, n, key=key) - 1)
+        i0 = bisect.bisect_left(rows, rows[i0][0], 0, i0 + 1, key=key)     # first of equal stamps (interp_pose keeps it)
+        i1 = min(n, bisect.bisect_right(rows, t1, 0, n, key=key) + 1)
+        if i1 - i0 < 2:
+            i0 = max(0, min(i0, n - 2))
+            i1 = min(n, i0 + 2)
+        return PoseLog.from_rows(np.array(rows[i0:i1]))
+
+    def since(self, i0: int) -> PoseLog:
+        """Rows from index ``i0`` (a previous ``n_rows()``) to now. Cost O(rows since i0).
+
+        :param i0: first row
+        :type i0: int
+        :returns: the rows; logger_lag_s None
+        :rtype: PoseLog
+        """
+        part = self._rows[i0:]
+        return PoseLog.from_rows(np.array(part) if part else np.zeros((0, LOG_COLS)))
 
     def n_rows(self) -> int:
         """:returns: packets logged so far
@@ -254,10 +330,12 @@ class PoseLogger:
                     if buf._seq == last or buf._state is None:
                         continue
                     st, stamp, last = buf._state, buf._stamp, buf._seq
+                    lag = time.perf_counter() - stamp                    # = buf.age() = arm.get_state_age() now
                 cmd = self.setpoints.get()
                 row = (stamp, float(st.timestamp), float(last), *map(float, st.actual_TCP_pose),
                        *(nan6 if cmd is None else map(float, cmd)), 0.0 if cmd is None else 1.0,
                        *map(float, st.actual_qd))
+                self._lag.append(lag)
                 self._rows.append(row)
                 with self._latest_lock:
                     self._latest = row
@@ -502,6 +580,16 @@ class ArmWorker:
         """
         return self.thread.is_alive()
 
+    def request_stop(self) -> None:
+        """End the stream early (end_servo -> controlled stop), same call as MoveSequenceWorker's."""
+        self.stop_event.set()
+
+    def wait(self, timeout: float) -> None:
+        """:param timeout: join timeout, s (never raises)
+        :type timeout: float
+        """
+        self.thread.join(timeout)
+
     def join(self, timeout: float | None = None) -> StreamResult:
         """Join and return the result, re-raising the worker's exception.
 
@@ -516,6 +604,377 @@ class ArmWorker:
         if "exc" in self.box:
             raise self.box["exc"]
         return self.box["result"]
+
+
+# ---- blocking moves -------------------------------------------------------------------
+@dataclass
+class MoveStep:
+    """One blocking linear move, then a hold timed from the moment the move returns.
+
+    :ivar target_p_m: phantom-point target in A, (3,) m
+    :ivar target_R: phantom rotation target relative to home, (3, 3)
+    :ivar hold_s: hold after the move returns, s
+    :ivar level: staircase level this move goes to (m or rad; 0 for a return home)
+    :ivar label: "step" (out to a level) or "home"
+    """
+    target_p_m: np.ndarray
+    target_R: np.ndarray
+    hold_s: float
+    level: float = 0.0
+    label: str = "step"
+
+
+@dataclass
+class MovePlan:
+    """The arm side of a blocking-move phase: an initial hold where the arm is, then the steps.
+    ``steps == []`` is an arm-still phase: no motion command at all, logger and fence only.
+
+    :ivar steps: moves in order, list of MoveStep
+    :ivar speed_m_s: movel velocity of every step, m/s
+    :ivar accel_m_s2: movel acceleration of every step, m/s^2
+    :ivar initial_hold_s: hold before the first move, s
+    :ivar duration_bound_s: upper bound of the whole sequence (plan_duration_bound; the array
+        program length of the phase), s
+    :ivar bound_note: how the bound was formed (stored in the file)
+    """
+    steps: list
+    speed_m_s: float
+    accel_m_s2: float
+    initial_hold_s: float
+    duration_bound_s: float
+    bound_note: str = ""
+
+    def meta(self) -> dict:
+        """:returns: JSON-able description
+        :rtype: dict
+        """
+        return {"n_steps": len(self.steps), "speed_m_s": self.speed_m_s, "accel_m_s2": self.accel_m_s2,
+                "initial_hold_s": self.initial_hold_s, "duration_bound_s": self.duration_bound_s,
+                "bound_note": self.bound_note, "settle": True}
+
+
+def move_time_bound(dist_m: float, angle_rad: float, v: float, a: float) -> float:
+    """Upper bound of one blocking move from issue to return.
+
+    armctl's own timeout at slider 100 % (preflight enforces the slider), past which
+    move_pose stops the arm and raises (AC driver.py:154-158, 991-1004); + armctl's settle
+    timeout, after which it warns and returns (AC driver.py:1006-1027); + C.MOVE_OVERHEAD_S for
+    the per-move validation and packet waits. The timeout is floored at 3 s, so a sub-mm step
+    is bounded at ~5.5 s although it takes well under 1 s nominally.
+
+    :param dist_m: TCP translation (= phantom translation for a pure translation), m
+    :type dist_m: float
+    :param angle_rad: TCP rotation, rad
+    :type angle_rad: float
+    :param v: movel velocity, m/s
+    :type v: float
+    :param a: movel acceleration, m/s^2
+    :type a: float
+    :returns: bound, s
+    :rtype: float
+    """
+    est = max(trapezoid_time(dist_m, v, a), trapezoid_time(angle_rad, v, a))
+    return move_timeout(est, 1.0) + AC_SETTLE_TIMEOUT_S + C.MOVE_OVERHEAD_S
+
+
+def plan_duration_bound(steps: list, v: float, a: float, initial_hold_s: float,
+                        start_p: np.ndarray = np.zeros(3), start_R: np.ndarray = np.eye(3)) -> float:
+    """Upper bound of a move sequence: initial hold + sum over steps of move_time_bound + hold.
+    Distances are phantom distances, equal to TCP distances for translations at fixed R.
+
+    :param steps: moves, list of MoveStep
+    :type steps: list
+    :param v: movel velocity, m/s
+    :type v: float
+    :param a: movel acceleration, m/s^2
+    :type a: float
+    :param initial_hold_s: hold before the first move, s
+    :type initial_hold_s: float
+    :param start_p: phantom position before the first move, (3,) m
+    :type start_p: ndarray
+    :param start_R: phantom rotation before the first move, (3, 3)
+    :type start_R: ndarray
+    :returns: bound, s
+    :rtype: float
+    """
+    total, p, R = float(initial_hold_s), np.asarray(start_p, float), np.asarray(start_R, float)
+    for st in steps:
+        d = float(np.linalg.norm(np.asarray(st.target_p_m) - p))
+        ang = float(rot_angle(R.T @ np.asarray(st.target_R)))
+        total += move_time_bound(d, ang, v, a) + st.hold_s
+        p, R = np.asarray(st.target_p_m, float), np.asarray(st.target_R, float)
+    return total
+
+
+def validate_plan(plan: MovePlan, frames: Frames, env, limits: ServoLimits | None) -> None:
+    """Check every move of a plan from home along its nominal targets (geometry.validate_move),
+    before any device is touched; the sequence must end at home.
+
+    :param plan: plan
+    :type plan: MovePlan
+    :param frames: calibration frames
+    :type frames: Frames
+    :param env: envelope
+    :type env: geometry.Envelope
+    :param limits: ServoLimits
+    :type limits: armctl.ServoLimits or None
+    :raises geometry.EnvelopeError: a move fails, or the last target is not home
+    """
+    from .geometry import EnvelopeError
+    prev = frames.tcp_from_array(np.zeros(3), np.eye(3))
+    for k, st in enumerate(plan.steps):
+        tgt = frames.tcp_from_array(np.asarray(st.target_p_m, float), np.asarray(st.target_R, float))
+        try:
+            validate_move(frames, env, limits, prev, tgt, plan.speed_m_s, plan.accel_m_s2)
+        except EnvelopeError as exc:
+            raise EnvelopeError(f"move {k} ({st.label}, level {st.level:.6g}): {exc}") from exc
+        prev = tgt
+    if plan.steps:
+        last = plan.steps[-1]
+        if np.linalg.norm(last.target_p_m) > 1e-9 or rot_angle(np.asarray(last.target_R)) > 1e-9:
+            raise EnvelopeError("a move plan must end at home")
+
+
+class MoveSequenceWorker:
+    """Runs a MovePlan's blocking moves off the main thread, with a monitor thread as the
+    runtime fence.
+
+    Mover thread: initial hold, then per step: fresh measured pose (else FenceViolation),
+    geometry.validate_move from that pose (EnvelopeError before anything is sent),
+    fence.check_target, ``arm.move_pose(..., settle=True)``, hold of ``step.hold_s`` from the
+    return. Monitor thread, every C.MOVE_MONITOR_PERIOD_S until finish(): the stale-pose and
+    dead-logger checks of stream_trajectory, fence.check_measured, and a tracking check (the
+    measured phantom point within env.max_tracking_error_m of the commanded segment: measured
+    start -> target while a move is in flight, the target while holding). A violation, or an
+    exception in either thread, lands in ``box["exc"]`` (first one wins; the session's poll()
+    raises it), sets ``stop_event`` and halts the arm (_halt). No setpoints are written, so
+    the logger's commanded column stays NaN.
+
+    :param arm: connected, preflighted arm
+    :type arm: RobotArm
+    :param plan: moves
+    :type plan: MovePlan
+    :param frames: calibration frames
+    :type frames: Frames
+    :param env: envelope
+    :type env: geometry.Envelope
+    :param fence: runtime fence
+    :type fence: RuntimeFence
+    :param plog: running pose logger
+    :type plog: PoseLogger
+    :param limits: ServoLimits (TCP speed and step caps of validate_move)
+    :type limits: armctl.ServoLimits or None
+    """
+
+    def __init__(self, arm: RobotArm, plan: MovePlan, *, frames: Frames, env, fence: RuntimeFence,
+                 plog: PoseLogger, limits: ServoLimits | None = None) -> None:
+        self.arm, self.plan, self.frames, self.env, self.fence, self.plog = arm, plan, frames, env, fence, plog
+        self.limits = limits or default_limits()
+        self.stop_event = threading.Event()
+        self.started = threading.Event()
+        self.box: dict = {}
+        self.phase_name = ""
+        self.written = False
+        self._monitor_stop = threading.Event()
+        self._in_move = False
+        self._stop_requested = False
+        n = len(plan.steps)
+        if n:
+            self.targets_tcp = frames.tcp_from_array(np.stack([np.asarray(s.target_p_m, float) for s in plan.steps]),
+                                                     np.stack([np.asarray(s.target_R, float) for s in plan.steps]))
+        else:
+            self.targets_tcp = np.zeros((0, 6))
+        nan = np.full(n, np.nan)
+        self.rec = {"t_issue": nan.copy(), "t_return": nan.copy(), "hold_t0": nan.copy(), "hold_t1": nan.copy(),
+                    "start_tcp": np.full((n, 6), np.nan)}
+        self.initial_hold = [np.nan, np.nan]
+        self.t_start = self.t_done = np.nan
+        self.outcome = "not started"
+        self._seg = (np.zeros(3), np.zeros(3))
+        self._mover = threading.Thread(target=self._run_moves, name="vpets-arm-moves", daemon=True)
+        self._monitor = threading.Thread(target=self._run_monitor, name="vpets-arm-monitor", daemon=True)
+
+    # -- threads --
+    def _fresh_row(self) -> tuple:
+        row = self.plog.latest()
+        if self.plog.error is not None:
+            raise FenceViolation(f"pose logger stopped: {self.plog.error!r}")
+        if row is None or time.perf_counter() - row[0] > C.POSE_STALE_S:
+            raise FenceViolation("measured pose is stale (no logged packet within "
+                                 f"{C.POSE_STALE_S * 1e3:.0f} ms): the fence cannot see the arm")
+        return row
+
+    def _halt(self) -> None:
+        """arm.stop(), repeated every 50 ms while a move is in flight (a stop written before the
+        robot picked up the command can be lost, AC driver.py:968-975)."""
+        for _ in range(C.MOVE_STOP_REPEATS):
+            with contextlib.suppress(Exception):
+                self.arm.stop()
+            if not self._in_move:
+                return
+            time.sleep(0.05)
+
+    def _fail(self, exc: BaseException) -> None:
+        self.box.setdefault("exc", exc)
+        self.stop_event.set()
+        self._halt()
+
+    def _run_moves(self) -> None:
+        params = MotionParams(velocity=self.plan.speed_m_s, acceleration=self.plan.accel_m_s2, blend_radius=0.0)
+        r = self.rec
+        try:
+            self.t_start = self.initial_hold[0] = time.perf_counter()
+            self.stop_event.wait(self.plan.initial_hold_s)
+            self.initial_hold[1] = time.perf_counter()
+            for i, st in enumerate(self.plan.steps):
+                self._in_move = True                          # before the stop check: _halt then retries
+                if self.stop_event.is_set():
+                    break
+                cur = np.asarray(self._fresh_row()[3:9], float)
+                tgt = self.targets_tcp[i]
+                validate_move(self.frames, self.env, self.limits, cur, tgt, self.plan.speed_m_s, self.plan.accel_m_s2)
+                self.fence.check_target(tgt)
+                self._seg = (self.frames.array_from_tcp(cur)[0], np.asarray(st.target_p_m, float))
+                r["start_tcp"][i] = cur
+                if self.stop_event.is_set():
+                    break
+                r["t_issue"][i] = time.perf_counter()
+                self.arm.move_pose(Pose.from_vec(tgt), params, settle=True)
+                t = time.perf_counter()
+                self._in_move = False
+                self._seg = (np.asarray(st.target_p_m, float),) * 2
+                r["t_return"][i] = r["hold_t0"][i] = t
+                self.stop_event.wait(st.hold_s)
+                r["hold_t1"][i] = time.perf_counter()
+                if self.stop_event.is_set():
+                    break
+            self._in_move = False
+            done = bool(np.all(np.isfinite(r["hold_t1"])))
+            self.outcome = "done" if done else "stopped"
+        except BaseException as exc:
+            self._in_move = False
+            if self._stop_requested and isinstance(exc, MotionError):
+                self.outcome = "stopped"                      # our own stop interrupted the move
+            else:
+                self._fail(exc)
+                self.outcome = f"{type(self.box['exc']).__name__}: {self.box['exc']}"
+        finally:
+            self._in_move = False
+            self.t_done = time.perf_counter()
+
+    def _run_monitor(self) -> None:
+        lim = self.env.max_tracking_error_m
+        try:
+            while not self._monitor_stop.is_set():
+                row = self._fresh_row()
+                tcp = np.asarray(row[3:9], float)
+                self.fence.check_measured(tcp, None)
+                p = self.frames.array_from_tcp(tcp)[0]
+                a, b = self._seg
+                err = point_segment_distance(p, a, b)
+                if err > lim:
+                    raise FenceViolation(f"tracking error {err * 1e3:.2f} mm from the commanded move > {lim * 1e3:.2f} mm")
+                self.started.set()
+                self._monitor_stop.wait(C.MOVE_MONITOR_PERIOD_S)
+        except BaseException as exc:
+            self._fail(exc)
+            if self.outcome in ("not started", "done"):
+                self.outcome = f"{type(self.box['exc']).__name__}: {self.box['exc']}"
+        finally:
+            self.started.set()                                # never leave a waiter hanging
+
+    # -- control --
+    def start(self) -> "MoveSequenceWorker":
+        """Start the monitor, then the mover (the commanded segment starts at the measured pose).
+
+        :returns: self
+        :rtype: MoveSequenceWorker
+        """
+        row = self.plog.latest()
+        if row is not None:
+            p = self.frames.array_from_tcp(np.asarray(row[3:9], float))[0]
+            self._seg = (p, p)
+        self._monitor.start()
+        self._mover.start()
+        return self
+
+    def request_stop(self) -> None:
+        """Abort: end holds, halt any move in flight (its move_pose raises MotionError, recorded as
+        "stopped"). Safe from any thread."""
+        self._stop_requested = True
+        self.stop_event.set()
+        self._halt()
+
+    def sequence_done(self) -> bool:
+        """:returns: the mover thread has ended (sequence complete, stopped or failed)
+        :rtype: bool
+        """
+        return self._mover.ident is not None and not self._mover.is_alive()
+
+    def alive(self) -> bool:
+        """:returns: either thread still running
+        :rtype: bool
+        """
+        return self._mover.is_alive() or self._monitor.is_alive()
+
+    def wait(self, timeout: float) -> None:
+        """Stop the monitor and join both threads (cleanup paths; never raises).
+
+        :param timeout: per thread, s
+        :type timeout: float
+        """
+        self._monitor_stop.set()
+        for th in (self._mover, self._monitor):
+            if th.ident is not None:
+                th.join(timeout)
+
+    def remaining_bound_s(self) -> float:
+        """:returns: plan.duration_bound_s minus the time since the mover started, >= 0, s
+        :rtype: float
+        """
+        if not np.isfinite(self.t_start):
+            return self.plan.duration_bound_s
+        return max(0.0, self.plan.duration_bound_s - (time.perf_counter() - self.t_start))
+
+    def finish(self, timeout: float = 1.0) -> dict:
+        """Stop the monitor, join, re-raise a worker exception; returns result().
+
+        :param timeout: per thread, s
+        :type timeout: float
+        :returns: result()
+        :rtype: dict
+        :raises TimeoutError: a thread is still running
+        """
+        self.wait(timeout)
+        if self.alive():
+            raise TimeoutError("arm move worker still running")
+        if "exc" in self.box:
+            raise self.box["exc"]
+        return self.result()
+
+    def result(self) -> dict:
+        """:returns: outcome summary (stored as the phase's stream_result)
+        :rtype: dict
+        """
+        return {"move_mode": "move_pose", "n_planned": len(self.plan.steps),
+                "n_returned": int(np.sum(np.isfinite(self.rec["t_return"]))), "reason": self.outcome,
+                "t_start": self.t_start, "t_done": self.t_done, "duration_bound_s": self.plan.duration_bound_s}
+
+    def record(self) -> dict:
+        """:returns: per-move arrays (runfile.RunWriter.write_moves input) and attributes
+        :rtype: dict
+        """
+        steps = self.plan.steps
+        n = len(steps)
+        tR = np.stack([np.asarray(s.target_R, float) for s in steps]) if n else np.zeros((0, 3, 3))
+        return {"target_tcp": self.targets_tcp,
+                "target_p_m": np.stack([np.asarray(s.target_p_m, float) for s in steps]) if n else np.zeros((0, 3)),
+                "target_rotvec": R_to_rotvec(tR) if n else np.zeros((0, 3)),
+                "level": np.array([s.level for s in steps], float), "hold_s": np.array([s.hold_s for s in steps], float),
+                "label": np.array([s.label for s in steps], dtype=object),
+                **{k: v.copy() for k, v in self.rec.items()},
+                "attrs": {**self.plan.meta(), **self.result(), "initial_hold_t0": self.initial_hold[0],
+                          "initial_hold_t1": self.initial_hold[1]}}
 
 
 # ---- fake arm -------------------------------------------------------------------------
@@ -540,13 +999,17 @@ class FakeURArm(RobotArm):
     :type drop_prob: float
     :param seed: RNG seed
     :type seed: int
+    :param freeze_after_moves: stop publishing packets once this many move_pose calls were
+        issued (stale-pose tests); None never
+    :type freeze_after_moves: int or None
     """
 
     paces_servo_on_feedback = True
     feedback_period_s = 1.0 / C.RTDE_RATE_HZ
 
     def __init__(self, home_tcp=FAKE_HOME_TCP, lag_s: float = C.TRACKING_LAG_S, noise_m: float = 1e-6,
-                 skew_ppm: float = 30.0, ctrl_t0: float = 5000.0, drop_prob: float = 0.0, seed: int = 0) -> None:
+                 skew_ppm: float = 30.0, ctrl_t0: float = 5000.0, drop_prob: float = 0.0, seed: int = 0,
+                 freeze_after_moves: int | None = None) -> None:
         self.period = 1.0 / C.RTDE_RATE_HZ
         self.lag_ticks = int(round(lag_s / self.period))
         self.noise_m = noise_m
@@ -565,6 +1028,11 @@ class FakeURArm(RobotArm):
         self._thread: threading.Thread | None = None
         self._servo_active = False
         self.commands: list[np.ndarray] = []
+        self.moves: list[tuple] = []          # (target (6,), velocity, acceleration) per move_pose call
+        self.n_stop = 0
+        self.frozen = False
+        self.freeze_after_moves = freeze_after_moves
+        self._move_stop = threading.Event()
 
     # -- lifecycle --
     def connect(self) -> None:
@@ -617,7 +1085,7 @@ class FakeURArm(RobotArm):
                                  runtime_state=2, robot_mode=7, target_speed_fraction=1.0,
                                  output_int_register_0=0, output_int_register_1=0, output_int_register_2=0,
                                  output_int_register_3=0)
-            if self.drop_prob <= 0 or self.rng.random() >= self.drop_prob:
+            if not self.frozen and (self.drop_prob <= 0 or self.rng.random() >= self.drop_prob):
                 self._states.publish(st)
             k += 1
         self._states.close()
@@ -647,8 +1115,39 @@ class FakeURArm(RobotArm):
     def move_joints(self, target: JointState, params) -> None:
         raise NotImplementedError("servo streaming only (decisions)")
 
-    def move_pose(self, target: Pose, params) -> None:
-        raise NotImplementedError("servo streaming only (decisions)")
+    def move_pose(self, target: Pose, params: MotionParams, settle: bool = True) -> None:
+        """Blocking linear move like URArm.move_pose (AC driver.py:562-573): trapezoidal
+        profile (geometry.trapezoid_profile) on the longer of distance and angle, one setpoint
+        per packet, then, with ``settle``, until the delayed actual pose has arrived. stop()
+        from another thread makes it raise MotionError "interrupted", as on the robot. Refused
+        in servo mode (armctl does not guard that, AC driver.py:562).
+        """
+        if self._servo_active:
+            raise MotionError("move_pose while in servo mode; call end_servo() first")
+        t1 = np.asarray(tuple(target), float)
+        self.moves.append((t1.copy(), float(params.velocity), float(params.acceleration)))
+        if self.freeze_after_moves is not None and len(self.moves) >= self.freeze_after_moves:
+            self.frozen = True
+        self._move_stop.clear()
+        with self._lock:
+            t0 = self._setp.copy()
+        R0 = rotvec_to_R(t0[3:])
+        rv = R_to_rotvec(R0.T @ rotvec_to_R(t1[3:]))
+        d, ang = float(np.linalg.norm(t1[:3] - t0[:3])), float(np.linalg.norm(rv))
+        x = trapezoid_profile(max(d, ang), params.velocity, params.acceleration, self.period)
+        for s in (x / x[-1] if x[-1] > 0 else np.ones(1))[1:]:
+            if self._move_stop.is_set():
+                raise MotionError("command was interrupted (stop() or a newer command)")
+            self._states.wait_fresh(1.0)
+            pose = np.concatenate([t0[:3] + s * (t1[:3] - t0[:3]), R_to_rotvec(R0 @ rotvec_to_R(s * rv))])
+            with self._lock:
+                self._setp = pose
+        with self._lock:
+            self._setp = t1.copy()
+        for _ in range(self.lag_ticks + 2 if settle else 0):
+            if self._move_stop.is_set():
+                raise MotionError("command was interrupted (stop() or a newer command)")
+            self._states.wait_fresh(1.0)
 
     def begin_servo(self, servo_params=None, *, period_s: float | None = None) -> None:
         if self._servo_active:
@@ -669,7 +1168,9 @@ class FakeURArm(RobotArm):
         self.commands.append(self._setp.copy())
 
     def stop(self) -> None:
+        self.n_stop += 1
         self._servo_active = False
+        self._move_stop.set()
         with self._lock:
             self._setp = self._actual.copy()  # stop where the arm is (stopj stand-in)
 

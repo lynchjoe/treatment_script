@@ -40,8 +40,8 @@ INTERROG_LOC_MM     = np.array([[0, 0, 0], [-3, -11, -5], [3, 11, 5], [-5, -5, -
 INTERROG_N_GROUPS   = 8                                               # group m = elements m, m+8, ... (TF:707-709)
 
 # ---- receive window (decisions: constants, easy to change) ------------------------
-RX_START_S          = 130e-6                                          # s after the event's time zero; focal echo ~190 us. The pig now uses 150 us (TS:41); 130 is this study's choice
-RX_DURATION_S       = 100e-6                                          # s -> 500 samples at 5 MHz (~10-18 cm)
+RX_START_S          = 120e-6                                          # s after the event's time zero; window 120-200 us, focal echo ~192 us (142 mm)
+RX_DURATION_S       = 80e-6                                           # s -> 400 samples at 5 MHz (~9-15 cm)
 RX_FS_HZ            = 5e6                                             # Hz, must be 50 MHz / integer (SC utils/domain/commands.py beginDataAcq doc)
 
 # ---- trigger out (dylan_funcs.py:39-40, 73-75) -------------------------------------
@@ -60,6 +60,7 @@ PRF_FAST_HZ         = 100.0                                           # Hz
 MODE_LIVE           = "live"
 MODE_RAW            = "raw"
 MODES               = (MODE_RAW, MODE_LIVE)
+ROLE_DRIFT          = "drift"                                         # phase role: interrogation waveforms fetched at home at the end of a live run (session.PhaseSpec.kind)
 RAW_FAST_HZ         = 50.0                                            # Hz, raw-mode high rate; LOWER IT if the hardware cannot keep up
 LIVE_PRFS_HZ        = (100.0, 10.0)                                   # Hz, live-mode rates (the pig gate ran 100 Hz on liver)
 RAW_PRFS_HZ         = (RAW_FAST_HZ, 10.0)                             # Hz, raw-mode rates
@@ -94,6 +95,9 @@ RAW_PAGE_BYTES_CH   = 4 * 2**20                                       # B per ch
 DISK_WRITE_BYTES_S  = 400e6                                           # B/s, assumed sustained HDF5 write rate (planning estimate only)
 BULK_RATE_BYTES_S   = 37e6                                            # B/s, after_loop transfer on the liver bench (308 Mb/s, scout_array Q2)
 WRITE_CHUNK_PULSES  = 64                                              # pulses per HDF5 write call (keeps each GIL hold short)
+LIVE_FLUSH_S        = 1.0                                             # s, live results appended + flushed to the run file at least this often
+LOOP_STALL_S        = 0.020                                           # s, run_segment pump-loop iterations longer than this are recorded (/diagnostics)
+LOOP_STALL_MAX      = 20000                                           # stalls stored per run; later ones are counted only
 
 # ---- robot ---------------------------------------------------------------------------
 RTDE_RATE_HZ        = 125.0                                           # Hz, CB3 RTDE / servo rate (AC backends/universal_robots/config.py:11)
@@ -110,6 +114,11 @@ TRACKING_LAG_S      = 0.115                                           # s, measu
 MIN_SPEED_FRACTION  = 0.999                                           # pendant slider must be 100 %
 HOME_TOL_M          = 0.005                                           # m, refuse to approach home from farther than this
 HOME_TOL_RAD        = np.deg2rad(2.0)                                 # rad
+HOME_MOVE_SPEED_M_S = 0.005                                           # m/s, blocking move home (same speed as geometry.approach)
+HOME_MOVE_ACCEL_M_S2 = 0.02                                           # m/s^2
+MOVE_OVERHEAD_S     = 0.5                                             # s per blocking move in the duration bound, beyond armctl's timeout + settle
+MOVE_MONITOR_PERIOD_S = 0.004                                         # s, fence / stale-pose check period during blocking-move phases
+MOVE_STOP_REPEATS   = 5                                               # arm.stop() retries 50 ms apart while a blocking move is still in flight
 
 # ---- default motions (experiment writers override) ---------------------------------
 EXCURSION_M         = 0.0225                                          # m, excursion from home
@@ -120,7 +129,7 @@ ROT_SPEED_RAD_S     = np.deg2rad(5.0)                                 # rad/s, p
 ROT_ACCEL_RAD_S2    = np.deg2rad(20.0)                                # rad/s^2
 HOLD_S              = 2.0                                             # s, hold at home between excursions
 N_REPEATS           = 3
-STAIR_LEVELS_M      = np.array([0.25, 0.5, 1.0, 2.0, 3.0, 5.0]) * 1e-3   # m, cumulative offsets visited in order
+STAIR_LEVELS_M      = np.array([0.25, 0.5, 1.0, 2.0, 3.0]) * 1e-3        # m, cumulative offsets visited in order
 STAIR_HOLD_S        = 2.0                                             # s
 STAIR_SPEED_M_S     = 0.005                                           # m/s
 ELLIPSE_A_M         = 0.0075                                          # m, major semi-axis: 15 mm peak-to-peak (liver SI-like)
@@ -150,7 +159,7 @@ GO_WORD             = "go"                                            # typed to
 CONFIRM_WORD        = "confirm"                                       # typed to accept the calibration for this invocation
 ENABLE_WORD         = "ENABLE"                                        # typed, per run, before HV output
 CAL_MAX_AGE_DAYS    = 0                                               # calibration must be from today (local date) for a real arm
-POSE_STALE_S        = 0.15                                            # s; newest logged packet older than this at a setpoint -> stop
+POSE_STALE_S        = 0.5                                             # s; newest logged packet older than this at a setpoint -> stop
 CT_PERMISSION_S     = 2.0e-6                                          # s; ct >= this needs an explicit override (sukesChip CLAUDE.md 2)
 CT_REFUSE_S         = 3.0e-6                                          # s; ct >= this is always refused
 

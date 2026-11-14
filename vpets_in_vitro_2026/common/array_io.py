@@ -579,6 +579,27 @@ def live_score(board_vals: np.ndarray, expected_boards: np.ndarray | None = None
     return out
 
 
+def live_chunk(host_t: np.ndarray, pls_n: np.ndarray, board_vals: np.ndarray, channels: ChannelMap) -> dict:
+    """Live results in the layout of SegmentData.live (and runfile.RunWriter.live_sink).
+
+    :param host_t: arrival perf_counter, (n,) s
+    :type host_t: ndarray
+    :param pls_n: board pulse numbers, (n,)
+    :type pls_n: ndarray
+    :param board_vals: (n, n_boards, 10) float32
+    :type board_vals: ndarray
+    :param channels: stored channels
+    :type channels: ChannelMap
+    :returns: {"host_t", "pls_n", "board_vals", "ch_vals", "score"}
+    :rtype: dict
+    """
+    bv = np.asarray(board_vals, np.float32)
+    if bv.ndim != 3:
+        bv = np.zeros((0, 34, N_DPROC_F), np.float32)
+    return {"host_t": np.asarray(host_t, float), "pls_n": np.asarray(pls_n, np.int64), "board_vals": bv,
+            "ch_vals": live_ch_vals(bv, channels), "score": live_score(bv, np.unique(channels.board))}
+
+
 # ---- real hardware ------------------------------------------------------------------------
 def _emit_event(s, e: EventSpec, acq: dict, close_cursor: Callable[[], None]) -> None:
     """One event's commands inside an open sync block (TF:123-136, DF:73-76)."""
@@ -795,6 +816,64 @@ def _make_recorder_class():
     return BulkRecorder
 
 
+class LoopStallLog:
+    """Main-thread pump-loop iterations longer than ``threshold_s``, kept for the whole run.
+
+    One ``tick()`` per iteration of a source's run_segment loop; an iteration is the time from
+    one tick to the next, so it covers poll(), pumpEvents, the live flush and the sleep.
+    Storage is preallocated (``max_n`` rows); later stalls only raise ``n_total`` / ``max_s``.
+    Lives on the source rather than the segment so an aborted segment's stalls still reach the
+    file (session.run writes them in its cleanup). Compared with the arm log's host_t gaps it
+    separates a whole-process stall (both stop) from one of the arm path alone.
+
+    :param threshold_s: record iterations longer than this, s
+    :type threshold_s: float
+    :param max_n: stalls stored
+    :type max_n: int
+    """
+
+    def __init__(self, threshold_s: float = C.LOOP_STALL_S, max_n: int = C.LOOP_STALL_MAX) -> None:
+        self.threshold_s = float(threshold_s)
+        self.t0 = np.full(int(max_n), np.nan)
+        self.dur = np.full(int(max_n), np.nan)
+        self.n = 0
+        self.n_total = 0
+        self.n_iter = 0
+        self.max_s = 0.0
+        self._prev: float | None = None
+
+    def begin(self) -> None:
+        """Start timing (top of a loop); the time since the previous loop is not counted."""
+        self._prev = time.perf_counter()
+
+    def tick(self) -> None:
+        """End the current iteration and start the next."""
+        now = time.perf_counter()
+        if self._prev is not None:
+            d = now - self._prev
+            self.n_iter += 1
+            if d > self.threshold_s:
+                self.n_total += 1
+                self.max_s = max(self.max_s, d)
+                if self.n < len(self.t0):
+                    self.t0[self.n], self.dur[self.n] = self._prev, d
+                    self.n += 1
+        self._prev = now
+
+    def end(self) -> None:
+        """Stop timing until the next begin()."""
+        self._prev = None
+
+    def table(self) -> dict:
+        """:returns: host_t (k,) iteration start, perf_counter s; dur_s (k,) s; attrs threshold_s,
+            n_total (stalls incl. unstored), n_iterations, max_s
+        :rtype: dict
+        """
+        return {"host_t": self.t0[:self.n].copy(), "dur_s": self.dur[:self.n].copy(),
+                "attrs": {"threshold_s": self.threshold_s, "n_total": self.n_total, "n_iterations": self.n_iter,
+                          "max_s": self.max_s, "max_stored": len(self.t0)}}
+
+
 class TransducerSource:
     """The real array, cold unless ``use_power_supply`` (then voltage and current are required).
 
@@ -836,6 +915,7 @@ class TransducerSource:
         self.ref_chooser: Callable | None = None
         self.seg_h1 = np.nan
         self.hv_live = False
+        self.loop_stalls = LoopStallLog()
         self._events: dict = {}
 
     def connect(self) -> dict:
@@ -886,6 +966,10 @@ class TransducerSource:
         :type kind: str
         """
         _check_kind(kind, events)
+        if kind == "raw" and len({e.n_samples for e in events}) > 1:
+            # SC utils/plotting/dataProcessor.py:1324 cuts a bulk page at maxDataLen // maxPulses
+            raise ValueError(f"{name}: raw events must share one record length, got "
+                             f"{ {e.name: e.n_samples for e in events} }")
         if kind == "raw":
             build_program(self.t, name, events, prf_hz, n_iter)
         elif kind == "live_ref":
@@ -895,8 +979,14 @@ class TransducerSource:
         self._events[name] = (list(events), prf_hz, n_iter, kind)
 
     def run_segment(self, name: str, poll: Callable[[], None], timeout_s: float | None = None,
-                    sink: Callable | None = None) -> SegmentData:
+                    sink: Callable | None = None, live_sink: Callable | None = None) -> SegmentData:
         """Execute loop ``name`` once and return its records (or scores). Main thread only.
+
+        Live test kinds hand the results that arrived since the last call to ``live_sink`` at
+        most every config.LIVE_FLUSH_S from the pump loop, and once more after an abort, so an
+        aborted segment's results reach the file. Work per call is proportional to the results
+        since the previous one (<= PRF x LIVE_FLUSH_S rows). Pump iterations longer than
+        config.LOOP_STALL_S are recorded in ``self.loop_stalls`` (LoopStallLog).
 
         :param name: loop prepared with :meth:`prepare`
         :type name: str
@@ -907,6 +997,8 @@ class TransducerSource:
         :param sink: raw mode: ``sink(stack (n, n_ch, L) int16, board_t (n, n_ch), extra)`` per
             block in firing order; the waveforms are then not kept
         :type sink: callable or None
+        :param live_sink: live test: ``live_sink(chunk)``, chunk as live_chunk + host_t_before/after
+        :type live_sink: callable or None
         :returns: segment
         :rtype: SegmentData
         """
@@ -924,10 +1016,30 @@ class TransducerSource:
         t.executeCommand(name, return_now=1)                                                 # bridge:371
         h1 = self.seg_h1 = time.perf_counter()
         rec = self.rec
+        live = {"n": 0, "t": h1}
+        if kind not in ("live_test", "live_check"):
+            live_sink = None
+
+        def flush_live() -> None:
+            n = len(rec.results)
+            if live_sink is None or n <= live["n"]:
+                return
+            part = rec.results[live["n"]:n]
+            ch = live_chunk(np.array([r[0] for r in part]), np.array([r[1] for r in part]),
+                            np.stack([r[2] for r in part]), self.channels)
+            live_sink({**ch, "host_t_before": h0, "host_t_after": h1})
+            live["n"] = n
+
+        stalls = self.loop_stalls
+        stalls.begin()
         try:
             while True:
+                stalls.tick()
                 poll()
                 t.pumpEvents(0)                                                              # bridge:384
+                if live_sink is not None and time.perf_counter() - live["t"] >= C.LIVE_FLUSH_S:
+                    flush_live()
+                    live["t"] = time.perf_counter()
                 more = bool(rec.pages) and rec.pages[-1]["more"]
                 if kind == "raw":
                     done = rec.n_bulk >= n_iter * K and not more
@@ -944,8 +1056,14 @@ class TransducerSource:
                                        f"(bulk {rec.n_bulk}, results {len(rec.results)})")
                 time.sleep(0.0002)
         except BaseException:
+            stalls.end()
             self.abort()
+            try:
+                flush_live()                                  # results up to the abort, incl. those pumped by abort()
+            except Exception:
+                logger.exception("writing the live results of the aborted segment failed")
             raise
+        stalls.end()
         h2 = time.perf_counter()
         if kind in ("live_test", "live_check"):
             return self._assemble_live(name, events, n_iter, h0, h1, h2)
@@ -986,8 +1104,7 @@ class TransducerSource:
     def _assemble_live(self, name, events, n_iter, h0, h1, h2) -> SegmentData:
         res = self.rec.results
         bv = np.stack([r[2] for r in res]) if res else np.zeros((0, 34, N_DPROC_F), np.float32)
-        live = {"host_t": np.array([r[0] for r in res]), "pls_n": np.array([r[1] for r in res], np.int64),
-                "board_vals": bv, "ch_vals": live_ch_vals(bv, self.channels), "score": live_score(bv, np.unique(self.channels.board))}
+        live = live_chunk(np.array([r[0] for r in res]), np.array([r[1] for r in res], np.int64), bv, self.channels)
         if self.rec.rt_wfs:
             live["check_wfs"] = np.stack([w for _, w in self.rec.rt_wfs])
         return SegmentData(name, [events[0].name], len(res), {}, np.zeros((0, len(self.channels))), h0, h1, h2,
@@ -1101,6 +1218,7 @@ class SyntheticSource:
         self.seg_h1 = np.nan
         self.hv_log: list = []
         self.hv_live = False
+        self.loop_stalls = LoopStallLog()
         self._ref_wf: np.ndarray | None = None
         self._events: dict = {}
         self._n_seg = 0
@@ -1159,8 +1277,10 @@ class SyntheticSource:
         return (np.asarray(t_iter)[:, None] + offs[None, :]).ravel()
 
     def run_segment(self, name: str, poll: Callable[[], None], timeout_s: float | None = None,
-                    sink: Callable | None = None) -> SegmentData:
-        """See TransducerSource.run_segment."""
+                    sink: Callable | None = None, live_sink: Callable | None = None) -> SegmentData:
+        """See TransducerSource.run_segment. Realtime live kinds render each pulse once its result
+        is due (fire + result latency) and hand them to ``live_sink`` like the real array. The
+        realtime waiting loops tick ``self.loop_stalls``; the render after a raw wait does not."""
         events, prf, n_iter, kind = self._events[name]
         rng = np.random.default_rng((self.seed, self._n_seg))
         self._n_seg += 1
@@ -1172,11 +1292,19 @@ class SyntheticSource:
         self.seg_h1 = h1
         t_iter = h1 + self.start_latency_s + np.arange(n_iter) / prf
         t_fire = self.fire_times(events, prf, t_iter)
+        if self.realtime and kind in ("live_test", "live_check"):
+            return self._run_live_test_rt(name, events[0], n_iter, t_fire, h0, h1, rng, poll, kind == "live_check",
+                                          live_sink)
         if self.realtime:
-            for ti in t_iter:
-                while time.perf_counter() < ti:
-                    poll()
-                    time.sleep(min(0.002, max(0.0, ti - time.perf_counter())))
+            self.loop_stalls.begin()
+            try:
+                for ti in t_iter:
+                    while time.perf_counter() < ti:
+                        self.loop_stalls.tick()
+                        poll()
+                        time.sleep(min(0.002, max(0.0, ti - time.perf_counter())))
+            finally:
+                self.loop_stalls.end()
         else:
             poll()
         if kind in ("live_test", "live_check"):
@@ -1251,6 +1379,71 @@ class SyntheticSource:
         if keep_wfs:
             live["check_wfs"] = np.concatenate(wkeep)
         h2 = time.perf_counter() if self.realtime else t_fire[-1] + 0.05
+        return SegmentData(name, [ev.name], n_iter, {}, np.zeros((0, len(self.channels))), h0, h1, h2,
+                           np.zeros(0), np.zeros(0, np.int64), np.zeros((0, 2)),
+                           {"true_host_fire_t": t_fire, "true_p": np.concatenate(true_p),
+                            "true_R": np.concatenate(true_R)}, True, live)
+
+    def _run_live_test_rt(self, name, ev, n_iter, t_fire, h0, h1, rng, poll, keep_wfs, live_sink) -> SegmentData:
+        """Realtime live test: results become available at fire + result latency, rendered in
+        blocks as they fall due; ``live_sink`` gets them every LIVE_FLUSH_S and after an abort."""
+        if self._ref_wf is None:
+            raise RuntimeError("live test before a live reference was loaded")
+        res_t = t_fire + self.result_latency_s
+        st = {"done": 0, "flushed": 0, "blk": 0, "t_flush": time.perf_counter(), "t_render": time.perf_counter()}
+        bvs, true_p, true_R, wkeep = [], [], [], []
+
+        def render_to(k: int) -> None:
+            while st["done"] < k:
+                sl = slice(st["done"], min(k, st["done"] + C.WRITE_CHUNK_PULSES))
+                p, R = self._states(t_fire[sl])
+                w = self.model.render(ev, p, R, rng=rng)
+                bvs.append(board_norms(w, self._ref_wf, self.channels))
+                true_p.append(p)
+                true_R.append(R)
+                if keep_wfs:
+                    wkeep.append(w)
+                st["done"] = sl.stop
+
+        def flush() -> None:
+            # only the blocks rendered since the last flush (each flush takes every rendered block)
+            a, b = st["flushed"], st["done"]
+            if live_sink is None or b <= a:
+                return
+            bv = np.concatenate(bvs[st["blk"]:])
+            live_sink({**live_chunk(res_t[a:b], np.arange(a, b), bv, self.channels), "host_t_before": h0,
+                       "host_t_after": h1})
+            st["flushed"], st["blk"] = b, len(bvs)
+
+        stalls = self.loop_stalls
+        stalls.begin()
+        try:
+            while st["done"] < n_iter:
+                stalls.tick()
+                now = time.perf_counter()
+                k = int(np.searchsorted(res_t, now, side="right"))
+                if k - st["done"] >= C.WRITE_CHUNK_PULSES or (k > st["done"] and (k == n_iter or now - st["t_render"] >= 0.25)):
+                    render_to(k)
+                    st["t_render"] = now
+                if live_sink is not None and now - st["t_flush"] >= C.LIVE_FLUSH_S:
+                    flush()
+                    st["t_flush"] = now
+                poll()
+                if st["done"] < n_iter:
+                    time.sleep(0.002)
+        except BaseException:
+            stalls.end()
+            try:
+                flush()
+            except Exception:
+                logger.exception("writing the live results of the aborted segment failed")
+            raise
+        stalls.end()
+        bv = np.concatenate(bvs)
+        live = live_chunk(res_t, np.arange(n_iter), bv, self.channels)
+        if keep_wfs:
+            live["check_wfs"] = np.concatenate(wkeep)
+        h2 = time.perf_counter()
         return SegmentData(name, [ev.name], n_iter, {}, np.zeros((0, len(self.channels))), h0, h1, h2,
                            np.zeros(0), np.zeros(0, np.int64), np.zeros((0, 2)),
                            {"true_host_fire_t": t_fire, "true_p": np.concatenate(true_p),

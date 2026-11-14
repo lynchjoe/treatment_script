@@ -7,11 +7,19 @@ examples/histotripsy_bridge.py "Threading"): the MAIN thread owns the Transducer
 Qt (inside the source's run_segment); the arm streams on a worker thread; the pose logger
 records every packet on its own thread.
 
-Per phase (normally a reference phase, then a test phase with the same motion): validate
+Per phase (normally a reference phase, then a test phase with the same motion; exp1 live
+staircases end with a ROLE_DRIFT hold whose waveforms are fetched like a raw phase): validate
 the trajectory against the envelope and the measured pose, start the arm stream, run the
 array segments back to back while it streams, write each segment as it arrives, wait for
 the stream to end. The array and the arm are not hardware-synchronised: the arm starts
 first and the array follows; both are timestamped and aligned offline (common/sync.py).
+
+A phase with a ``move_plan`` (exp1 staircases, STAIR_MOVE_MODE "move_pose"; never run on
+hardware) runs arm_io.MoveSequenceWorker instead of the stream: blocking move_pose calls and
+holds on a worker thread, a monitor thread as the runtime fence; an empty plan sends no motion
+command. The array program is sized from the plan's duration bound and always runs its full
+count; an arm that is not done when it ends is recorded (moves/ attrs) and waited for. The
+approach home before such a run is a blocking move too.
 
 Ctrl-C (SigintGuard, copied from robot-arm-control examples/histotripsy_bridge.py:173-238):
 first press stops the stream (stop_event), ends the array execution and closes the file
@@ -35,7 +43,7 @@ import numpy as np
 
 from . import arm_io, array_io, calibration, config as C, runfile, settings
 from .geometry import (EnvelopeError, Frames, R_to_rotvec, RuntimeFence, Trajectory, approach, rot_angle,
-                       validate_trajectory)
+                       validate_move, validate_trajectory)
 from .sync import interp_pose
 
 logger = logging.getLogger(__name__)
@@ -157,14 +165,18 @@ class PhaseSpec:
     """One phase: a motion and the events fired during it.
 
     :ivar name: phase name (HDF5 group, loop name prefix)
-    :ivar role: "reference", "test", or another label
+    :ivar role: "reference", "test", config.ROLE_DRIFT, or another label
     :ivar trajectory: phantom states; must start and end at home (p = 0, R = I)
     :ivar events: events per iteration
     :ivar prf_hz: iteration rate, Hz
-    :ivar reference_phase: for a test phase, the phase holding its reference set
+    :ivar reference_phase: for a test or drift phase, the phase holding its reference set
+    :ivar move_plan: blocking moves instead of streaming ``trajectory`` (which then is the
+        servo-equivalent nominal path, validated and stored but never sent); [] steps = arm still
     :ivar mode: "raw" (every waveform of every event, streamed to disk) or "live" (interrogation
         event only; a live "reference" phase saves its waveforms and loads the chosen reference
-        into the boards; a live "test" phase returns board norms only)
+        into the boards; a live "test" phase returns board norms only; a live ROLE_DRIFT phase
+        fetches its interrogation waveforms like a raw phase, no board norms, so the host can
+        score them against the stored reference)
     """
     name: str
     role: str
@@ -173,13 +185,29 @@ class PhaseSpec:
     prf_hz: float
     reference_phase: str = ""
     mode: str = C.MODE_RAW
+    move_plan: arm_io.MovePlan | None = None
+
+    @property
+    def move_mode(self) -> str:
+        """:returns: "move_pose" (blocking moves, ``move_plan``) or "servo" (``trajectory`` streamed)
+        :rtype: str
+        """
+        return "servo" if self.move_plan is None else "move_pose"
+
+    @property
+    def acq_duration_s(self) -> float:
+        """:returns: array program length: the move plan's duration bound, else the trajectory's duration, s
+        :rtype: float
+        """
+        return self.trajectory.duration_s if self.move_plan is None else self.move_plan.duration_bound_s
 
     @property
     def kind(self) -> str:
-        """:returns: program kind for the array source: "raw", "live_ref" or "live_test"
+        """:returns: program kind for the array source: "raw" (raw mode, and every ROLE_DRIFT
+            phase), "live_ref" or "live_test"
         :rtype: str
         """
-        if self.mode == C.MODE_RAW:
+        if self.mode == C.MODE_RAW or self.role == C.ROLE_DRIFT:
             return "raw"
         return "live_ref" if self.role == "reference" else "live_test"
 
@@ -315,6 +343,10 @@ def _at_home(tr: Trajectory) -> bool:
 def pose_provider(plog: arm_io.PoseLogger, frames: Frames) -> Callable:
     """Phantom state at host times from the pose log (synthetic source ground truth).
 
+    Reads only the rows around the query (``PoseLogger.window``, O(log n + window)). Copying
+    the whole log here, once per synthetic render, held the GIL for 16-162 ms at 10k-100k rows
+    and starved armctl's reader (9 % of packets lost in an 859 s move_pose run).
+
     :param plog: running logger
     :type plog: arm_io.PoseLogger
     :param frames: frames
@@ -323,19 +355,37 @@ def pose_provider(plog: arm_io.PoseLogger, frames: Frames) -> Callable:
     :rtype: callable
     """
     def f(t: np.ndarray):
-        log = plog.log()
+        tq = np.asarray(t, float)
+        log = _log_window(plog, tq)
         p, R = frames.array_from_tcp(log.actual)
-        tq = np.clip(np.asarray(t, float), log.host_t[0], log.host_t[-1])
+        tq = np.clip(tq, log.host_t[0], log.host_t[-1])
         return interp_pose(tq, log.host_t, p, R_to_rotvec(R))
     return f
+
+
+def _log_window(plog: arm_io.PoseLogger, t: np.ndarray) -> arm_io.PoseLog:
+    """The pose-log rows bracketing the non-NaN query times ``t`` (a NaN query interpolates to
+    NaN on any rows, so it does not widen the window).
+
+    :param plog: running logger
+    :type plog: arm_io.PoseLogger
+    :param t: query times, (n,) host perf_counter s
+    :type t: ndarray
+    :returns: rows (empty only when the log is empty)
+    :rtype: arm_io.PoseLog
+    """
+    tv = t[~np.isnan(t)]
+    if tv.size == 0:
+        return plog.window(np.inf, np.inf)
+    return plog.window(float(tv.min()), float(tv.max()))
 
 
 def plan(phases: list[PhaseSpec], n_ch: int, streamed: bool = True) -> dict:
     """Iterations and segments per phase.
 
-    Raw phases: board-fill-limited segments (host RAM is no limit when streamed). Live
-    reference: one segment (the boards must hold the whole set to load the reference by
-    index); refused if it does not fit. Live test: one execution.
+    Raw phases (and ROLE_DRIFT phases, which run as raw): board-fill-limited segments (host RAM
+    is no limit when streamed). Live reference: one segment (the boards must hold the whole set
+    to load the reference by index); refused if it does not fit. Live test: one execution.
 
     :param phases: phases
     :type phases: list of PhaseSpec
@@ -348,7 +398,7 @@ def plan(phases: list[PhaseSpec], n_ch: int, streamed: bool = True) -> dict:
     """
     out = {}
     for ph in phases:
-        n_iter = max(1, int(ph.trajectory.duration_s * ph.prf_hz))
+        n_iter = max(1, int(ph.acq_duration_s * ph.prf_hz))
         kind = ph.kind
         if kind == "raw":
             n_per, n_seg = array_io.segment_plan(ph.events, n_iter, n_ch, host_limit=not streamed)
@@ -378,7 +428,7 @@ def _check_phases(phases: list[PhaseSpec]) -> None:
             if ph.kind == "live_ref":
                 loaded = ph.name
             elif ph.reference_phase != loaded or loaded is None:
-                raise ValueError(f"live test {ph.name}: reference_phase must be the most recent live reference "
+                raise ValueError(f"live {ph.role} {ph.name}: reference_phase must be the most recent live reference "
                                  f"phase ({loaded!r}); the boards hold one reference")
 
 
@@ -423,7 +473,7 @@ def reference_chooser(rule: str, plog: arm_io.PoseLogger, frames: Frames, source
         try:
             bc = sync.fit_board_clocks(board_t, source.channels.board)
             t = source.seg_h1 + start_latency_s + (bc["ref_t"] - bc["ref_t"][0])
-            log = plog.log()
+            log = _log_window(plog, np.asarray(t, float))      # not plog.log(): O(n) GIL hold mid-run
             pl, Rl = frames.array_from_tcp(log.actual)
             p, R = interp_pose(np.clip(t, log.host_t[0], log.host_t[-1]), log.host_t, pl, R_to_rotvec(Rl))
         except Exception:
@@ -493,6 +543,8 @@ def run(experiment: str, phases: list[PhaseSpec], devices: Devices, calibration_
         if not _at_home(ph.trajectory):
             raise EnvelopeError(f"phase {ph.name}: trajectory must start and end at home")
         validate_trajectory(ph.trajectory, frames, env, limits)
+        if ph.move_plan is not None:
+            arm_io.validate_plan(ph.move_plan, frames, env, limits)
         tcps[ph.name] = frames.tcp_from_array(ph.trajectory.p, ph.trajectory.R)
         for e in ph.events:
             e.validate()
@@ -545,54 +597,73 @@ def run(experiment: str, phases: list[PhaseSpec], devices: Devices, calibration_
                                                        timing["start_latency_s"])
                 writer.set_json_attr("array_info", {**array_info, "preflight": pre})
                 stream_kw = dict(arm=arm, fence=fence, plog=plog, setpoints=setpoints, limits=limits)
-                _go_home(stream_kw, frames, env, limits, real_arm, confirm, workers)
+                move_kw = dict(frames=frames, env=env, fence=fence, plog=plog, limits=limits)
+                if phases[0].move_plan is None:
+                    _go_home(stream_kw, frames, env, limits, real_arm, confirm, workers)
+                else:
+                    _go_home_move(arm, move_kw, real_arm, confirm, workers, guard)
                 hv_confirmed = False
                 for ph in phases:
                     cur = _measured(plog)
                     validate_trajectory(ph.trajectory, frames, env, limits, current_tcp=cur)
                     if real_arm:
-                        require_word(confirm, f"Phase {ph.name} ({ph.mode}): {ph.trajectory.duration_s:.1f} s of "
-                                     f"motion ({ph.trajectory.meta.get('kind', '?')}).")
+                        require_word(confirm, _phase_prompt(ph))
                     if devices.use_power_supply and not hv_confirmed:
                         require_word(confirm, f"HV output ON at {devices.ps_voltage} V / {devices.ps_current} A "
                                      f"for this run's acquisitions.", C.ENABLE_WORD)
                         hv_confirmed = True
                     pl = plans[ph.name]
                     writer.begin_phase(ph.name, ph.role, ph.events, ph.prf_hz, pl["program"], pl["n_per"],
-                                       pl["n_seg"], ph.trajectory, tcps[ph.name], ph.reference_phase, mode=ph.mode)
+                                       pl["n_seg"], ph.trajectory, tcps[ph.name], ph.reference_phase, mode=ph.mode,
+                                       move_mode=ph.move_mode)
                     source.hv_on()                                    # arm at home, every check and prompt done
                     try:
-                        worker = workers["phase"] = arm_io.ArmWorker(tcp_poses=tcps[ph.name], **stream_kw).start()
+                        if ph.move_plan is None:
+                            worker = arm_io.ArmWorker(tcp_poses=tcps[ph.name], **stream_kw)
+                        else:
+                            worker = arm_io.MoveSequenceWorker(arm, ph.move_plan, **move_kw)
+                            worker.phase_name = ph.name
+                        workers["phase"] = worker.start()
                         if not worker.started.wait(ARM_START_TIMEOUT_S) or "exc" in worker.box:
-                            worker.join(1.0)
-                            raise RuntimeError("arm stream did not start")
+                            raise RuntimeError(f"arm did not start: {worker.box.get('exc')!r}") from worker.box.get("exc")
 
                         def poll() -> None:
                             guard.check()
                             if "exc" in worker.box:
-                                raise RuntimeError(f"arm stream failed: {worker.box['exc']!r}") from worker.box["exc"]
+                                raise RuntimeError(f"arm failed: {worker.box['exc']!r}") from worker.box["exc"]
 
                         for _ in range(pl["n_seg"]):
                             sink = writer.pulse_sink(ph.name, ph.events) if pl["kind"] == "raw" else None
+                            kw = {"live_sink": writer.live_sink(ph.name)} if pl["kind"] == "live_test" else {}
                             with guard.deferring():
-                                seg = source.run_segment(pl["program"], poll, sink=sink)
+                                seg = source.run_segment(pl["program"], poll, sink=sink, **kw)
                             writer.add_segment(ph.name, seg)          # tables of a streamed segment, in order
                             guard.check()
                     finally:
                         source.hv_off()                               # acquisition (incl. transfer) has ended
-                    deadline = time.perf_counter() + ph.trajectory.duration_s + ARM_JOIN_EXTRA_S
-                    while worker.alive() and time.perf_counter() < deadline:
-                        poll()
-                        time.sleep(0.01)
-                    res = worker.join(timeout=1.0)
-                    writer.end_phase(ph.name, res.__dict__)
+                    if ph.move_plan is None:
+                        deadline = time.perf_counter() + ph.trajectory.duration_s + ARM_JOIN_EXTRA_S
+                        while worker.alive() and time.perf_counter() < deadline:
+                            poll()
+                            time.sleep(0.01)
+                        res = worker.join(timeout=1.0).__dict__
+                    else:
+                        res = _finish_moves(worker, writer, poll)
+                    writer.end_phase(ph.name, res)
                     workers.pop("phase", None)
             finally:
                 source.hv_off()
                 for w in workers.values():
                     if w.alive():
-                        w.stop_event.set()
-                        w.thread.join(3.0)
+                        w.request_stop()                              # move_pose in flight: arm.stop(), retried
+                        w.wait(3.0)
+                    if isinstance(w, arm_io.MoveSequenceWorker) and w.phase_name and not w.written:
+                        try:
+                            writer.write_moves(w.phase_name, w.record(), array_end_t=np.nan,
+                                               arm_finished_before_array_end=None, aborted=True)
+                            w.written = True
+                        except Exception:
+                            logger.exception("writing the move table of the aborted phase failed")
         aborted, reason = False, ""
     except KeyboardInterrupt as exc:
         aborted, reason, interrupted = True, f"interrupted: {exc}" if str(exc) else "Ctrl-C", True
@@ -616,6 +687,11 @@ def run(experiment: str, phases: list[PhaseSpec], devices: Devices, calibration_
         except Exception:
             logger.exception("writing the arm log failed")
         try:
+            if getattr(source, "loop_stalls", None) is not None:
+                writer.write_loop_stalls(source.loop_stalls.table())
+        except Exception:
+            logger.exception("writing the main-loop stalls failed")
+        try:
             writer.close(aborted, reason)
         except Exception:
             logger.exception("closing the run file failed")
@@ -630,6 +706,82 @@ def run(experiment: str, phases: list[PhaseSpec], devices: Devices, calibration_
 def _measured(plog: arm_io.PoseLogger) -> np.ndarray:
     row = plog.latest()
     return np.asarray(row[3:9], float)
+
+
+def _phase_prompt(ph: PhaseSpec) -> str:
+    """The operator's "go" prompt text for one phase."""
+    mp = ph.move_plan
+    if mp is None:
+        return (f"Phase {ph.name} ({ph.mode}): {ph.trajectory.duration_s:.1f} s of motion "
+                f"({ph.trajectory.meta.get('kind', '?')}).")
+    if not mp.steps:
+        return f"Phase {ph.name} ({ph.mode}): arm still at home for {mp.duration_bound_s:.1f} s, no motion command."
+    return (f"Phase {ph.name} ({ph.mode}): {len(mp.steps)} BLOCKING moves at {mp.speed_m_s * 1e3:.1f} mm/s with "
+            f"{mp.steps[0].hold_s:g} s holds ({ph.trajectory.meta.get('kind', '?')}); array runs "
+            f"{mp.duration_bound_s:.0f} s (upper bound), the arm then waits at home.")
+
+
+def _finish_moves(worker: arm_io.MoveSequenceWorker, writer: runfile.RunWriter, poll: Callable[[], None]) -> dict:
+    """After a move_pose phase's acquisition: record whether the arm sequence finished before
+    the array program, wait for it (bounded by what remains of its duration bound +
+    ARM_JOIN_EXTRA_S, polling the fence), write the move table, and return the result.
+
+    :param worker: the phase's worker
+    :type worker: arm_io.MoveSequenceWorker
+    :param writer: run-file writer
+    :type writer: runfile.RunWriter
+    :param poll: raises on Ctrl-C or a worker exception
+    :type poll: callable
+    :returns: worker.finish()
+    :rtype: dict
+    """
+    t_end = time.perf_counter()
+    early = worker.sequence_done()
+    if not early:
+        n = int(np.sum(np.isfinite(worker.rec["t_return"])))
+        logger.warning("phase %s: the array program ended before the arm sequence (%d of %d moves returned); the "
+                       "remaining moves have no pulses. Recorded in moves/ (arm_finished_before_array_end = False)",
+                       worker.phase_name, n, len(worker.plan.steps))
+    deadline = time.perf_counter() + worker.remaining_bound_s() + ARM_JOIN_EXTRA_S
+    while not worker.sequence_done() and time.perf_counter() < deadline:
+        poll()
+        time.sleep(0.01)
+    try:
+        return worker.finish(timeout=1.0)
+    finally:
+        writer.write_moves(worker.phase_name, worker.record(), array_end_t=t_end, arm_finished_before_array_end=early)
+        worker.written = True
+
+
+def _go_home_move(arm, move_kw: dict, real_arm: bool, confirm, workers: dict, guard: SigintGuard) -> None:
+    """Blocking-move counterpart of _go_home: within HOME_TOL_M / HOME_TOL_RAD, one movel to home at
+    HOME_MOVE_SPEED_M_S / HOME_MOVE_ACCEL_M_S2 (validated from the measured pose, "go" on a real
+    arm, monitored like a phase); refuse if farther. The worker sits in ``workers["home"]``."""
+    frames, env, plog, limits = move_kw["frames"], move_kw["env"], move_kw["plog"], move_kw["limits"]
+    cur = _measured(plog)
+    p, R = frames.array_from_tcp(cur)
+    d, a = float(np.linalg.norm(p)), float(rot_angle(R))
+    if d < HOME_EXACT_M and a < HOME_EXACT_RAD:
+        return
+    if d > C.HOME_TOL_M or a > C.HOME_TOL_RAD:
+        raise EnvelopeError(f"arm is {d * 1e3:.1f} mm / {np.rad2deg(a):.2f} deg from home; jog it closer "
+                            f"(<= {C.HOME_TOL_M * 1e3:.0f} mm / {np.rad2deg(C.HOME_TOL_RAD):.1f} deg)")
+    v, acc = C.HOME_MOVE_SPEED_M_S, C.HOME_MOVE_ACCEL_M_S2
+    home = frames.tcp_from_array(np.zeros(3), np.eye(3))
+    validate_move(frames, env, limits, cur, home, v, acc)
+    if real_arm:
+        require_word(confirm, f"Blocking move home ({d * 1e3:.2f} mm, {np.rad2deg(a):.2f} deg) at {v * 1e3:.0f} mm/s.")
+    step = arm_io.MoveStep(np.zeros(3), np.eye(3), 0.0, 0.0, "home")
+    plan = arm_io.MovePlan([step], v, acc, 0.0, arm_io.move_time_bound(d, a, v, acc))
+    w = workers["home"] = arm_io.MoveSequenceWorker(arm, plan, **move_kw).start()
+    deadline = time.perf_counter() + plan.duration_bound_s + ARM_JOIN_EXTRA_S
+    while not w.sequence_done() and time.perf_counter() < deadline:
+        guard.check()
+        if "exc" in w.box:
+            break
+        time.sleep(0.01)
+    w.finish(timeout=1.0)
+    workers.pop("home", None)
 
 
 def _go_home(stream_kw: dict, frames: Frames, env, limits, real_arm: bool, confirm,

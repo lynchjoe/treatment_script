@@ -32,7 +32,7 @@ Qt pump and ends the run through ``finally`` (supply off, execution ended, termi
 a second press falls through to the Transducer's own handler. No robot code is imported.
 
 UNVERIFIED on hardware: BasicPlotter with realtime data on this Mac at these rates
-(the realtime ceiling for a 500-sample record is estimated at ~30 Hz, unmeasured), the stop
+(the realtime ceiling for a 400-sample record is estimated at ~30 Hz, unmeasured), the stop
 sequence (endCurrentExecution..., pump to completion, terminateProgram), and the loop length
 LOOP_MAX_ITERS.
 """

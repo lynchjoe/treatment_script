@@ -14,8 +14,13 @@ liverArrayConfig.csv X direction) by >= 10 mm without rotating; (5) the envelope
 types which way it moved (a reversed jog aborts; nothing is saved). The file records when it was
 made, the robot and ``--mount``. Each recorded pose is the mean
 of 0.5 s of logged packets. Refuses to overwrite an existing file unless ``--overwrite``.
+With ``--axes-base=ZDIR,XDIR`` (array +z, array +x as robot-base directions, e.g. ``+y,-x``)
+steps (3)-(4) are replaced by the stated directions: only HOME is recorded, the arm never leaves
+it, and the guided check (6) is unchanged. Write the ``=`` form: a bare ``-y`` would parse as a flag.
 
     ~/.venvs/vpets_in_vitro/bin/python session_calibration.py --robot-host 192.168.1.12 \
+        --offset-mm 0 0 200 --mount 'liver array + phantom v1' --out calibration.json
+    ~/.venvs/vpets_in_vitro/bin/python session_calibration.py --robot-host 192.168.1.12 --axes-base=+y,-x \
         --offset-mm 0 0 200 --mount 'liver array + phantom v1' --out calibration.json
     ~/.venvs/vpets_in_vitro/bin/python session_calibration.py --dry-run --yes --mount dry --offset-mm 0 0 200 --out /tmp/cal.json
 """
@@ -50,6 +55,9 @@ AVERAGE_S        = 0.5                       # s of packets averaged per taught 
 DRY_AXIAL_BASE   = np.array([0.0, -0.015, 0.0])   # m, simulated +A z jog in the fake base frame
 DRY_LATERAL_BASE = np.array([0.0, 0.0, 0.015])    # m, simulated +A x jog
 DRY_RETURN_JOGS_M = (DRY_LATERAL_BASE, np.array([0.0, 0.0, 0.002]))  # m: first "return" not done yet, then 2 mm off
+STATED_JOG_M     = 0.020                     # m, virtual jog along each stated base direction (>= calibration.MIN_TEACH_DIST_M)
+BASE_DIRS        = {"+x": (1.0, 0.0, 0.0), "-x": (-1.0, 0.0, 0.0), "+y": (0.0, 1.0, 0.0),
+                    "-y": (0.0, -1.0, 0.0), "+z": (0.0, 0.0, 1.0), "-z": (0.0, 0.0, -1.0)}  # robot-base unit vectors
 DRY_PHANTOM      = {"phantom_corners_m": calibration.corners_from_box(np.array([0.2, 0.2, 0.1]), np.zeros(3)),
                     "phantom_face_toward_array": "dry run"}
 ENVELOPE_PROMPTS = [  # (field, unit label, scale from unit to SI)
@@ -59,6 +67,24 @@ ENVELOPE_PROMPTS = [  # (field, unit label, scale from unit to SI)
     ("max_tcp_excursion_m", "mm", 1e-3), ("fence_margin_m", "mm", 1e-3), ("fence_margin_rad", "deg", np.pi / 180),
     ("max_tracking_error_m", "mm", 1e-3),
     ("clearance_m", "mm (phantom-to-array gap at home, measured along the acoustic axis)", 1e-3)]
+
+
+def parse_axes_base(text: str) -> tuple[str, str]:
+    """Array +z and +x as robot-base directions from ``ZDIR,XDIR`` (commas or spaces, any case).
+
+    :param text: e.g. ``"+y,-x"``
+    :type text: str
+    :returns: (array +z direction, array +x direction), keys of BASE_DIRS
+    :rtype: tuple of str
+    :raises SystemExit: not two BASE_DIRS tokens, or both on the same base axis
+    """
+    toks = tuple(t.lower() for t in text.replace(",", " ").split())
+    if len(toks) != 2 or not all(t in BASE_DIRS for t in toks):
+        raise SystemExit(f"--axes-base {text!r}: need two of {' '.join(BASE_DIRS)} as ZDIR,XDIR "
+                         "(e.g. --axes-base=+y,-x)")
+    if toks[0][1] == toks[1][1]:
+        raise SystemExit(f"--axes-base {text!r}: array +z and +x must lie on different (perpendicular) base axes")
+    return toks
 
 
 def mean_pose(plog: arm_io.PoseLogger, seconds: float = AVERAGE_S) -> np.ndarray:
@@ -73,7 +99,7 @@ def mean_pose(plog: arm_io.PoseLogger, seconds: float = AVERAGE_S) -> np.ndarray
     """
     n0 = plog.n_rows()
     time.sleep(seconds)
-    act = plog.log().actual[n0:]
+    act = plog.since(n0).actual
     if len(act) < 3:
         raise RuntimeError("too few packets to average")
     rot = Rotation.from_rotvec(act[:, 3:]).mean()
@@ -130,9 +156,12 @@ def main(argv=None) -> int:
     ap.add_argument("--overwrite", action="store_true")
     ap.add_argument("--yes", action="store_true", help="scripted answers (dry run only): go, expected axis answers, "
                                                         "dry-run envelope")
+    ap.add_argument("--axes-base", default=None, metavar="ZDIR,XDIR",
+                    help="array +z, +x as robot-base directions instead of teaching, e.g. --axes-base=+y,-x")
     args = ap.parse_args(argv)
     if args.yes and not args.dry_run:
         raise SystemExit("--yes is only allowed with --dry-run")
+    args.axes_base = None if args.axes_base is None else parse_axes_base(args.axes_base)
     ask = scripted_ask if args.yes else input
 
     print(__doc__.split("\n\n")[1])
@@ -219,6 +248,8 @@ def _calibrate(args, ask) -> int:
                   DRY_AXIAL_BASE),
                  ("lateral_x", "Back at HOME, jog >= 10 mm along +A x (array-config X direction), no rotation.",
                   DRY_LATERAL_BASE)]
+        if args.axes_base is not None:
+            steps = [("home", "The phantom point must be at the array focus (HOME); jog there first if needed.", None)]
         for name, text, dry_jog in steps:
             if args.dry_run:
                 pose = home0.copy()
@@ -231,9 +262,16 @@ def _calibrate(args, ask) -> int:
                 raise KeyboardInterrupt("teaching interrupted")
             taught[name] = mean_pose(plog)
             print(f"  recorded {name}: {np.round(taught[name], 5).tolist()}")
-        # the guided check below only approaches home from <= HOME_TOL: the operator jogs back first
-        _wait_home(arm, plog, taught["home"], ask, list(DRY_RETURN_JOGS_M) if args.dry_run else None)
+        if args.axes_base is None:
+            # the guided check below only approaches home from <= HOME_TOL: the operator jogs back first
+            _wait_home(arm, plog, taught["home"], ask, list(DRY_RETURN_JOGS_M) if args.dry_run else None)
         plog.stop()
+    for name, d in zip(("axial", "lateral_x"), args.axes_base or ()):
+        # pure translation from home: axes_from_taught then returns exactly BASE_DIRS[d], whatever the TCP offset
+        taught[name] = taught["home"].copy()
+        taught[name][:3] += STATED_JOG_M * np.asarray(BASE_DIRS[d])
+        print(f"  stated {name}: array {'z' if name == 'axial' else 'x'} = base {d}")
+    stated = {"axes_source": "stated", "axes_base": list(args.axes_base)} if args.axes_base else {"axes_source": "taught"}
 
     if args.envelope_json:
         with open(args.envelope_json) as f:
@@ -247,12 +285,15 @@ def _calibrate(args, ask) -> int:
     phantom = dict(DRY_PHANTOM) if args.yes else prompt_phantom(ask)
     cal = calibration.build(args.robot_host or "fake", off, taught, env,
                             np.deg2rad(np.asarray(args.offset_rotvec_deg)), dry_run=args.dry_run, notes=args.notes,
-                            optional={"mount": args.mount, "axes_confirmed": False, **phantom})
+                            optional={"mount": args.mount, "axes_confirmed": False, **stated, **phantom})
     R = np.asarray(cal["R_BA"])
     print("Array axes in the base frame (columns x, y, z):")
     print(np.round(R, 4))
     print(f"Array origin (phantom point at home) in base: {np.round(cal['array_origin_in_base_m'], 5)} m")
     print(calibration.summary(cal))
+    if args.axes_base:
+        print(f"Axes were stated: 'away' = base {args.axes_base[0]}; "
+              f"'same' = base {args.axes_base[1]} (no lateral jog was taught).")
     # guided axis check: the arm must now run armctl.urp (normal connection, Play pressed)
     session.require_word(ask, "Guided axis check: the arm will move the phantom 3 mm along +A z and +A x and "
                               "back (armctl.urp will be started).")

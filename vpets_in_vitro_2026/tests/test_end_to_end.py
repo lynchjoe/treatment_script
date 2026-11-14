@@ -40,7 +40,7 @@ def test_file_contents(run_path, channels_small):
         assert ph.reference_phase == "reference" and ph.events[0] == A.interrogation_event()
         w = ph.wfs("interrogation")
         n = len(w)
-        assert w.dtype == np.int16 and w.shape[1:] == (16, 500)
+        assert w.dtype == np.int16 and w.shape[1:] == (16, 400)
         assert n == rf.params["phases"]["test"]["n_per"] * rf.params["phases"]["test"]["n_seg"]
         assert ph.board_t.shape == (n, 16) and len(ph.event_index) == n
         assert ph.stream_result["reason"] == "done" and ph.stream_result["settled"]
@@ -50,6 +50,20 @@ def test_file_contents(run_path, channels_small):
         assert log["p_m"].shape == (len(log["host_t"]), 3)
         assert np.isfinite(log["commanded_tcp"]).all(axis=1).mean() > 0.5  # most packets had a setpoint in effect
         assert "tcp" in ph.table("trajectory")
+
+
+def test_diagnostic_datasets(run_path):
+    """Logger lag per arm-log row and the main-loop stall table are written on every run."""
+    with runfile.RunFile(run_path) as rf:
+        log = rf.arm_log()
+        lag = log["logger_lag_s"]
+        assert lag.dtype == np.float32 and lag.shape == log["host_t"].shape
+        assert np.all(lag >= 0) and np.median(lag) < 0.008
+        g = rf.f["diagnostics/main_loop_stalls"]
+        assert g["host_t"].shape == g["dur_s"].shape and g["host_t"].ndim == 1
+        assert np.all(g["dur_s"][()] > C.LOOP_STALL_S)
+        assert g.attrs["threshold_s"] == C.LOOP_STALL_S and g.attrs["n_iterations"] > 0
+        assert g.attrs["n_total"] >= len(g["host_t"])
 
 
 def test_sync_and_score(run_path):

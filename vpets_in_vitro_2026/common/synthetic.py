@@ -287,4 +287,4 @@ def bench(n_pulses: int = 50, n_ch: int | None = None) -> float:
 
 if __name__ == "__main__":
     s = bench()
-    print(f"{s * 1e3:.1f} ms per pulse (238 ch x 500 samples); 2000 pulses ~ {s * 2000:.0f} s")
+    print(f"{s * 1e3:.1f} ms per pulse (238 ch x {round(C.RX_DURATION_S * C.RX_FS_HZ)} samples); 2000 pulses ~ {s * 2000:.0f} s")

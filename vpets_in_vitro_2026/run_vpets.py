@@ -18,23 +18,24 @@ import numpy as np
 # SETTINGS
 # =====================================================================================
 # ---- devices (all False = dry run on fakes) ----
-REAL_ARM            = False
-REAL_ARRAY          = False
-USE_POWER_SUPPLY    = False                                # needs REAL_ARRAY, PS_VOLTAGE, PS_CURRENT; each run asks ENABLE
+REAL_ARM            = True
+REAL_ARRAY          = True 
+USE_POWER_SUPPLY    = False                               # needs REAL_ARRAY, PS_VOLTAGE, PS_CURRENT; each run asks ENABLE
 ROBOT_HOST          = "192.168.1.12"
-PS_VOLTAGE          = None                                 # V, no default
-PS_CURRENT          = None                                 # A, no default
+PS_VOLTAGE          = 60                                   # V, no default
+PS_CURRENT          = 5                                    # A, no default
 ALLOW_HIGH_CT       = False                                # True permits 2-3 us charge times (never >= 3 us)
 
 # ---- paths ----
-SAVE_ROOT           = "/Volumes/T7/VPETS_invitro"          # expN/<day>/, calibration/, checkout/<day>/
-CALIBRATION_FILE    = None                                 # None = <SAVE_ROOT>/calibration/calibration_<ddMonyy>.json (today's)
-CAL_MOUNT           = "liver array + phantom on rod"       # description stored in the calibration
-CAL_OFFSET_MM       = None                                 # mm (x, y, z), installed TCP -> phantom point (tool frame). MEASURE IT; no default
+SAVE_ROOT           = "/Volumes/T7/VPETS_invitro/freefield_14Nov26"  # FREE-FIELD TEST: restore # expN/<day>/, calibration/, checkout/<day>/
+CALIBRATION_FILE    = "/Volumes/T7/VPETS_invitro/calibration/calibration_14Nov26_bench_provisional.json"   # None = <SAVE_ROOT>/calibration/calibration_<ddMonyy>.json (today's)
+CAL_MOUNT           = "PROVISIONAL: out of tank, no phantom, 17.5 cm rod on flange, nominal offset"   # description stored in the calibration
+CAL_OFFSET_MM       = (-88.9, 0.0, -45.7)                  # mm (x, y, z), installed TCP -> phantom point (tool frame). PROVISIONAL: flange (0, 0, 265) mm, pendant TCP (-88.9, 0, 219.3) mm, RY pi
+CAL_AXES_BASE       = ("+y", "+x")                         # (array +z, array +x) as robot-base directions, e.g. ("+y", "-x"); None = teach by jogging
 
 # ---- acquisition (common/config.py) ----
-RX_START_S          = 130e-6                               # s, receive start after the fire (pig uses 150 us)
-RX_DURATION_S       = 100e-6                               # s, receive length
+RX_START_S          = 120e-6                               # s, receive start after the fire; window ends 200 us, focal echo ~192 us
+RX_DURATION_S       = 80e-6                                # s, receive length (400 samples)
 RX_FS_HZ            = 5e6                                  # Hz, 50 MHz / integer
 INTERROG_CT_S       = 0.4e-6                               # s, interrogation charge time
 INTERROG_GAIN_DB    = 6.0                                  # dB
@@ -58,8 +59,8 @@ DELTA_EV_S          = None                                 # s, fire-to-fire spa
 INCLUDE_FULL        = True                                 # E9
 REPEAT_PRFS_HZ      = (10.0,)                              # Hz, raw rates that get the 10 ms diagonal repeats
 REPEAT_DELAY_S      = 10e-3                                # s
-SPECKLE_RX_START_S  = 150e-6                               # s after each speckle event's fire
-SPECKLE_RX_DURATION_S = 80e-6                              # s
+SPECKLE_RX_START_S  = 120e-6                               # s after each speckle event's fire
+SPECKLE_RX_DURATION_S = 80e-6                              # s, must equal RX_DURATION_S: one record length per raw transfer
 
 # ---- motion (common/config.py; experiments derive from these) ----
 EXCURSION_M         = 0.0225                               # m, excursion from home
@@ -80,9 +81,12 @@ ELLIPSE_DWELL_FRAC  = 0.4                                  # of the period at en
 PIVOT_MAX_RAD       = np.deg2rad(3.0)                      # rad, exp3 ramp amplitude
 PIVOT_SPEED_RAD_S   = np.deg2rad(1.0)                      # rad/s
 EXP1_STAIR_MODE     = "from_home"                          # "from_home" | "cumulative"
-EXP1_STAIR_STEPS_M  = (0.25e-3, 0.5e-3, 1e-3, 2e-3, 3e-3, 5e-3)   # m
+EXP1_STAIR_STEPS_M  = (0.25e-3, 0.5e-3, 1e-3, 2e-3, 3e-3)   # m
 EXP1_STAIR_STEPS_RAD = tuple(np.deg2rad([0.1, 0.25, 0.5, 1.0, 2.0, 4.0]))   # rad, PLACEHOLDER
-EXP1_STAIR_REPEATS  = 2
+EXP1_STAIR_REPEATS  = 10                                   # visits per step per run
+EXP1_REF_STILL_S    = 10.0                                 # s, stationary reference set (staircases)
+EXP1_DRIFT_STILL_S  = 10.0                                 # s, drift set at home after a live staircase
+EXP1_STAIR_MOVE_MODE = "servo"                             # "move_pose" (blocking move per step, nothing sent in holds) | "servo"; stair_rotation needs "servo"
 EXP2_TEST_CYCLES    = 18                                   # loop cycles per test phase
 EXP2_LOOP_TILT_RAD  = np.deg2rad(30.0)                     # rad
 EXP3_TEST_REPEATS   = 3                                    # ramp cycles per test phase
@@ -188,14 +192,30 @@ def RUNS():
         # exp3("stair_y", "live", 10),
         # exp3("stair_y", "raw", 50),
         # exp3("stair_y", "raw", 10),
-        # exp3("match_x", "live", 100),
-        # exp3("match_x", "live", 10),
-        # exp3("match_x", "raw", 50),
-        # exp3("match_x", "raw", 10),
-        # exp3("match_y", "live", 100),
-        # exp3("match_y", "live", 10),
-        # exp3("match_y", "raw", 50),
-        # exp3("match_y", "raw", 10),
+        # exp3("match_x", "live", 100, match_mm=10),
+        # exp3("match_x", "live", 100, match_mm=20),
+        # exp3("match_x", "live", 100, match_mm=40),
+        # exp3("match_x", "live", 10, match_mm=10),
+        # exp3("match_x", "live", 10, match_mm=20),
+        # exp3("match_x", "live", 10, match_mm=40),
+        # exp3("match_x", "raw", 50, match_mm=10),
+        # exp3("match_x", "raw", 50, match_mm=20),
+        # exp3("match_x", "raw", 50, match_mm=40),
+        # exp3("match_x", "raw", 10, match_mm=10),
+        # exp3("match_x", "raw", 10, match_mm=20),
+        # exp3("match_x", "raw", 10, match_mm=40),
+        # exp3("match_y", "live", 100, match_mm=10),
+        # exp3("match_y", "live", 100, match_mm=20),
+        # exp3("match_y", "live", 100, match_mm=40),
+        # exp3("match_y", "live", 10, match_mm=10),
+        # exp3("match_y", "live", 10, match_mm=20),
+        # exp3("match_y", "live", 10, match_mm=40),
+        # exp3("match_y", "raw", 50, match_mm=10),
+        # exp3("match_y", "raw", 50, match_mm=20),
+        # exp3("match_y", "raw", 50, match_mm=40),
+        # exp3("match_y", "raw", 10, match_mm=10),
+        # exp3("match_y", "raw", 10, match_mm=20),
+        # exp3("match_y", "raw", 10, match_mm=40),
         # exp3("misset_x", "live", 100),
         # exp3("misset_x", "live", 10),
         # exp3("misset_x", "raw", 50),
@@ -291,10 +311,41 @@ def exp2(mode: str, rate: float) -> Entry:
                  "exp2", True, True, _raw_bytes(mode, rate))
 
 
-def exp3(condition: str, mode: str, rate: float) -> Entry:
-    return Entry(f"exp3 {condition} {mode} {rate:g} Hz", "exp3_pivot_about_focus.py",
-                 ["--mode", mode, "--prf", f"{rate:g}", "--conditions", condition], "exp3", True, True,
-                 _raw_bytes(mode, rate))
+def exp3(condition: str, mode: str, rate: float, match_mm: float | None = None) -> Entry:
+    """One exp3 run. A ``match_<axis>`` condition expands to one unit per lever arm in the script
+    (exp3_pivot_about_focus.units), and real devices allow one unit per invocation, so a match entry
+    names its single lever arm and passes it as ``--match-mm``.
+
+    :param condition: exp3 condition, e.g. "pivot_x" or "match_x"
+    :type condition: str
+    :param mode: "live" or "raw"
+    :type mode: str
+    :param rate: iteration rate, Hz
+    :type rate: float
+    :param match_mm: matched-translation lever arm, mm; required for match_*, None otherwise
+    :type match_mm: float or None, one of EXP3_MATCH_DISTANCES_M
+    :returns: queue entry
+    :rtype: Entry
+    :raises SystemExit: match_mm missing on a match condition, given on any other, or not a
+        listed distance
+    """
+    call = f'exp3("{condition}", "{mode}", {rate:g}' + (f", match_mm={match_mm:g})" if match_mm is not None else ")")
+    avail = ", ".join(f"{r * 1e3:g}" for r in EXP3_MATCH_DISTANCES_M)
+    if condition.startswith("match_") and match_mm is None:
+        raise SystemExit(f"{call}: a match condition needs match_mm=<mm>, one line per lever arm "
+                         f"(EXP3_MATCH_DISTANCES_M: {avail} mm)")
+    if not condition.startswith("match_") and match_mm is not None:
+        raise SystemExit(f"{call}: match_mm applies to match_* conditions only")
+    # tolerance of 1 um: mm and m forms of one distance differ in the last float bit
+    if match_mm is not None and not any(abs(match_mm * 1e-3 - r) < 1e-6 for r in EXP3_MATCH_DISTANCES_M):
+        raise SystemExit(f"{call}: {match_mm:g} mm is not in EXP3_MATCH_DISTANCES_M ({avail} mm); "
+                         f"add it there first")
+    args =["--mode", mode, "--prf", f"{rate:g}", "--conditions", condition]
+    label = f"exp3 {condition} {mode} {rate:g} Hz"
+    if match_mm is not None:
+        args += ["--match-mm", f"{match_mm:g}"]
+        label = f"exp3 {condition} {match_mm:g} mm {mode} {rate:g} Hz"
+    return Entry(label, "exp3_pivot_about_focus.py", args, "exp3", True, True, _raw_bytes(mode, rate))
 
 
 def exp4(mode: str) -> Entry:
@@ -356,7 +407,7 @@ def print_settings() -> None:
             continue
         print(f"{name:26s} {str(vals[name])[:34]:34s} {mod}.{attr}  {note}")
     print("master only: REAL_ARM, REAL_ARRAY, USE_POWER_SUPPLY, ROBOT_HOST, PS_VOLTAGE, PS_CURRENT, ALLOW_HIGH_CT, "
-          "SAVE_ROOT, CALIBRATION_FILE, CAL_MOUNT, CAL_OFFSET_MM (passed as command-line flags)")
+          "SAVE_ROOT, CALIBRATION_FILE, CAL_MOUNT, CAL_OFFSET_MM, CAL_AXES_BASE (passed as command-line flags)")
 
 
 def calibration_path(root: str) -> str:
@@ -381,6 +432,8 @@ def command(e: Entry, root: str) -> list:
             raise SystemExit("CAL_OFFSET_MM is None: measure the installed-TCP -> phantom-point offset "
                              "and set it in SETTINGS before calibrating with the real arm")
         offset = CAL_OFFSET_MM if CAL_OFFSET_MM is not None else (0.0, 0.0, 200.0)   # dry run only
+        if CAL_AXES_BASE is not None:
+            dev.append("--axes-base=" + ",".join(CAL_AXES_BASE))   # '=' form: a leading '-' would parse as a flag
         os.makedirs(os.path.join(root, "calibration"), exist_ok=True)
         return [PY, os.path.join(HERE, e.script), *dev, "--mount", CAL_MOUNT, "--offset-mm",
                 *[f"{v:g}" for v in offset], "--out", cal]

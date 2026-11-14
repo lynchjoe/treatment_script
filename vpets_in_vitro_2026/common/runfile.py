@@ -10,10 +10,11 @@ Layout (all times s, lengths m, angles rad; waveforms int16 ADC counts)::
     /calibration              attrs: json (calibration.json text as used)
     /channels/                element (n_ch,) devIdx of each waveform row, xyz_m (n_ch, 3) in A,
                               board (n_ch,), sync_lag (n_ch,) ticks
-    /phases/<name>/           attrs: role ("reference" | "test" | ...), reference_phase, prf_hz,
+    /phases/<name>/           attrs: role ("reference" | "test" | "drift" | ...), reference_phase, prf_hz,
                                      events_json, event_names (JSON), program, n_iter_per_segment,
                                      n_segments, stream_result (JSON), trajectory_meta (JSON),
-                                     mode ("raw" | "live"), trajectory_sha256 (geometry.trajectory_hash)
+                                     mode ("raw" | "live"), trajectory_sha256 (geometry.trajectory_hash),
+                                     move_mode ("servo" | "move_pose"; absent in older files = "servo")
         wfs/<event>           (n_iter, n_ch, n_samples) int16, chunk = one pulse
         event_index           (n_pulses,) uint8   pulses in firing order (iteration-major)
         iteration             (n_pulses,) int64   iteration within the phase
@@ -30,15 +31,41 @@ Layout (all times s, lengths m, angles rad; waveforms int16 ADC counts)::
                               arrival, pls_n (n,), board_vals (n, n_boards, 10) float32 = each
                               board's f[] (f[reg] per channel, f[8] board sum; NaN = no result),
                               ch_vals (n, n_ch) float32 (stored-channel order), score (n,) float64
-                              = sum of board f[8]
+                              = sum of board f[8]. Appended while the segment runs (every
+                              config.LIVE_FLUSH_S); attrs streamed, n_flushed, host_t_before /
+                              host_t_after (the segment's executeCommand bracket), complete (False
+                              until the segment returned whole: an aborted phase keeps every
+                              result up to the abort and stays complete = False)
+        moves/                move_pose phases (exp1 staircases, STAIR_MOVE_MODE "move_pose"), one
+                              row per blocking move in plan order: target_tcp (n, 6), target_p_m,
+                              target_rotvec (n, 3) commanded targets; level, hold_s, label
+                              ("step" | "home"); start_tcp (n, 6) measured pose at issue; t_issue,
+                              t_return (move_pose returned = settled), hold_t0 (= t_return), hold_t1
+                              (n,) host perf_counter, NaN = not reached. attrs (JSON): speed_m_s,
+                              accel_m_s2, settle, initial_hold_s/_t0/_t1, duration_bound_s,
+                              bound_note, n_planned, n_returned, reason, t_start, t_done,
+                              array_end_t, arm_finished_before_array_end (False = moves continued
+                              after the last pulse, warned at run time). An arm-still phase in
+                              this mode (reference, drift) has n = 0 rows: no motion command was
+                              sent. trajectory/ of a move_pose phase is the servo-equivalent
+                              nominal path (same targets), never streamed
         live_reference/       LIVE reference phases: wf (n_ch, n_samples) int16 loaded on the
                               boards; attrs index (pulse in this phase), rule, n_set, subsampled,
                               n_candidates, p_m, rotvec (pose estimate used at acquisition);
                               datasets set_idx, d_set (host int64 distances of the set to wf,
                               reference excluded: the threshold rule's input)
-    /arm_log/                 host_t, ctrl_t, seq (n,), actual_tcp, commanded_tcp (NaN = none), qd (n, 6),
+                              DRIFT phases (role "drift", mode "live", config.ROLE_DRIFT): laid
+                              out as a raw phase (wfs/<event>, board_t, ...), no live/; their
+                              reference_phase names the live reference phase
+    /arm_log/                 host_t, ctrl_t, seq (n,), actual_tcp, commanded_tcp (NaN = none: no servo
+                              setpoint in effect, which includes every packet of a move_pose phase), qd (n, 6),
                               p_m (n, 3), rotvec (n, 3) phantom state in A from actual_tcp;
-                              attrs packet_report (JSON)
+                              logger_lag_s (n,) float32 = logger copy time - host_t (absent in
+                              older files); attrs packet_report (JSON)
+    /diagnostics/main_loop_stalls/  host_t (k,) perf_counter start and dur_s (k,) of every array
+                              run_segment pump-loop iteration > config.LOOP_STALL_S (first
+                              LOOP_STALL_MAX kept); attrs threshold_s, n_total, n_iterations,
+                              max_s, max_stored. Absent in older files
 
 The reference set of a test phase is the phase named in its ``reference_phase`` attribute.
 """
@@ -294,6 +321,7 @@ class RunWriter:
         g["element"], g["xyz_m"], g["board"], g["sync_lag"] = (channels.element, channels.xyz_m, channels.board,
                                                               channels.sync_lag)
         self.n_ch = len(channels)
+        self._live_streamed: dict = {}
         self.f.create_group("phases", track_order=True)
         self.f.flush()
 
@@ -307,7 +335,7 @@ class RunWriter:
 
     def begin_phase(self, name: str, role: str, events: list[EventSpec], prf_hz: float, program: str,
                     n_iter_per_segment: int, n_segments: int, trajectory=None, tcp: np.ndarray | None = None,
-                    reference_phase: str = "", mode: str = C.MODE_RAW) -> None:
+                    reference_phase: str = "", mode: str = C.MODE_RAW, move_mode: str = "servo") -> None:
         """Create a phase group.
 
         :param name: phase name
@@ -332,6 +360,8 @@ class RunWriter:
         :type reference_phase: str
         :param mode: "raw" or "live"
         :type mode: str
+        :param move_mode: how the arm moved: "servo" (stream) or "move_pose" (blocking moves)
+        :type move_mode: str
         """
         g = self.f["phases"].create_group(name)
         a = g.attrs
@@ -342,6 +372,7 @@ class RunWriter:
         a["stream_result"] = "{}"
         a["trajectory_meta"] = json.dumps(trajectory.meta if trajectory is not None else {}, default=_json_default)
         a["mode"] = mode
+        a["move_mode"] = move_mode
         if trajectory is not None:
             from .geometry import trajectory_hash
             a["trajectory_sha256"] = trajectory_hash(trajectory)
@@ -420,9 +451,13 @@ class RunWriter:
                 self._write_live_reference(g, seg.live["reference"])
             else:
                 lg = g.require_group("live")
+                n0 = self._live_streamed.pop(phase, {"n": 0})["n"]       # rows the live sink already wrote
                 for key in ("host_t", "pls_n", "board_vals", "ch_vals", "score", "check_wfs"):
                     if key in seg.live:
-                        _ext(lg, key, np.asarray(seg.live[key]), chunk_rows=256)
+                        arr = np.asarray(seg.live[key])[0 if key == "check_wfs" else n0:]
+                        if len(arr) or key not in lg:
+                            _ext(lg, key, arr, chunk_rows=256)
+                lg.attrs["complete"] = bool(seg.complete)
         self.f.flush()
 
     def _write_live_reference(self, g: h5py.Group, info: dict) -> None:
@@ -468,6 +503,63 @@ class RunWriter:
             state["n"] = n0 + len(stack)
         return sink
 
+    def live_sink(self, phase: str):
+        """A callable that appends live results to ``phase``/live as they arrive, then flushes the
+        file, so an aborted segment keeps them. add_segment afterwards writes only the rows the
+        sink has not.
+
+        ``sink(chunk)``: chunk = {"host_t", "pls_n", "board_vals", "ch_vals", "score"} (rows in
+        arrival order, continuing the segment) and optionally the scalars "host_t_before",
+        "host_t_after". Cost per call: one append per key + H5Fflush (~0.5 ms median for 100
+        rows x 238 channels on the internal SSD; the T7 is unmeasured).
+
+        :param phase: phase name
+        :type phase: str
+        :returns: sink
+        :rtype: callable
+        """
+        g = self.f["phases"][phase]
+        state = self._live_streamed[phase] = {"n": 0}
+
+        def sink(chunk: dict) -> None:
+            lg = g.require_group("live")
+            if state["n"] == 0:
+                lg.attrs["streamed"], lg.attrs["complete"] = True, False
+                for key in ("host_t_before", "host_t_after"):
+                    if key in chunk:
+                        lg.attrs[key] = float(chunk[key])
+            for key in ("host_t", "pls_n", "board_vals", "ch_vals", "score"):
+                _ext(lg, key, np.asarray(chunk[key]), chunk_rows=256)
+            state["n"] += len(chunk["host_t"])
+            lg.attrs["n_flushed"] = state["n"]
+            self.f.flush()
+        return sink
+
+    def write_moves(self, phase: str, rec: dict, **attrs) -> None:
+        """Write a blocking-move phase's commanded targets and host times (layout: module docstring).
+
+        :param phase: phase name
+        :type phase: str
+        :param rec: arm_io.MoveSequenceWorker.record()
+        :type rec: dict
+        :param attrs: more JSON-able attributes (array_end_t, arm_finished_before_array_end)
+        :type attrs: dict
+        """
+        g = self.f["phases"][phase]
+        if "moves" in g:
+            raise RuntimeError(f"phase {phase}: moves already written")
+        m = g.create_group("moves")
+        for key, val in rec.items():
+            if key == "attrs":
+                continue
+            if key == "label":
+                m.create_dataset(key, data=np.asarray([str(v) for v in val], dtype=h5py.string_dtype()))
+            else:
+                m[key] = np.asarray(val, float)
+        for key, val in {**rec.get("attrs", {}), **attrs}.items():
+            m.attrs[key] = json.dumps(val, default=_json_default)
+        self.f.flush()
+
     def end_phase(self, phase: str, stream_result: dict | None = None, **attrs) -> None:
         """:param phase: phase name
         :type phase: str
@@ -503,7 +595,27 @@ class RunWriter:
                 if name in g:
                     del g[name]
                 g[name] = val
+        lag = getattr(log, "logger_lag_s", None)
+        if lag is not None:
+            if "logger_lag_s" in g:
+                del g["logger_lag_s"]
+            g["logger_lag_s"] = np.asarray(lag, np.float32)
         g.attrs["packet_report"] = json.dumps(report or {}, default=_json_default)
+        self.f.flush()
+
+    def write_loop_stalls(self, table: dict) -> None:
+        """Write ``/diagnostics/main_loop_stalls`` (once, at the end of the run).
+
+        :param table: array_io.LoopStallLog.table()
+        :type table: dict
+        """
+        g = self.f.require_group("diagnostics").require_group("main_loop_stalls")
+        for key in ("host_t", "dur_s"):
+            if key in g:
+                del g[key]
+            g[key] = np.asarray(table[key], float)
+        for key, val in table.get("attrs", {}).items():
+            g.attrs[key] = val
         self.f.flush()
 
     def close(self, aborted: bool = False, reason: str = "") -> None:
@@ -551,6 +663,7 @@ class PhaseView:
         self.stream_result = json.loads(a["stream_result"])
         self.trajectory_meta = json.loads(a["trajectory_meta"])
         self.mode = str(a.get("mode", C.MODE_RAW))
+        self.move_mode = str(a.get("move_mode", "servo"))
         self.trajectory_hash = str(a.get("trajectory_sha256", ""))
 
     @property
@@ -559,6 +672,21 @@ class PhaseView:
         :rtype: dict
         """
         return {k: v[()] for k, v in self.g["live"].items()} if "live" in self.g else {}
+
+    @property
+    def moves(self) -> dict:
+        """:returns: blocking-move table (target_tcp, target_p_m, level, label, t_issue, t_return, hold_t0,
+            hold_t1, ...) plus "attrs" (decoded JSON); {} for a servo phase
+        :rtype: dict
+        """
+        if "moves" not in self.g:
+            return {}
+        m = self.g["moves"]
+        out = {k: v[()] for k, v in m.items()}
+        if "label" in out:
+            out["label"] = np.array([x.decode() if isinstance(x, bytes) else str(x) for x in out["label"]])
+        out["attrs"] = {k: json.loads(v) for k, v in m.attrs.items()}
+        return out
 
     @property
     def live_reference(self) -> dict | None:

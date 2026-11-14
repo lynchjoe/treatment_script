@@ -26,6 +26,9 @@ Schema (``schema`` = SCHEMA)::
     mount                   str, operator's description of the array + phantom mount (required by
                             session_calibration.py; printed at every real-arm confirmation)
     axes_confirmed          bool, the guided axis check passed (session_calibration.py / hw_checkout "axes")
+    axes_source             "taught" (jogged on the pendant) or "stated" (axial/lateral_x poses synthesized
+                            from home along stated base directions; session_calibration.py --axes-base)
+    axes_base               [str, str], the stated base directions of array +z and +x, e.g. ["+y", "-x"]
     phantom_corners_m       [[3] x 8], phantom corners in A at home relative to the phantom point: the
                             clearance then limits the NEAREST corner under rotation (corners_from_box)
     phantom_face_toward_array str, operator's description of the face toward the array
@@ -52,7 +55,7 @@ ORTHO_TOL = 1e-6
 
 
 OPTIONAL_KEYS = ("phantom_sound_speed_m_s", "speckle_t_sys_s", "tx_dead_elements", "mount", "axes_confirmed",
-                 "phantom_corners_m", "phantom_face_toward_array")
+                 "phantom_corners_m", "phantom_face_toward_array", "axes_source", "axes_base")
 
 
 class CalibrationError(ValueError):
@@ -241,6 +244,11 @@ def _validate_optional(cal: dict) -> None:
     m = cal.get("mount")
     if m is not None and (not isinstance(m, str) or not m.strip()):
         raise CalibrationError("mount must be a non-empty description")
+    if cal.get("axes_source") not in (None, "taught", "stated"):
+        raise CalibrationError(f"axes_source {cal['axes_source']!r} is not 'taught' or 'stated'")
+    ab = cal.get("axes_base")
+    if ab is not None and (not isinstance(ab, list) or len(ab) != 2 or not all(isinstance(s, str) for s in ab)):
+        raise CalibrationError("axes_base must be two direction strings, e.g. ['+y', '-x']")
 
 
 def corners_from_box(size_m: np.ndarray, center_offset_m: np.ndarray) -> list:
@@ -305,6 +313,10 @@ def summary(cal: dict) -> str:
     return "\n".join([
         f"  calibration made {cal['created_utc']} ({age_days(cal)} day(s) ago) for robot {cal['robot_host']}",
         f"  mount: {cal.get('mount', '(not recorded)')}; axes confirmed by guided move: {cal.get('axes_confirmed', False)}",
+        ("  array axes: stated as base directions, A z = base {}, A x = base {}".format(*cal["axes_base"])
+         if cal.get("axes_source") == "stated" and cal.get("axes_base") else
+         "  array axes: taught by jogging" if cal.get("axes_source") == "taught" else
+         "  array axes: source not recorded"),
         f"  tool -> phantom point offset (TCP frame): {np.round(np.asarray(t['translation_m']) * 1e3, 2).tolist()} mm, "
         f"rotvec {np.round(np.rad2deg(t['rotvec_rad']), 3).tolist()} deg",
         f"  home TCP pose: {np.round(cal['home_tcp_pose'], 5).tolist()}",

@@ -51,8 +51,8 @@ GAIN_FULL_DB        = 6.0                         # dB, ADC gain of E9
 DELTA_EV_S          = None                        # s, nominal fire-to-fire spacing; None = layer minimum (receive end + guard)
 
 # ---- receive gate (spec C.1) ----------------------------------------------------------
-SPECKLE_RX_START_S  = 150e-6                      # s after the event's own fire
-SPECKLE_RX_DURATION_S = 80e-6                     # s -> 400 samples
+SPECKLE_RX_START_S  = 120e-6                      # s after the event's own fire
+SPECKLE_RX_DURATION_S = 80e-6                     # s -> 400 samples, same as E0: sukesChip cuts a bulk page at ONE record length (SC utils/plotting/dataProcessor.py:1324)
 SPECKLE_FS_HZ       = 5e6                         # Hz
 
 # ---- rim-cluster rule (spec C.1) -------------------------------------------------------

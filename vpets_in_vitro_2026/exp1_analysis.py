@@ -11,13 +11,27 @@ With the logged phantom state at each pulse (common/sync.py):
 - accuracy / sensitivity / specificity at k = K_MARKED, at "refcal_spec=S" (threshold set
   so S of the REFERENCE phase's home pulses fall below it, then applied to the test phase)
   and at "oracle_spec=S" (threshold tuned on the TEST phase's own truth labels: an upper
-  bound, labelled "oracle" everywhere), and versus k (threshold = mean(U) - k std(U),
-  common/vpets.py); a NaN live score (missing board value) counts as displaced (n_invalid);
+  bound, labelled "oracle" everywhere), and versus k; a NaN live score (missing board value)
+  counts as displaced (n_invalid). The k rule is chosen by the stored params["exp1"]
+  ["ref_motion"], never guessed: "still" (stationary reference set, exp1 staircases) ->
+  noise floor, threshold = mean(d) + k std(d) of the set's distances to its reference;
+  anything else, or absent (older files, excursion regimes) -> upper cluster, mean(U) - k std(U)
+  (common/vpets.py rule_threshold);
+- noise floors (staircases and stationary references): "ideal" = the stationary reference
+  set's distances to its reference (live_reference/d_set), "practical" = test-phase scores
+  of pulses held at home (logged pose, logged speed below STILL_*) after the first displaced
+  pulse, i.e. the returned-home holds; and for the drift phase (role config.ROLE_DRIFT: a
+  second, independent stationary set of full waveforms at home after the test, nothing
+  computed on the boards) both "drift_own" = its distances to its OWN medoid (its noise floor,
+  side by side with "ideal") and "drift" = host distances of its pulses to the FIRST set's
+  reference (the drift over the run);
 - the "would have fired therapy while displaced" numbers versus X;
 - metrics versus the home tolerance (no guard band);
 - excursions: logged displacement at the first pulse called displaced (onset) and at the
   first pulse called home on the way back (return), latency after logged motion onset;
-- staircases: detection probability versus step size, logistic fit, 50 % and 95 % points;
+- staircases: detection probability versus step size, logistic fit, 50 % and 95 % points.
+  The x axis is the LOGGED step (median logged displacement of the held pulses assigned to a
+  commanded step), not the commanded one; the commanded steps stay in "levels";
 - the array-to-pose time offset estimated from the data (sync.estimate_time_offset) next to
   the assumed start (raw) or result (live) latency;
 - for a live and a raw run of the same motion id (runfile.motion_id: identical commanded paths):
@@ -155,6 +169,18 @@ def _exp1_params(rf: runfile.RunFile, test: runfile.PhaseView) -> dict:
             "prf_hz": test.prf_hz, "repeat": 0}
 
 
+def threshold_rule_of(params: dict) -> str:
+    """Threshold rule from the stored exp1 parameters: noise floor only when the file says the
+    reference set was stationary (params["ref_motion"] == "still").
+
+    :param params: params["exp1"] of the run file (or _exp1_params)
+    :type params: dict
+    :returns: vpets.RULE_FLOOR or vpets.RULE_UPPER
+    :rtype: str
+    """
+    return V.RULE_FLOOR if params.get("ref_motion") == "still" else V.RULE_UPPER
+
+
 def _arm_window(rd_t: np.ndarray, arm_t: np.ndarray, pad_s: float = 0.5) -> np.ndarray:
     return (arm_t >= rd_t[0] - pad_s) & (arm_t <= rd_t[-1] + pad_s)
 
@@ -176,9 +202,11 @@ def load_run(path: str, ref_rule: str = REF_RULE, start_latency_s: float | None 
     :type start_latency_s: float or None
     :param result_latency_s: override of the assumed live result latency (None = from the file)
     :type result_latency_s: float or None
-    :returns: dict with name, mode, params, t (pulse time from the first test pulse, s), p_m (n, 3),
-        ang_rad (n,), refs {rule: {"ref", "score", "pose"}}, rule (primary), arm_t / arm_p / arm_R,
-        timing, time_offset, synthetic_timing
+    :returns: dict with name, mode, params, threshold_rule, t (pulse time from the first test
+        pulse, s), p_m (n, 3), ang_rad (n,), refs {rule: {"ref", "score", "pose", "ref_score",
+        "drift_score"}}, rule (primary), drift_t / drift_lab / drift_own (its own medoid: index,
+        n_set, d_set; all None without a drift phase),
+        arm_t / arm_p / arm_R, timing, time_offset, synthetic_timing
     :rtype: dict
     """
     with runfile.RunFile(path) as rf:
@@ -196,6 +224,8 @@ def load_run(path: str, ref_rule: str = REF_RULE, start_latency_s: float | None 
         rt, rp, rR = sync.align_phase(rf, refph.name, start_latency_s, result_latency_s).for_event(k_ev)
         ref_lab = truth_labels(rp, G.rot_angle(rR), rt)   # for the refcal thresholds
         ds_ref = refph.wfs_dataset(EVENT)
+        drifts = [n for n in rf.phase_names if rf.phase(n).role == C.ROLE_DRIFT]
+        drift = rf.phase(drifts[0]) if drifts else None
         refs = {}
 
         def pose(i: int) -> dict:
@@ -226,6 +256,17 @@ def load_run(path: str, ref_rule: str = REF_RULE, start_latency_s: float | None 
         n = min(len(t_host), *(len(v["score"]) for v in refs.values()))
         for v in refs.values():
             v["score"] = v["score"][:n]
+            v["drift_score"] = scores_chunked(drift.wfs_dataset(EVENT), v["ref"].wf) if drift is not None else None
+        drift_t = drift_lab = drift_own = None
+        if drift is not None:
+            own = V.make_reference(drift.wfs_dataset(EVENT))
+            drift_own = {"index": own.index, "n_set": int(len(own.set_idx)), "d_set": own.d_set}
+            try:
+                dt, dp, dR = sync.align_phase(rf, drift.name, start_latency_s, result_latency_s).for_event(
+                    drift.event_names.index(EVENT))
+                drift_t, drift_lab = dt, truth_labels(dp, G.rot_angle(dR), dt)
+            except Exception as exc:   # scores stay usable without a time base
+                print(f"{path}: drift phase not aligned ({type(exc).__name__}: {exc}); all its pulses used")
         t_host, p, R = t_host[:n], p[:n], R[:n]
         log = rf.arm_log()
         arm_t = al.arm_host_t
@@ -272,6 +313,8 @@ def load_run(path: str, ref_rule: str = REF_RULE, start_latency_s: float | None 
         t0 = float(t_host[0])
         params = _exp1_params(rf, test)
         return {"path": path, "name": str(rf.attrs["run_name"]), "params": params, "mode": test.mode,
+                "threshold_rule": threshold_rule_of(params),
+                "drift_t": None if drift_t is None else drift_t - t0, "drift_lab": drift_lab, "drift_own": drift_own,
                 "pair": runfile.parse_paired_name(path, "exp1"), "elements": rf.channels.element.copy(),
                 "prf_hz": test.prf_hz, "aborted": bool(rf.attrs["aborted"]), "synthetic": synthetic,
                 "t": t_host - t0, "p_m": p, "ang_rad": G.rot_angle(R), "refs": refs, "rule": rule, "ref_lab": ref_lab,
@@ -313,9 +356,11 @@ def truth_labels(p_m: np.ndarray, ang_rad: np.ndarray, t_s: np.ndarray, edge_gua
     return lab
 
 
-def k_equivalent(ref: V.Reference, thr: float) -> float:
-    """k at which mean(U) - k std(U) equals ``thr`` (common/vpets.py:84-98)."""
+def k_equivalent(ref: V.Reference, thr: float, rule: str = V.RULE_UPPER) -> float:
+    """k at which the rule's threshold equals ``thr`` (vpets.rule_threshold)."""
     d = np.asarray(ref.d_set, float)
+    if rule == V.RULE_FLOOR:
+        return float((thr - d.mean()) / d.std()) if d.size and d.std() > 0 else float("nan")
     up = d[d > d.mean()] if d.size else d
     up = up if up.size else d
     return float((up.mean() - thr) / up.std()) if up.size and up.std() > 0 else float("nan")
@@ -335,10 +380,11 @@ def spec_threshold(score: np.ndarray, home: np.ndarray, spec: float) -> float:
 
 
 def operating_points(ref: V.Reference, score: np.ndarray, lab: np.ndarray, ref_score: np.ndarray | None = None,
-                     ref_lab: np.ndarray | None = None) -> dict:
+                     ref_lab: np.ndarray | None = None, rule: str = V.RULE_UPPER) -> dict:
     """Thresholds of the classifiers reported.
 
-    - "k=K": mean(U) - K std(U) on the reference set (K_MARKED; the in vivo rule).
+    - "k=K": ``rule`` at K_MARKED on the reference set's distances: upper cluster mean(U) - K
+      std(U) (the in vivo rule) or noise floor mean(d) + K std(d) (stationary reference set).
     - "refcal_spec=S": leaves S of the reference-phase pulses that are home by the logged pose
       below it; set from the reference phase only, then applied to the test phase (as exp2's
       "refcal"). Needs the reference-phase scores and labels.
@@ -348,14 +394,14 @@ def operating_points(ref: V.Reference, score: np.ndarray, lab: np.ndarray, ref_s
     :returns: name -> {"threshold", "k"}; "moved" means score >= threshold (NaN score: moved)
     :rtype: dict
     """
-    ops = {f"k={k:g}": {"threshold": float(ref.threshold(k)), "k": float(k)} for k in K_MARKED}
+    ops = {f"k={k:g}": {"threshold": float(V.rule_threshold(ref.d_set, k, rule)), "k": float(k)} for k in K_MARKED}
     if ref_score is not None and ref_lab is not None:
         for sp in SPECS:
             thr = spec_threshold(ref_score, ref_lab == 0, sp)
-            ops[f"refcal_spec={sp:g}"] = {"threshold": thr, "k": k_equivalent(ref, thr)}
+            ops[f"refcal_spec={sp:g}"] = {"threshold": thr, "k": k_equivalent(ref, thr, rule)}
     for sp in SPECS:
         thr = spec_threshold(score, lab == 0, sp)
-        ops[f"oracle_spec={sp:g}"] = {"threshold": thr, "k": k_equivalent(ref, thr)}
+        ops[f"oracle_spec={sp:g}"] = {"threshold": thr, "k": k_equivalent(ref, thr, rule)}
     return ops
 
 
@@ -635,30 +681,141 @@ def nominal_floor(rd: dict) -> float:
     return float(v) / rd["prf_hz"] if v else float("nan")
 
 
+def held_mask(rd: dict) -> np.ndarray:
+    """:returns: pulses whose logged speed (arm log, interpolated) is below STILL_M_S / STILL_RAD_S,
+        (n,) bool; all False without an arm log
+    :rtype: ndarray
+    """
+    rot = dof_of(rd) == "rotation"
+    _, arm_s, _, _ = disp_coord(rd)
+    if len(arm_s) < 3:
+        return np.zeros(len(rd["t"]), bool)
+    v = np.abs(np.interp(rd["t"], rd["arm_t"], np.gradient(arm_s, rd["arm_t"])))
+    return v < (STILL_RAD_S if rot else STILL_M_S)
+
+
+def returned_home_mask(lab: np.ndarray, held: np.ndarray) -> np.ndarray:
+    """Pulses of the returned-home holds: held, home by the logged pose, and after the first
+    pulse labelled displaced (so the initial hold before any move is left out).
+
+    :param lab: truth_labels of the test pulses, (n,)
+    :type lab: ndarray
+    :param held: held_mask, (n,) bool
+    :type held: ndarray
+    :returns: (n,) bool; all False if no pulse was displaced
+    :rtype: ndarray
+    """
+    out = np.asarray(held, bool) & (np.asarray(lab) == 0)
+    disp = np.flatnonzero(np.asarray(lab) == 1)
+    out[:disp[0] if disp.size else len(out)] = False
+    return out
+
+
+def floor_stats(x: np.ndarray, thresholds: dict) -> dict:
+    """Distribution of one noise-floor set and the fraction of it called displaced per threshold.
+
+    :param x: distances or scores, (m,); NaN (invalid live score) counts as called displaced
+    :type x: ndarray
+    :param thresholds: operating-point name -> threshold
+    :type thresholds: dict
+    :returns: n, n_invalid, mean, std, median, p95, max (finite values), frac_called_displaced {name: float}
+    :rtype: dict
+    """
+    x = np.asarray(x, float)
+    f = x[np.isfinite(x)]
+    nan = float("nan")
+    return {"n": int(len(x)), "n_invalid": int(len(x) - len(f)),
+            "mean": float(f.mean()) if len(f) else nan, "std": float(f.std()) if len(f) else nan,
+            "median": float(np.median(f)) if len(f) else nan,
+            "p95": float(np.percentile(f, 95)) if len(f) else nan, "max": float(f.max()) if len(f) else nan,
+            "frac_called_displaced": {n: float(np.mean(predict(x, t))) if len(x) else nan
+                                      for n, t in thresholds.items()}}
+
+
+def noise_floors(rd: dict, ops: dict, lab: np.ndarray) -> tuple[dict, dict]:
+    """The idealised, practical and drift noise floors (module docstring) against rd["ref"].
+
+    "ideal" only when the reference set was stationary (threshold rule noise floor); "drift"
+    (distances to the first set's reference, restricted to pulses home by the logged pose when
+    the phase could be aligned) and "drift_own" (distances to the drift set's own medoid, all
+    pulses, medoid excluded, as "ideal") only with a drift phase. Live practical-floor values are board scores; ideal and drift are host distances
+    (they agree to float32 rounding, DESIGN.md 10).
+
+    :param rd: load_run output with rd["score"], rd["ref"], rd["drift_score"] set
+    :type rd: dict
+    :param ops: operating_points output
+    :type ops: dict
+    :param lab: truth_labels of the test pulses, (n,)
+    :type lab: ndarray
+    :returns: (floors dict for the results, raw value arrays per floor for figures)
+    :rtype: tuple of dict
+    """
+    thr = {n: o["threshold"] for n, o in ops.items()}
+    out: dict = {"threshold_rule": rd["threshold_rule"], "ref_motion": rd["params"].get("ref_motion")}
+    sets: dict = {}
+    if rd["threshold_rule"] == V.RULE_FLOOR:
+        d = np.asarray(rd["ref"].d_set, float)
+        rl = np.delete(np.asarray(rd["ref_lab"]), rd["ref"].index) if len(rd["ref_lab"]) == len(d) + 1 else None
+        out["ideal"] = {"source": "stationary reference set: distances to its reference, reference excluded",
+                        **floor_stats(d, thr), "n_not_home_logged": None if rl is None else int(np.sum(rl != 0))}
+        sets["ideal"] = d
+    m = returned_home_mask(lab, held_mask(rd))
+    out["practical"] = {"source": "test phase: held at home (logged pose) after the first displaced pulse",
+                        **floor_stats(rd["score"][m], thr)}
+    sets["practical"] = rd["score"][m]
+    ds = rd.get("drift_score")
+    if ds is not None:
+        dl = rd.get("drift_lab")
+        use = np.ones(len(ds), bool) if dl is None or len(dl) != len(ds) else dl == 0
+        x = ds[use]
+        h = len(x) // 2
+        out["drift"] = {"source": "drift phase at home after the test phase: host distances to the reference",
+                        **floor_stats(x, thr), "n_not_home_logged": int(np.sum(~use)),
+                        "median_first_half": float(np.median(x[:h])) if h else float("nan"),
+                        "median_second_half": float(np.median(x[h:])) if len(x) - h else float("nan")}
+        sets["drift"] = x
+    do = rd.get("drift_own")
+    if do is not None:
+        out["drift_own"] = {"source": "drift phase: distances to its own medoid, medoid excluded (its noise floor)",
+                            **floor_stats(do["d_set"], thr), "medoid_index": int(do["index"]), "n_set": do["n_set"]}
+        sets["drift_own"] = np.asarray(do["d_set"], float)
+    return out, sets
+
+
 def staircase_curve(rd: dict, s: np.ndarray, lab: np.ndarray, ops: dict) -> dict:
-    """Detection probability versus step size from the held pulses of a staircase run."""
+    """Detection probability versus step size from the held pulses of a staircase run.
+
+    Held pulses are assigned to a commanded step by their logged displacement (within
+    max(PLATEAU_ABS, PLATEAU_REL x step)); the x value of a step is the MEDIAN LOGGED
+    displacement of its pulses (``x_logged``), which is what the psychometric fit uses. The
+    commanded steps are kept in ``levels``; per-step arrays are in commanded order.
+    """
     p = rd["params"]
     rot = dof_of(rd) == "rotation"
     levels = np.asarray(p.get("stair_steps_rad" if rot else "stair_steps_m", []), float)
     _, arm_s, _, _ = disp_coord(rd)
     if not len(levels) or len(arm_s) < 3:
         return {}
-    v_arm = np.gradient(arm_s, rd["arm_t"])
-    v = np.abs(np.interp(rd["t"], rd["arm_t"], v_arm))
-    held = v < (STILL_RAD_S if rot else STILL_M_S)
+    held = held_mask(rd)
     tol = np.maximum(PLATEAU_ABS_RAD if rot else PLATEAU_ABS_M, PLATEAU_REL * levels)
     with np.errstate(invalid="ignore"):
         member = held[:, None] & (np.abs(s[:, None] - levels[None, :]) <= tol[None, :])
     home = held & (lab == 0)
-    out = {"levels": levels, "n": member.sum(axis=0), "n_home": int(home.sum()), "curves": {}}
+    n = member.sum(axis=0)
+    pct = np.array([np.percentile(s[member[:, j]], [25, 50, 75]) if n[j] else [np.nan] * 3
+                    for j in range(len(levels))])
+    out = {"levels": levels, "x_logged": pct[:, 1], "x_logged_p25": pct[:, 0], "x_logged_p75": pct[:, 2],
+           "x_axis": "logged", "n": n, "n_home": int(home.sum()), "curves": {}}
+    order = np.argsort(np.where(np.isfinite(pct[:, 1]), pct[:, 1], np.inf), kind="stable")
+    use = order[n[order] > 0]
     for name, op in ops.items():
         pred = predict(rd["score"], op["threshold"])
         k = (member & pred[:, None]).sum(axis=0)
         fa = float(pred[home].mean()) if home.any() else float("nan")
-        ci = np.array([wilson(int(a), int(b)) for a, b in zip(k, out["n"])])
-        out["curves"][name] = {"k": k, "p": np.where(out["n"] > 0, k / np.maximum(out["n"], 1), np.nan),
+        ci = np.array([wilson(int(a), int(b)) for a, b in zip(k, n)])
+        out["curves"][name] = {"k": k, "p": np.where(n > 0, k / np.maximum(n, 1), np.nan),
                                "ci": ci, "false_alarm_home": fa,
-                               "fit": fit_psychometric(levels, out["n"], k, fa)}
+                               "fit": fit_psychometric(pct[use, 1], n[use], k[use], fa)}
     return out
 
 
@@ -673,7 +830,8 @@ def analyse_run(rd: dict) -> dict:
     """
     rd["score"], rd["ref"] = rd["refs"][rd["rule"]]["score"], rd["refs"][rd["rule"]]["ref"]
     rd["ref_score"] = rd["refs"][rd["rule"]]["ref_score"]
-    res = _analyse(rd)
+    rd["drift_score"] = rd["refs"][rd["rule"]].get("drift_score")
+    res = _analyse(rd, floors=True)
     res["alt"] = {}
     for rule, v in rd["refs"].items():
         if rule == rd["rule"]:
@@ -687,13 +845,16 @@ def analyse_run(rd: dict) -> dict:
     return res
 
 
-def _analyse(rd: dict) -> dict:
-    """Per-run numbers for the score and reference in rd["score"], rd["ref"]."""
+def _analyse(rd: dict, floors: bool = False) -> dict:
+    """Per-run numbers for the score and reference in rd["score"], rd["ref"]; with ``floors``
+    also the noise floors (staircases, stationary references), their value arrays left in
+    rd["floor_sets"] for the figure."""
     s, arm_s, scale, unit = disp_coord(rd)
     rot = dof_of(rd) == "rotation"
+    rule = rd["threshold_rule"]
     lab = truth_labels(rd["p_m"], rd["ang_rad"], rd["t"])
     m = lab >= 0
-    ops = operating_points(rd["ref"], rd["score"], lab, rd["ref_score"], rd["ref_lab"])
+    ops = operating_points(rd["ref"], rd["score"], lab, rd["ref_score"], rd["ref_lab"], rule)
     fire_x = FIRE_X_RAD if rot else FIRE_X_M
     res: dict = {"name": rd["name"], "path": rd["path"], "regime": rd["params"].get("regime"),
                  "base": rd["params"].get("base"), "dof": dof_of(rd), "staircase": bool(rd["params"].get("staircase")),
@@ -704,7 +865,8 @@ def _analyse(rd: dict) -> dict:
                  "fire_x": fire_x, "operating_points": ops,
                  "timing": rd["timing"], "synthetic_timing": rd["synthetic_timing"],
                  "packet_report": rd["packet_report"], "floor_nominal": nominal_floor(rd),
-                 "mode": rd["mode"], "pair": rd["pair"], "reference_rule": rd["rule"],
+                 "mode": rd["mode"], "pair": rd["pair"], "reference_rule": rd["rule"], "threshold_rule": rule,
+                 "ref_motion": rd["params"].get("ref_motion"),
                  "medoid": rd["refs"][rd["rule"]]["pose"], "time_offset": rd["time_offset"]}
     res["metrics"] = {}
     s_max = float(np.nanmax(s)) if np.isfinite(s).any() else 0.0
@@ -720,7 +882,7 @@ def _analyse(rd: dict) -> dict:
         res["fire_curves"][name] = fire_curves(s, pred, xs)
     k_hi = max([K_SWEEP[-1]] + [o["k"] + 1.0 for o in ops.values() if np.isfinite(o["k"])])   # reach the matched-spec k
     ks = np.r_[K_SWEEP, np.arange(K_SWEEP[-1] + 0.25, k_hi + 0.25, 0.25)]
-    res["sweep_k"] = V.sweep_k_scores(rd["score"][m], rd["ref"].d_set, ks, lab[m] == 1) if m.any() else {}
+    res["sweep_k"] = V.sweep_k_scores(rd["score"][m], rd["ref"].d_set, ks, lab[m] == 1, rule) if m.any() else {}
     tols = TOL_SWEEP_RAD if rot else TOL_SWEEP_M
     ok = np.isfinite(s)
     res["tol_sweep"] = {"tol": tols}
@@ -747,6 +909,9 @@ def _analyse(rd: dict) -> dict:
             "onset_step": dist_stats([e["onset_step"] for e in clean])}
     if res["staircase"]:
         res["staircase_curve"] = staircase_curve(rd, s, lab, ops)
+    res["noise_floors"] = None
+    if floors and (res["staircase"] or rule == V.RULE_FLOOR or rd.get("drift_score") is not None):
+        res["noise_floors"], rd["floor_sets"] = noise_floors(rd, ops, lab)
     return res
 
 
@@ -817,7 +982,8 @@ def fig_threshold_sweep(res: dict):
             ax.plot(o["k"], y, "o", color="C3", mfc="w", ms=9)
             ax.annotate(f"oracle spec {sp:g}: k={o['k']:.2f}", (o["k"], y), fontsize=11, ha="right",
                         xytext=(-8, -18 - 16 * i), textcoords="offset points")
-    ax.set_xlabel("k  (threshold = mean(U) - k std(U))")
+    ax.set_xlabel("k  (threshold = mean(d) + k std(d), stationary reference)" if res.get("threshold_rule") == V.RULE_FLOOR
+                  else "k  (threshold = mean(U) - k std(U))")
     ax.set_ylabel("fraction")
     ax.set_ylim(-0.02, 1.02)
     ax.set_title(f"{res['name']}  (n scored = {res['n_home'] + res['n_displaced']}, excluded = {res['n_excluded']})",
@@ -889,12 +1055,15 @@ def fig_psychometric(res: dict):
     sc, unit = res["scale"], res["unit"]
     fig, ax = plt.subplots(figsize=(11, 6.5))
     if st:
-        lv = st["levels"] * sc
-        xx = np.geomspace(lv[0] * 0.5, lv[-1] * 1.5, 200)
+        cmd = st["levels"] * sc
+        lv = np.where(np.isfinite(st["x_logged"]), st["x_logged"], st["levels"]) * sc
+        xerr = np.abs(np.vstack([st["x_logged"] - st["x_logged_p25"], st["x_logged_p75"] - st["x_logged"]])) * sc
+        xerr = np.where(np.isfinite(xerr), xerr, 0.0)
+        xx = np.geomspace(np.nanmin(lv) * 0.5, np.nanmax(lv) * 1.5, 200)
         for i, (name, cu) in enumerate(st["curves"].items()):
             c = f"C{i}"
             yerr = np.abs(np.vstack([cu["p"] - cu["ci"][:, 0], cu["ci"][:, 1] - cu["p"]]))
-            ax.errorbar(lv * (1 + 0.03 * (i - 1)), cu["p"], yerr=yerr, fmt="o", color=c, capsize=3,
+            ax.errorbar(lv * (1 + 0.03 * (i - 1)), cu["p"], yerr=yerr, xerr=xerr, fmt="o", color=c, capsize=3,
                         label=f"{name} (FA at home {cu['false_alarm_home']:.2f})")
             f = cu["fit"]
             if "mu" in f:
@@ -908,8 +1077,8 @@ def fig_psychometric(res: dict):
             ax.axhline(P, color="0.6", lw=0.8, ls=":")
         ax.set_xscale("log")
         ax.xaxis.set_minor_formatter(matplotlib.ticker.NullFormatter())
-        ax.set_xticks(lv, [f"{v:g}" for v in lv])
-    ax.set_xlabel(f"step from home ({unit})")
+        ax.set_xticks(lv, [f"{v:.3g}\n({c:g})" for v, c in zip(lv, cmd)], fontsize=11)
+    ax.set_xlabel(f"logged step from home, median of held pulses ({unit}); (commanded)")
     ax.set_ylabel("P(called displaced)")
     ax.set_ylim(-0.02, 1.05)
     ax.set_title(f"{res['name']}: detection vs step (held pulses, Wilson 95 % CI)", fontsize=13)
@@ -917,12 +1086,39 @@ def fig_psychometric(res: dict):
     return fig
 
 
+def fig_noise_floors(rd: dict, res: dict):
+    """Histograms of the noise-floor sets (log distance) with the k thresholds of the run's rule."""
+    sets, nf = rd.get("floor_sets") or {}, res.get("noise_floors") or {}
+    fig, ax = plt.subplots(figsize=(11, 6.5))
+    vals = [np.asarray(v, float) for v in sets.values()]
+    vals = [v[np.isfinite(v) & (v > 0)] for v in vals]
+    allv = np.concatenate(vals) if vals else np.zeros(0)
+    if allv.size:
+        bins = np.geomspace(allv.min(), allv.max() * 1.001, 50) if allv.max() > allv.min() else 20
+        for (name, _), v, c in zip(sets.items(), vals, ("C0", "C2", "C1", "C5")):
+            st = nf.get(name, {})
+            ax.hist(v, bins=bins, histtype="step", lw=1.8, color=c, density=True,
+                    label=f"{name} (n={st.get('n', len(v))}, median {st.get('median', np.nan):.3g})")
+        ax.set_xscale("log")
+    for name, o in res["operating_points"].items():
+        if name.startswith("k=") and np.isfinite(o["threshold"]) and o["threshold"] > 0:
+            ax.axvline(o["threshold"], ls="--", lw=1.2, color={"k=1": "C4", "k=3": "C3"}.get(name, "0.4"),
+                       label=f"{name} ({res['threshold_rule']})")
+    ax.set_xlabel("distance to the reference (live practical floor: board score)")
+    ax.set_ylabel("density")
+    ax.set_title(f"{res['name']}: noise floors (ideal = reference set to its medoid, practical = returned-home "
+                 "holds,\ndrift = end set to the reference, drift_own = end set to its own medoid)", fontsize=12)
+    _legend(ax, loc="upper right")
+    return fig
+
+
 def summary_rows(results: list[dict]) -> list[dict]:
     """One flat row per run: every scalar number."""
     rows = []
     for r in results:
-        row = {k: r[k] for k in ("name", "mode", "reference_rule", "regime", "dof", "staircase", "prf_hz", "repeat",
-                                 "aborted", "synthetic", "unit", "n_pulses", "n_home", "n_displaced", "n_excluded")}
+        row = {k: r[k] for k in ("name", "mode", "reference_rule", "threshold_rule", "ref_motion", "regime", "dof",
+                                 "staircase", "prf_hz", "repeat", "aborted", "synthetic", "unit", "n_pulses", "n_home",
+                                 "n_displaced", "n_excluded")}
         row["motion_id"] = r["pair"].get("motion_id", "")
         sc = r["scale"]
         row["fire_x_disp"] = r["fire_x"] * sc
@@ -957,6 +1153,13 @@ def summary_rows(results: list[dict]) -> list[dict]:
             for part in ("onset_latency_ms", "rearm_latency_ms"):
                 for q in ("median", "p25", "p75", "max"):
                     row[f"{name}:{part}_{q}"] = ex[part][q]
+        for floor, st in ((k, v) for k, v in (r.get("noise_floors") or {}).items() if isinstance(v, dict)):
+            for q in ("n", "mean", "std", "median", "p95", "max"):
+                row[f"floor_{floor}:{q}"] = st.get(q)
+            for name, fr in st.get("frac_called_displaced", {}).items():
+                row[f"floor_{floor}:{name}:frac_called_displaced"] = fr
+        if r.get("staircase_curve"):
+            row["stair_x_axis"] = r["staircase_curve"].get("x_axis", "commanded")
         for name, cu in (r.get("staircase_curve") or {}).get("curves", {}).items():
             row[f"{name}:stair_false_alarm_home"] = cu["false_alarm_home"]
             for P in PSYCHO_TARGETS:
@@ -1234,8 +1437,9 @@ def print_run(res: dict) -> None:
           f"invalid {res['n_invalid']}); "
           f"reference rule {res['reference_rule']}{' (acquisition)' if res['mode'] == C.MODE_LIVE else ''}, "
           f"its logged pose {md['disp_mm']:.3f} mm, {md['angle_deg']:.3f} deg")
-    print("  (oracle_spec: threshold tuned on this test phase's own truth labels, an upper bound; "
-          "refcal_spec: set on the reference phase only)")
+    print(f"  k rule: {res['threshold_rule']} (stored ref_motion {res.get('ref_motion')!r}); "
+          "oracle_spec: threshold tuned on this test phase's own truth labels, an upper bound; "
+          "refcal_spec: set on the reference phase only")
     for name, mt in res["metrics"].items():
         print(f"  {name:<17} k={mt['k']:6.2f}  acc {mt['accuracy']:.3f}  sens {mt['sensitivity']:.3f}  "
               f"spec {mt['specificity']:.3f}  called home while > {res['fire_x'] * sc:g} {u}: "
@@ -1273,6 +1477,12 @@ def print_run(res: dict) -> None:
               f"{p50.get('x_fit', np.nan) * sc:.3g} / interp {p50.get('bound', '')}{p50.get('x_interp', np.nan) * sc:.3g} {u}; "
               f"95 %: fit {p95.get('x_fit', np.nan) * sc:.3g} / interp {p95.get('bound', '')}"
               f"{p95.get('x_interp', np.nan) * sc:.3g} {u}")
+    for floor, st in ((k, v) for k, v in (res.get("noise_floors") or {}).items() if isinstance(v, dict)):
+        fr = st["frac_called_displaced"].get(f"k={K_SUMMARY:g}", np.nan)
+        print(f"  noise floor {floor:<9} n {st['n']:5d}  median {st['median']:.4g}  mean {st['mean']:.4g}  "
+              f"std {st['std']:.4g}  p95 {st['p95']:.4g}  called displaced at k={K_SUMMARY:g}: {fr:.3f}"
+              + (f"  (median 1st/2nd half {st['median_first_half']:.4g} / {st['median_second_half']:.4g})"
+                 if floor == "drift" else ""))
     if res["synthetic_timing"]:
         st = res["synthetic_timing"]
         print(f"  synthetic check: pulse time error median {st['pulse_time_err_ms_median']:.2f} ms, "
@@ -1317,6 +1527,8 @@ def main(argv: list[str] | None = None) -> dict:
         figstyle.save(fig_onset_return(res), figs, "onset_return")
         if res["staircase"]:
             figstyle.save(fig_psychometric(res), figs, "psychometric")
+        if res["noise_floors"]:
+            figstyle.save(fig_noise_floors(rd, res), figs, "noise_floors")
         with open(os.path.join(d, "exp1_results.json"), "w") as fh:
             json.dump(to_jsonable(res), fh, indent=1)
         print_run(res)

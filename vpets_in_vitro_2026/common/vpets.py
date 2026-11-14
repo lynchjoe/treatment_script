@@ -9,7 +9,10 @@ above 181 counts (RGH:172), so waveforms are cast to int64 before subtracting.
 - reference = medoid of the reference set: argmin of the summed distance to all others (RGH:176-182).
 - threshold(k) = mean(U) - k std(U), U = distances to the reference (reference itself
   excluded) above their mean (RGH:184-196; RGH used k = 1). A pulse "matches" a reference
-  when its distance is below the threshold (RGH:247); "moved" means it matches none.
+  when its distance is below the threshold (RGH:247); "moved" means it matches none. This
+  "upper cluster" rule assumes the reference set contains motion.
+- noise-floor rule, for a STATIONARY reference set (exp1 staircases): threshold(k) =
+  mean(d) + k std(d), d = the set's distances to its medoid (reference excluded).
 """
 
 from __future__ import annotations
@@ -20,8 +23,10 @@ import numpy as np
 
 EXACT_LIMIT = 2.0 ** 53     # float64 sums of integer products are exact below this
 CHUNK = 64                  # pulses per int64 block
-CH_BLOCK = 16               # channels per float64 Gram block (16 ch x 500 samples x 1600 pulses = 100 MB)
+CH_BLOCK = 16               # channels per float64 Gram block (16 ch x 400 samples x 1600 pulses = 82 MB)
 REF_MAX_PULSES = 2000       # reference sets larger than this are evenly subsampled for the medoid
+RULE_UPPER = "upper_cluster"    # threshold rule of a reference set that contains motion (RGH:184-196)
+RULE_FLOOR = "noise_floor"      # threshold rule of a stationary reference set
 
 
 def _flat(w: np.ndarray) -> np.ndarray:
@@ -108,6 +113,38 @@ def upper_cluster_threshold(d: np.ndarray, k: float | np.ndarray) -> np.ndarray:
     if up.size == 0:
         up = d
     return up.mean() - np.asarray(k, float) * up.std()
+
+
+def noise_floor_threshold(d: np.ndarray, k: float | np.ndarray) -> np.ndarray:
+    """mean(d) + k std(d) (population std): the noise-floor rule for a stationary reference set,
+    where every distance is noise and upper_cluster_threshold has no motion cluster to find.
+
+    :param d: distances of the stationary set to its reference, reference excluded, (m,)
+    :type d: ndarray
+    :param k: multiplier(s)
+    :type k: float or ndarray
+    :returns: threshold(s)
+    :rtype: ndarray
+    """
+    d = np.asarray(d, float)
+    return d.mean() + np.asarray(k, float) * d.std()
+
+
+def rule_threshold(d: np.ndarray, k: float | np.ndarray, rule: str = RULE_UPPER) -> np.ndarray:
+    """:param d: reference-set distances to the reference, reference excluded, (m,)
+    :type d: ndarray
+    :param k: multiplier(s)
+    :type k: float or ndarray
+    :param rule: RULE_UPPER or RULE_FLOOR
+    :type rule: str
+    :returns: threshold(s) of that rule
+    :rtype: ndarray
+    """
+    if rule == RULE_UPPER:
+        return upper_cluster_threshold(d, k)
+    if rule == RULE_FLOOR:
+        return noise_floor_threshold(d, k)
+    raise ValueError(f"unknown threshold rule {rule!r}")
 
 
 @dataclass
@@ -277,7 +314,8 @@ def reference_from_live(ref_info: dict) -> Reference:
                      int(ref_info.get("n_candidates", 0)))
 
 
-def sweep_k_scores(score: np.ndarray, d_set: np.ndarray, ks: np.ndarray, truth_moved_: np.ndarray) -> dict:
+def sweep_k_scores(score: np.ndarray, d_set: np.ndarray, ks: np.ndarray, truth_moved_: np.ndarray,
+                   rule: str = RULE_UPPER) -> dict:
     """sweep_k for one stored score per pulse (live mode): moved = score >= threshold(k).
 
     :param score: per-pulse scores, (n,)
@@ -288,10 +326,12 @@ def sweep_k_scores(score: np.ndarray, d_set: np.ndarray, ks: np.ndarray, truth_m
     :type ks: ndarray
     :param truth_moved_: ground truth, (n,) bool
     :type truth_moved_: ndarray
+    :param rule: threshold rule (rule_threshold)
+    :type rule: str
     :returns: k, threshold, sensitivity, specificity, accuracy arrays
     :rtype: dict
     """
-    thr = upper_cluster_threshold(d_set, np.asarray(ks, float))
+    thr = rule_threshold(d_set, np.asarray(ks, float), rule)
     rows = [confusion(~(np.asarray(score) < t), truth_moved_) for t in np.atleast_1d(thr)]   # NaN -> moved
     return {"k": np.asarray(ks, float), "threshold": np.atleast_1d(thr), "n_invalid": np.int64(n_invalid(score)),
             **{m: np.array([r[m] for r in rows]) for m in ("sensitivity", "specificity", "accuracy")}}

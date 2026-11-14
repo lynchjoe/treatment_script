@@ -47,6 +47,64 @@ def test_axis_check_mismatch_aborts_and_saves_nothing(tmp_path, monkeypatch):
     assert rc == 1 and not out.exists()
 
 
+@pytest.mark.parametrize("flag, z, x", [("--axes-base=+y,-x", [0, 1, 0], [-1, 0, 0]),
+                                        ("--axes-base=-y,+z", [0, -1, 0], [0, 0, 1]),
+                                        ("--axes-base=+X,-Z", [1, 0, 0], [0, 0, -1])])
+def test_session_calibration_stated_axes(tmp_path, capsys, flag, z, x):
+    out = tmp_path / "cal.json"
+    assert session_calibration.main(["--dry-run", "--yes", flag, "--mount", "dry", "--offset-mm", "10", "-20", "200",
+                                     "--offset-rotvec-deg", "5", "0", "30", "--out", str(out)]) == 0
+    txt = capsys.readouterr().out
+    assert "[axial]" not in txt and "[return]" not in txt              # only HOME is recorded
+    cal = calibration.load(str(out), allow_dry_run=True)
+    R = np.asarray(cal["R_BA"])
+    assert np.allclose(R[:, 2], z, atol=1e-12) and np.allclose(R[:, 0], x, atol=1e-12)
+    assert cal["axes_source"] == "stated" and cal["axes_base"] == [t.lower() for t in flag.split("=")[1].split(",")]
+    assert cal["axes_confirmed"] is True and "stated as base directions" in calibration.summary(cal)
+
+
+def test_axes_from_taught_returns_stated_directions_for_any_offset():
+    rng = np.random.default_rng(0)
+    home = np.array([0.3, -0.2, 0.4, 0.5, -1.2, 2.0])
+    for zd, xd in (("+y", "-x"), ("-z", "+y"), ("+x", "+z")):
+        T_TP = np.eye(4)
+        T_TP[:3, :3] = calibration.rotvec_to_R(rng.normal(size=3))
+        T_TP[:3, 3] = rng.normal(size=3) * 0.1
+        poses = []
+        for d in (zd, xd):
+            p = home.copy()
+            p[:3] += session_calibration.STATED_JOG_M * np.asarray(session_calibration.BASE_DIRS[d])
+            poses.append(p)
+        R, _ = calibration.axes_from_taught(home, *poses, T_TP)
+        assert np.allclose(R[:, 2], session_calibration.BASE_DIRS[zd], atol=1e-12)
+        assert np.allclose(R[:, 0], session_calibration.BASE_DIRS[xd], atol=1e-12)
+    assert session_calibration.STATED_JOG_M >= calibration.MIN_TEACH_DIST_M
+
+
+@pytest.mark.parametrize("value", ["+y,+y", "+y,-y", "+y", "+y,-x,+z", "+w,-x", "y,x", ""])
+def test_stated_axes_refused_before_connecting(tmp_path, monkeypatch, value):
+    def no_arm(*a, **k):
+        raise AssertionError("connected")
+    monkeypatch.setattr(session_calibration.arm_io, "FakeURArm", no_arm)
+    monkeypatch.setattr(session_calibration.arm_io, "open_arm", no_arm)
+    with pytest.raises(SystemExit, match="axes-base"):
+        session_calibration.main(["--dry-run", "--yes", f"--axes-base={value}", "--mount", "m", "--offset-mm",
+                                  "0", "0", "200", "--out", str(tmp_path / "c.json")])
+    assert not (tmp_path / "c.json").exists()
+
+
+def test_taught_mode_records_source(tmp_path):
+    out = tmp_path / "cal.json"
+    assert session_calibration.main(["--dry-run", "--yes", "--mount", "dry", "--offset-mm", "0", "0", "200",
+                                     "--out", str(out)]) == 0
+    cal = calibration.load(str(out), allow_dry_run=True)
+    assert cal["axes_source"] == "taught" and "axes_base" not in cal
+    assert "taught by jogging" in calibration.summary(cal)
+    old = {k: v for k, v in cal.items() if k != "axes_source"}           # files made before the key existed
+    calibration.validate(old)
+    assert "source not recorded" in calibration.summary(old)
+
+
 def test_prompt_envelope_has_no_default():
     answers = iter(["", "25 25 25", "30", "6", "30", "8", "150", "40", "60", "4", "1", "5", "50"])
     env = session_calibration.prompt_envelope(lambda s: next(answers))
