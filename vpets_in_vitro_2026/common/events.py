@@ -12,6 +12,9 @@ from common import array_io
 from common import config as C
 
 RECORD_SPECKLE_EVENTS = True   # False: interrogation pulse only (full_event_list and raw mode)
+from common import settings as _settings  # noqa: E402  (run_vpets.py overrides)
+_settings.apply(globals(), "common.events")
+
 
 
 def full_event_list(prf_hz, speckle=None):

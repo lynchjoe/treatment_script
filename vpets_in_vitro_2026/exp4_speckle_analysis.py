@@ -94,6 +94,9 @@ K_SWEEP           = np.linspace(-1.0, 3.0, 17)       # VPETS threshold multiplie
 TRACK_PLOT_MODES  = ("M1_pernot2004", "M2_K4diag", "M2_K8", "M4b_two", "M2_K8_dbl", "M4b_two_dbl")
 DETECT_TRACK_MODES = ("M1_pernot2004", "M2_K4diag", "M2_K8", "M3_K8", "M4_single", "M4b_two", "M2_K8_dbl")
 N_BOARDS          = 33                               # receive boards returning live results (board 33 = trigger)
+from common import settings as _settings  # noqa: E402  (run_vpets.py overrides)
+_settings.apply(globals(), "exp4_speckle_analysis")
+
 
 
 # ======================================================================================

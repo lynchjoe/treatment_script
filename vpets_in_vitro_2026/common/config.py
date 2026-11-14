@@ -185,3 +185,9 @@ START_LATENCY_S     = 0.0                                             # s, execu
 TX_DEAD_ELEMENTS    = (17,)                                           # devIdx with no transmit transient, not BadTx (claude-docs/arrays/liver.md, 2026-10-29);
                                                                       #   default for calibration.json "tx_dead_elements"
 CTRL_FIT_WINDOW_S   = 2.0                                             # s, lower-envelope bins for controller -> host
+
+# ---- run_vpets.py overrides (common/settings.py); no-op when run without the master ----------
+from . import settings as _settings   # noqa: E402
+_settings.apply(globals(), "common.config")
+RAW_PRFS_HZ = (RAW_FAST_HZ, 10.0)                                     # re-derived after an override
+LIVE_PRFS_HZ = tuple(LIVE_PRFS_HZ)

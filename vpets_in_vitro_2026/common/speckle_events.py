@@ -68,6 +68,9 @@ REPEAT_PRFS_HZ      = (10.0,)                     # Hz, the raw rates that get t
                                                   # at 50 Hz a 25 mm/s along-beam step is 0.4 T0 < T0/2 (no aliasing), at 10 Hz 2 T0
 REPEAT_DELAY_S      = 10e-3                       # s, repeat fire minus first-copy fire
 REPEAT_SUFFIX       = "_rep"
+from common import settings as _settings  # noqa: E402  (run_vpets.py overrides)
+_settings.apply(globals(), "common.speckle_events")
+
 
 
 def wants_repeats(prf_hz: float) -> bool:

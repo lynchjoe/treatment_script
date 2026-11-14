@@ -28,6 +28,9 @@ cd ~/research/treatment_script/vpets_in_vitro_2026
 
 | File | Purpose |
 |---|---|
+| `run_vpets.py` | **The one script to edit and run.** Your settings at the top; below them every action as a commented line. Uncomment what to run; each runs as its own process and asks go / skip / quit |
+| `live_view.py` | Live receive image (BasicPlotter) of any experiment pulse, with the running L2 score against a captured reference |
+| `view_data.py` | Viewer for a run file, a folder of runs, or checkout results |
 | `session_calibration.py` | Teach home and the array axes, state the envelope, guided direction check; writes the calibration file |
 | `hw_checkout.py` | Separately runnable hardware checks per subsystem (`--list`) |
 | `exp1_motion_regimes.py`, `exp1_analysis.py` | Experiment 1 |
@@ -37,7 +40,10 @@ cd ~/research/treatment_script/vpets_in_vitro_2026
 | `common/` | Shared layer: geometry and trajectories, calibration, arm logging, array programs, run files, clock alignment, VPETS maths, speckle events and estimator, synthetic source |
 | `tests/` | Hardware-free tests (`$PY -m pytest`, about 5 minutes) |
 
-Run files go to `save_data/<day>/` by default; analysis output goes next to the run file.
+Through `run_vpets.py`, everything is saved under `SAVE_ROOT` (`/Volumes/T7/VPETS_invitro`):
+`expN/<day>/` for runs, `calibration/`, `checkout/<day>/`; the drive has a `README.md` with the
+layout. The settings in force are saved next to each run and inside the run file. A script run
+directly, without the master, keeps its in-file defaults and writes to `save_data/<day>/`.
 
 ## Two run modes
 
@@ -161,6 +167,9 @@ variants) as the baseline, from the raw runs of any experiment.
   principle; a board-side implementation would remove most of it.
 
 ## Constants you will set
+
+Set these in the SETTINGS block of `run_vpets.py` (`--print-settings` lists each one and the
+module that uses it). The table gives where each lives when a script is run directly.
 
 | What | Where | Now |
 |---|---|---|

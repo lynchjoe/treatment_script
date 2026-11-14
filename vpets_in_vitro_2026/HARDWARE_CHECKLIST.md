@@ -15,6 +15,9 @@ cd ~/research/treatment_script/vpets_in_vitro_2026
 $PY hw_checkout.py --list                 # prints every step and its flags
 ```
 
+The same steps are lines in `run_vpets.py`: uncomment `checkout("<step>")` and run the master,
+which passes your device flags and saves results under `/Volumes/T7/VPETS_invitro/checkout/`.
+
 Run one group (arm, array, or one combined step) per invocation. The safety model
 (what must be typed, when high voltage is live, what the fence cannot catch) is in
 [DESIGN.md](DESIGN.md) section 11; read it before the first powered or moving step.
@@ -111,7 +114,10 @@ A reflector or the phantom at the focus, fixed by hand or parked by the arm befo
 | `array_hv` | Focal echo level over late-window level, clipped samples, for the interrogation pulse | dB, clipped count | `config.INTERROG_CT_S`, `INTERROG_GAIN_DB`. Pass: clear echo, no clipping |
 | `reverb` | Time until the field is quiet after a rim-cluster transmit | Quiet time in us | `speckle_events.DELTA_EV_S` (spacing between events) |
 
-Measure by looking at the saved waveforms (use `visualize_wfs.py` or the run file):
+Measure by looking at the echoes: live with `live_view.py --array --power-supply ...` (image,
+peak, clipped count, time of the largest echo, and the L2 score against a reference captured
+with `r` or `c`), or afterwards with `view_data.py <run file>`. The live view is untested on
+hardware; start it cold (`--array` only) first.
 
 | Item | Record | Sets |
 |---|---|---|

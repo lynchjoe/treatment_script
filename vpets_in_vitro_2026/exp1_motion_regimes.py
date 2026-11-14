@@ -90,6 +90,9 @@ STAIR_REF_MOTION    = "excursion"                                     # "excursi
 
 # ---- dry runs --------------------------------------------------------------------------
 DRY_ARM_NOISE_M     = 10e-6                                           # m, fake-arm pose noise (FakeURArm default is 1 um)
+from common import settings as _settings  # noqa: E402  (run_vpets.py overrides)
+_settings.apply(globals(), "exp1_motion_regimes")
+
 
 AXES_A = {"axial": (0.0, 0.0, 1.0), "lateral_x": (1.0, 0.0, 0.0), "lateral_y": (0.0, 1.0, 0.0),
           "rotation": ROT_AXIS_A}

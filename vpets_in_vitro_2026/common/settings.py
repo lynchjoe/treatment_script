@@ -1,0 +1,245 @@
+"""Settings overrides from run_vpets.py: one mechanism for every script.
+
+The master writes the settings in force to a JSON file and passes its path in the environment
+variable ``VPETS_SETTINGS``. Each consuming module calls, once, right after its own constants::
+
+    from common import settings
+    settings.apply(globals(), "exp1_motion_regimes")
+
+which overwrites the module's constants listed for it in REGISTRY. Unknown keys, wrong types
+and out-of-range values raise SettingsError (never a warning). Without the variable, nothing
+changes: a script run directly keeps its in-file defaults. Hard safety caps (config.HARD_MAX_*,
+ct limits, board facts) are not in REGISTRY and cannot be overridden.
+
+JSON: {"schema": SCHEMA, "settings": {NAME: value}}; NAME is the master's name (REGISTRY key).
+"""
+
+from __future__ import annotations
+
+import json
+import os
+
+import numpy as np
+
+ENV_VAR = "VPETS_SETTINGS"
+SCHEMA = "vpets_in_vitro_2026/settings/1"
+
+
+class SettingsError(ValueError):
+    """A settings file is malformed, names an unknown setting, or a value is out of range."""
+
+
+def _caps():
+    from . import config as C           # loaded before any consumer applies settings
+    return C
+
+
+# NAME -> (module key, attribute, kind, range check or None, comment)
+# kinds: float, int, bool, str, floats (tuple of float), path, opt_float (None or float), choice:a|b
+REGISTRY: dict = {
+    # ---- acquisition (common.config) ----
+    "RX_START_S":          ("common.config", "RX_START_S", "float", lambda v: 0 <= v <= 1e-3, "s, receive start after the fire"),
+    "RX_DURATION_S":       ("common.config", "RX_DURATION_S", "float", lambda v: 0 < v <= 6e-3, "s, receive length"),
+    "RX_FS_HZ":            ("common.config", "RX_FS_HZ", "float", lambda v: v > 0 and abs(50e6 / v - round(50e6 / v)) < 1e-9, "Hz, 50 MHz / integer"),
+    "INTERROG_CT_S":       ("common.config", "INTERROG_CT_S", "float", lambda v: 120e-9 <= v < _caps().CT_PERMISSION_S, "s, interrogation charge time"),
+    "INTERROG_GAIN_DB":    ("common.config", "INTERROG_GAIN_DB", "float", lambda v: -5.0 <= v <= 31.875, "dB, ADC gain"),
+    "RAW_FAST_HZ":         ("common.config", "RAW_FAST_HZ", "float", lambda v: 1.0 <= v <= 100.0, "Hz, raw-mode high rate"),
+    "LIVE_PRFS_HZ":        ("common.config", "LIVE_PRFS_HZ", "floats", lambda v: all(1.0 <= x <= 200.0 for x in v), "Hz, live rates"),
+    "LIVE_REF_RULE":       ("common.config", "LIVE_REF_RULE", "choice:medoid|home_medoid", None, "live reference rule"),
+    "LIVE_HOME_TOL_M":     ("common.config", "LIVE_HOME_TOL_M", "float", lambda v: 0 < v <= 5e-3, "m, home_medoid tolerance"),
+    "LIVE_HOME_TOL_RAD":   ("common.config", "LIVE_HOME_TOL_RAD", "float", lambda v: 0 < v <= np.deg2rad(5), "rad"),
+    "BOARD_FILL_FRACTION": ("common.config", "BOARD_FILL_FRACTION", "float", lambda v: 0 < v <= 0.9, "of the 64 MiB partition"),
+    "START_LATENCY_S":     ("common.config", "START_LATENCY_S", "float", lambda v: -0.1 <= v <= 0.1, "s, assumed executeCommand -> first fire"),
+    "RESULT_LATENCY_S":    ("common.config", "RESULT_LATENCY_S", "float", lambda v: 0 <= v <= 0.1, "s, assumed fire -> live result"),
+    "BULK_RATE_BYTES_S":   ("common.config", "BULK_RATE_BYTES_S", "float", lambda v: 1e6 <= v <= 1e9, "B/s, after_loop transfer (planning)"),
+    # ---- motion defaults (common.config; the experiments derive from these) ----
+    "EXCURSION_M":         ("common.config", "EXCURSION_M", "float", lambda v: 0 < v <= _caps().HARD_MAX_EXCURSION_M, "m"),
+    "EXCURSION_SPEED_M_S": ("common.config", "EXCURSION_SPEED_M_S", "float", lambda v: 0 < v <= _caps().HARD_MAX_SPEED_M_S, "m/s"),
+    "MOVE_ACCEL_M_S2":     ("common.config", "MOVE_ACCEL_M_S2", "float", lambda v: 0 < v <= _caps().HARD_MAX_ACCEL_M_S2, "m/s^2"),
+    "ROT_EXCURSION_RAD":   ("common.config", "ROT_EXCURSION_RAD", "float", lambda v: 0 < v <= _caps().HARD_MAX_ROT_RAD, "rad (placeholder)"),
+    "ROT_SPEED_RAD_S":     ("common.config", "ROT_SPEED_RAD_S", "float", lambda v: 0 < v <= _caps().HARD_MAX_ANG_RAD_S, "rad/s (placeholder)"),
+    "ROT_ACCEL_RAD_S2":    ("common.config", "ROT_ACCEL_RAD_S2", "float", lambda v: 0 < v <= _caps().HARD_MAX_ANG_ACCEL_RAD_S2, "rad/s^2"),
+    "HOLD_S":              ("common.config", "HOLD_S", "float", lambda v: 0 < v <= 60, "s, hold at home"),
+    "N_REPEATS":           ("common.config", "N_REPEATS", "int", lambda v: 1 <= v <= 50, "excursions per test phase"),
+    "REF_CYCLES":          ("common.config", "REF_CYCLES", "int", lambda v: 1 <= v <= 50, "cycles in a reference phase"),
+    "STAIR_HOLD_S":        ("common.config", "STAIR_HOLD_S", "float", lambda v: 0 < v <= 60, "s"),
+    "STAIR_SPEED_M_S":     ("common.config", "STAIR_SPEED_M_S", "float", lambda v: 0 < v <= _caps().HARD_MAX_SPEED_M_S, "m/s"),
+    "ELLIPSE_A_M":         ("common.config", "ELLIPSE_A_M", "float", lambda v: 0 < v <= _caps().HARD_MAX_EXCURSION_M / 2, "m, loop major semi-axis"),
+    "ELLIPSE_B_M":         ("common.config", "ELLIPSE_B_M", "float", lambda v: 0 <= v <= _caps().HARD_MAX_EXCURSION_M / 2, "m, loop minor semi-axis"),
+    "ELLIPSE_PERIOD_S":    ("common.config", "ELLIPSE_PERIOD_S", "float", lambda v: 1.0 <= v <= 20.0, "s"),
+    "ELLIPSE_DWELL_FRAC":  ("common.config", "ELLIPSE_DWELL_FRAC", "float", lambda v: 0 <= v < 0.9, "of the period"),
+    "PIVOT_MAX_RAD":       ("common.config", "PIVOT_MAX_RAD", "float", lambda v: 0 < v <= _caps().HARD_MAX_ROT_RAD, "rad, exp3 ramp"),
+    "PIVOT_SPEED_RAD_S":   ("common.config", "PIVOT_SPEED_RAD_S", "float", lambda v: 0 < v <= _caps().HARD_MAX_ANG_RAD_S, "rad/s"),
+    # ---- speckle pulses ----
+    "CT_SPECKLE_S":        ("common.speckle_events", "CT_SPECKLE_S", "float", lambda v: 120e-9 <= v < _caps().CT_PERMISSION_S, "s"),
+    "CT_FULL_S":           ("common.speckle_events", "CT_FULL_S", "float", lambda v: 120e-9 <= v < _caps().CT_PERMISSION_S, "s"),
+    "GAIN_SPECKLE_DB":     ("common.speckle_events", "GAIN_SPECKLE_DB", "float", lambda v: -5.0 <= v <= 31.875, "dB"),
+    "GAIN_FULL_DB":        ("common.speckle_events", "GAIN_FULL_DB", "float", lambda v: -5.0 <= v <= 31.875, "dB"),
+    "DELTA_EV_S":          ("common.speckle_events", "DELTA_EV_S", "opt_float", lambda v: v is None or 0 < v <= 5e-3, "s, None = layer minimum"),
+    "REPEAT_PRFS_HZ":      ("common.speckle_events", "REPEAT_PRFS_HZ", "floats", lambda v: all(0 < x <= 100 for x in v), "Hz, raw rates that get the 10 ms repeats"),
+    "SPECKLE_RX_START_S":  ("common.speckle_events", "SPECKLE_RX_START_S", "float", lambda v: 0 <= v <= 1e-3, "s after the event's own fire"),
+    "SPECKLE_RX_DURATION_S": ("common.speckle_events", "SPECKLE_RX_DURATION_S", "float", lambda v: 0 < v <= 1e-3, "s"),
+    "REPEAT_DELAY_S":      ("common.speckle_events", "REPEAT_DELAY_S", "float", lambda v: 0 < v <= 0.05, "s"),
+    "INCLUDE_FULL":        ("common.speckle_events", "INCLUDE_FULL", "bool", None, "E9 full-aperture event"),
+    "RECORD_SPECKLE_EVENTS": ("common.events", "RECORD_SPECKLE_EVENTS", "bool", None, "raw mode records the speckle events"),
+    # ---- experiment-specific motion ----
+    "EXP1_STAIR_MODE":     ("exp1_motion_regimes", "STAIR_MODE", "choice:from_home|cumulative", None, ""),
+    "EXP1_STAIR_STEPS_M":  ("exp1_motion_regimes", "STAIR_STEPS_M", "floats", lambda v: all(0 < x <= _caps().HARD_MAX_EXCURSION_M for x in v), "m"),
+    "EXP1_STAIR_STEPS_RAD": ("exp1_motion_regimes", "STAIR_STEPS_RAD", "floats", lambda v: all(0 < x <= _caps().HARD_MAX_ROT_RAD for x in v), "rad"),
+    "EXP1_STAIR_REPEATS":  ("exp1_motion_regimes", "STAIR_REPEATS", "int", lambda v: 1 <= v <= 20, ""),
+    "EXP2_TEST_CYCLES":    ("exp2_closed_loop", "TEST_CYCLES", "int", lambda v: 1 <= v <= 500, "loop cycles per test phase"),
+    "EXP2_LOOP_TILT_RAD":  ("exp2_closed_loop", "LOOP_TILT_RAD", "float", lambda v: abs(v) <= np.pi / 2, "rad"),
+    "EXP3_TEST_REPEATS":   ("exp3_pivot_about_focus", "TEST_REPEATS", "int", lambda v: 1 <= v <= 50, ""),
+    "EXP3_REF_REPEATS":    ("exp3_pivot_about_focus", "REF_REPEATS", "int", lambda v: 1 <= v <= 50, ""),
+    "EXP3_STAIR_ANGLES_RAD": ("exp3_pivot_about_focus", "STAIR_ANGLES_RAD", "floats", lambda v: all(0 < x <= _caps().HARD_MAX_ROT_RAD for x in v), "rad"),
+    "EXP3_STAIR_HOLD_S":   ("exp3_pivot_about_focus", "STAIR_HOLD_S", "float", lambda v: 0 < v <= 60, "s"),
+    "EXP3_MATCH_DISTANCES_M": ("exp3_pivot_about_focus", "MATCH_DISTANCES_M", "floats", lambda v: all(0 < x <= 0.2 for x in v), "m"),
+    "EXP3_MISSET_OFFSET_M": ("exp3_pivot_about_focus", "MISSET_OFFSET_M", "float", lambda v: 0 < v <= 0.02, "m"),
+    "EXP4_SPEEDS_M_S":     ("exp4_speckle_stress", "SPEEDS_M_S", "floats", lambda v: all(0 < x <= _caps().HARD_MAX_SPEED_M_S for x in v), "m/s"),
+    "EXP4_DIST_M":         ("exp4_speckle_stress", "DIST_M", "float", lambda v: 0 < v <= _caps().HARD_MAX_EXCURSION_M, "m"),
+    "EXP4_HOLD_S":         ("exp4_speckle_stress", "HOLD_S", "float", lambda v: 0 < v <= 60, "s"),
+    # ---- analysis conventions ----
+    "EXP1_HOME_TOL_M":     ("exp1_analysis", "HOME_TOL_M", "float", lambda v: 0 < v <= 5e-3, "m"),
+    "EXP1_HOME_TOL_RAD":   ("exp1_analysis", "HOME_TOL_RAD", "float", lambda v: 0 < v <= np.deg2rad(5), "rad"),
+    "EXP1_SPECS":          ("exp1_analysis", "SPECS", "floats", lambda v: all(0 < x < 1 for x in v), "matched specificities"),
+    "EXP2_TOL_M":          ("exp2_analysis", "TOL_M", "float", lambda v: 0 < v <= 0.01, "m"),
+    "EXP2_MATCHED_SPEC":   ("exp2_analysis", "MATCHED_SPEC", "floats", lambda v: all(0 < x < 1 for x in v), ""),
+    "EXP3_HOME_TOL_M":     ("exp3_analysis", "HOME_TOL_M", "float", lambda v: 0 < v <= 5e-3, "m"),
+    "EXP3_HOME_TOL_RAD":   ("exp3_analysis", "HOME_TOL_RAD", "float", lambda v: 0 < v <= np.deg2rad(5), "rad"),
+    "EXP3_SPEC_TARGET":    ("exp3_analysis", "SPEC_TARGET", "float", lambda v: 0 < v < 1, ""),
+    "EXP4_HOME_TOL_M":     ("exp4_speckle_analysis", "HOME_TOL_M", "float", lambda v: 0 < v <= 5e-3, "m"),
+    "EXP4_HOME_TOL_RAD":   ("exp4_speckle_analysis", "HOME_TOL_RAD", "float", lambda v: 0 < v <= np.deg2rad(5), "rad"),
+    "EXP4_SPECS":          ("exp4_speckle_analysis", "SPECS", "floats", lambda v: all(0 < x < 1 for x in v), ""),
+    # ---- set by the master, not by the user ----
+    "SAVE_DIR":            ("common.config", "SAVE_DIR", "path", lambda v: os.path.isabs(v), "run files go to <SAVE_DIR>/<day>/"),
+}
+INTERNAL = ("SAVE_DIR",)
+
+
+def convert(name: str, value):
+    """Type-check and convert one value; range-check it.
+
+    :param name: REGISTRY key
+    :type name: str
+    :param value: JSON value
+    :returns: value as the module stores it
+    :raises SettingsError: unknown, wrong type, out of range
+    """
+    if name not in REGISTRY:
+        raise SettingsError(f"unknown setting {name!r}")
+    _, _, kind, check, _ = REGISTRY[name]
+    num = (int, float, np.integer, np.floating)
+    try:
+        if kind == "float":
+            if isinstance(value, bool) or not isinstance(value, num):
+                raise TypeError
+            out = float(value)
+        elif kind == "int":
+            if isinstance(value, bool) or not isinstance(value, (int, np.integer)):
+                raise TypeError
+            out = int(value)
+        elif kind == "bool":
+            if not isinstance(value, (bool, np.bool_)):
+                raise TypeError
+            out = bool(value)
+        elif kind == "opt_float":
+            if value is not None and (isinstance(value, bool) or not isinstance(value, num)):
+                raise TypeError
+            out = None if value is None else float(value)
+        elif kind == "floats":
+            if isinstance(value, (str, bytes)) or not all(isinstance(x, num) and not isinstance(x, bool) for x in value):
+                raise TypeError
+            out = tuple(float(x) for x in value)
+            if not out:
+                raise TypeError
+        elif kind in ("str", "path"):
+            if not isinstance(value, str):
+                raise TypeError
+            out = value
+        elif kind.startswith("choice:"):
+            if value not in kind[7:].split("|"):
+                raise SettingsError(f"{name} = {value!r} not one of {kind[7:].split('|')}")
+            out = value
+        else:
+            raise SettingsError(f"{name}: unknown kind {kind}")
+    except (TypeError, ValueError):
+        raise SettingsError(f"{name} = {value!r}: expected {kind}") from None
+    if check is not None and not check(out):
+        raise SettingsError(f"{name} = {value!r} out of range (hard limits are not overridable)")
+    return out
+
+
+def load(path: str | None = None) -> dict:
+    """Read and fully validate a settings file (default: the one named by VPETS_SETTINGS).
+
+    :returns: {NAME: converted value}; {} without a file
+    :rtype: dict
+    :raises SettingsError: anything wrong
+    """
+    path = path or os.environ.get(ENV_VAR)
+    if not path:
+        return {}
+    try:
+        with open(path) as f:
+            d = json.load(f)
+    except (OSError, json.JSONDecodeError) as exc:
+        raise SettingsError(f"settings file {path}: {exc}") from exc
+    if not isinstance(d, dict) or d.get("schema") != SCHEMA or not isinstance(d.get("settings"), dict):
+        raise SettingsError(f"settings file {path}: not a {SCHEMA} file")
+    return {k: convert(k, v) for k, v in d["settings"].items()}
+
+
+_APPLIED: dict = {}
+
+
+def apply(g: dict, module: str) -> dict:
+    """Overwrite ``module``'s constants (its globals ``g``) from the active settings file.
+
+    :param g: the module's globals()
+    :type g: dict
+    :param module: its REGISTRY module key
+    :type module: str
+    :returns: {attribute: value} applied
+    :rtype: dict
+    """
+    vals = load()
+    out = {}
+    for name, v in vals.items():
+        mod, attr, kind, _, _ = REGISTRY[name]
+        if mod != module:
+            continue
+        if attr not in g:
+            raise SettingsError(f"{name}: {module} has no constant {attr}")
+        cur = g[attr]
+        if isinstance(cur, np.ndarray):
+            v = np.asarray(v, dtype=cur.dtype)
+        g[attr] = v
+        out[attr] = v
+    _APPLIED[module] = out
+    return out
+
+
+def active() -> dict:
+    """:returns: {"path": settings file or None, "settings": validated values} for run-file params
+    :rtype: dict
+    """
+    p = os.environ.get(ENV_VAR)
+    vals = load(p) if p else {}
+    return {"path": p, "settings": {k: (list(v) if isinstance(v, tuple) else v) for k, v in vals.items()}}
+
+
+def write(path: str, values: dict) -> str:
+    """Validate and write a settings file.
+
+    :param path: destination
+    :type path: str
+    :param values: {NAME: value}
+    :type values: dict
+    :returns: path
+    :rtype: str
+    """
+    conv = {k: convert(k, v) for k, v in values.items()}
+    with open(path, "w") as f:
+        json.dump({"schema": SCHEMA, "settings": {k: (list(v) if isinstance(v, tuple) else v) for k, v in conv.items()}},
+                  f, indent=1)
+    return path

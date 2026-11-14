@@ -69,6 +69,9 @@ MISSET_OFFSET_M    = 0.003                                    # m, deliberate pi
 MISSET_OFFSET_AXIS = (0.0, 0.0, 1.0)                          # A frame; must not be parallel to the rotation axis
 
 RECORD_SPECKLE     = None                                     # None: common/events.py RECORD_SPECKLE_EVENTS
+from common import settings as _settings  # noqa: E402  (run_vpets.py overrides)
+_settings.apply(globals(), "exp3_pivot_about_focus")
+
 
 
 def _unit(v) -> np.ndarray:

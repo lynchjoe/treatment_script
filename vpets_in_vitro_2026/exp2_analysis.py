@@ -94,6 +94,9 @@ OFFSET_SEARCH_S  = 0.2                                # s, sync.estimate_time_of
 FIG9_CYCLES      = 4                                  # cycles in the zoomed Fig. 9
 COLOR_UNTRACKED  = "0.6"
 BRANCH_NAMES     = ("dwell", "inhale", "exhale")
+from common import settings as _settings  # noqa: E402  (run_vpets.py overrides)
+_settings.apply(globals(), "exp2_analysis")
+
 
 
 # ---- loop geometry -----------------------------------------------------------------------

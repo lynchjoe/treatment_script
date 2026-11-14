@@ -587,3 +587,48 @@ Differences between the pig code and this layer (all deliberate unless noted):
   When present, trajectory validation and the fence limit the NEAREST corner's approach toward the
   array to min(max_excursion z, clearance - CLEARANCE_MARGIN_M); when absent, the calibration
   summary shown before every real-arm run warns that corner clearance is NOT checked.
+
+## 15. Master script `run_vpets.py` and the settings mechanism
+- **Edit and run** `run_vpets.py`: SETTINGS (every user-set constant, with units) at the top, then
+  `RUNS()` (every action on one commented line: calibration, each hw_checkout step, every
+  exp1-4 regime/condition x mode x rate, the analyses, `live_view()` / `view_data()` placeholders).
+  Uncomment, run. `--print-settings` lists every setting and the module that consumes it.
+- **Dispatch:** for each entry the master prints the command, output folder, planned raw size
+  (refuses if free space < 1.2 x planned + 5 GB) and, for exp1, the script's own `--plan`; asks
+  `go` / `s` / `q`; runs the entry as its own process with the terminal passed through (the
+  child's `confirm` / `go` / `ENABLE` prompts reach the operator; the master never answers them);
+  reports exit status and new files; a non-zero exit stops the queue unless `continue` is typed.
+  Ctrl-C reaches the child (same process group); the master waits 30 s for its cleanup, then
+  terminates/kills it, and stops. All device flags False = dry run (children get no hardware
+  flag; session_calibration and hw_checkout get `--dry-run --yes`, fakes only). `SAVE_ROOT` must
+  exist (no fallback to the internal disk).
+- **Settings:** the master writes `settings_<HHMMSS>_<entry>.json` next to the run output and
+  passes its path in `VPETS_SETTINGS`. `common/settings.py` holds REGISTRY (setting -> module,
+  constant, type, range). `common/config.py`, `common/speckle_events.py`, `common/events.py`, the
+  four acquisition scripts and the four analyses call `settings.apply(globals(), "<module>")`
+  once after their constants; unknown names, wrong types and out-of-range values raise
+  `SettingsError`. Hard caps are not in REGISTRY. Without the variable nothing changes. `session.run`
+  stores `params["settings"] = {"path", "settings"}` in every run file. The master also sets
+  `SAVE_DIR` per entry (`<SAVE_ROOT>/expN` or `/checkout`), which is how run files reach the drive.
+- **Drive layout** (`SAVE_ROOT`):
+  `calibration/calibration_<ddMonyy>.json` (+ settings JSON), `checkout/<ddMonyy>/<step>_<HHMMSS>.json`
+  (+ combined-step run files `hw_checkout_*.h5`), `expN/<ddMonyy>/<expN>_<motion>-<hash>_<mode>_<prf>hz_<HHMMSS>.h5`
+  with the analysis output in `expN/<ddMonyy>/data/...` and the settings JSONs beside the runs.
+
+## 16. Utilities
+- `live_view.py`: live receive view for setting up. Fires one of the experiments' events
+  (interrogation, rim0-7, full) repeatedly with realtime transfer and shows BasicPlotter's
+  element x time image, peak / clipped / largest-echo time, and the VPETS distance to a
+  reference captured with r (one pulse) or c (medoid of N + upper-cluster threshold), with an
+  in/not-in-reference indicator. Without --array: synthetic. --array: cold. Supply: --array
+  --power-supply --ps-voltage --ps-current + ENABLE; output on only while the loop runs, off on
+  every exit. Rate <= 30 Hz. Support code in `common/live_view_io.py` (uses the private
+  `array_io._emit_event` and swaps `array_io._make_recorder_class` during connect). UNTESTED on
+  hardware: BasicPlotter with realtime data on this Mac, the stop sequence, the rate.
+- `view_data.py <path>`: run file -> summary + waveform browser (lazy, one pulse per read), score
+  timeline with logged translation/rotation, logged path; folder -> table of runs with pairing
+  (`--open N`); checkout JSON/folder -> readable results + curves. `--summary` prints only.
+  Read-only.
+- From `run_vpets.py`: `live_view(...)` takes live_view.py flags and follows REAL_ARRAY /
+  USE_POWER_SUPPLY (never the arm); `view_data("exp1".."exp4" | "checkout" | path)` opens today's
+  folder on the drive or the given path.

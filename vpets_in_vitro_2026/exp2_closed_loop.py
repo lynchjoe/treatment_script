@@ -38,6 +38,9 @@ REF_CYCLES       = C.REF_CYCLES                       # cycles in the reference 
 TEST_CYCLES      = 18                                 # cycles in the test phase, both modes (73.6 s: one raw segment at 50 Hz)
 
 RECORD_SPECKLE   = None                               # raw mode: None -> common/events.py RECORD_SPECKLE_EVENTS
+from common import settings as _settings  # noqa: E402  (run_vpets.py overrides)
+_settings.apply(globals(), "exp2_closed_loop")
+
 
 
 def loop_axes(plane_e1: tuple = LOOP_PLANE_E1, plane_e2: tuple = LOOP_PLANE_E2,

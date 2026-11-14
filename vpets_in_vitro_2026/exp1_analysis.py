@@ -120,6 +120,9 @@ REF_RULES_RAW       = ("medoid", "home_medoid")                       # raw runs
 SCORE_CHUNK         = 256                                             # pulses per scoring read
 PAIR_LAG_MAX_S      = 2.0                                             # s, search range when aligning a live and a raw logged path
 PAIR_GRID_S         = 0.008                                           # s, common grid for the path comparison (~125 Hz)
+from common import settings as _settings  # noqa: E402  (run_vpets.py overrides)
+_settings.apply(globals(), "exp1_analysis")
+
 
 REGIME_ORDER = ("axial", "lateral_x", "lateral_y", "rotation")
 

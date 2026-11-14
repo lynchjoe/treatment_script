@@ -1,0 +1,557 @@
+"""VPETS in vitro 2026: the one script to edit and run.
+
+1. Set the constants in SETTINGS. 2. Uncomment the lines you want in RUNS. 3. Run:
+
+    ~/.venvs/vpets_in_vitro/bin/python run_vpets.py                  # dispatch the uncommented runs
+    ~/.venvs/vpets_in_vitro/bin/python run_vpets.py --print-settings # every setting and who uses it
+
+Each run is its own process (one real-device run per process is a hard rule of the layer); the
+child's own prompts (confirm, go, ENABLE, calibration) reach you unchanged. With REAL_ARM,
+REAL_ARRAY and USE_POWER_SUPPLY all False everything runs against fakes (dry run).
+Settings reach every child through one JSON file (common/settings.py), saved next to its output
+and recorded in each run file.
+"""
+
+import numpy as np
+
+# =====================================================================================
+# SETTINGS
+# =====================================================================================
+# ---- devices (all False = dry run on fakes) ----
+REAL_ARM            = False
+REAL_ARRAY          = False
+USE_POWER_SUPPLY    = False                                # needs REAL_ARRAY, PS_VOLTAGE, PS_CURRENT; each run asks ENABLE
+ROBOT_HOST          = "192.168.1.12"
+PS_VOLTAGE          = None                                 # V, no default
+PS_CURRENT          = None                                 # A, no default
+ALLOW_HIGH_CT       = False                                # True permits 2-3 us charge times (never >= 3 us)
+
+# ---- paths ----
+SAVE_ROOT           = "/Volumes/T7/VPETS_invitro"          # expN/<day>/, calibration/, checkout/<day>/
+CALIBRATION_FILE    = None                                 # None = <SAVE_ROOT>/calibration/calibration_<ddMonyy>.json (today's)
+CAL_MOUNT           = "liver array + phantom on rod"       # description stored in the calibration
+CAL_OFFSET_MM       = None                                 # mm (x, y, z), installed TCP -> phantom point (tool frame). MEASURE IT; no default
+
+# ---- acquisition (common/config.py) ----
+RX_START_S          = 130e-6                               # s, receive start after the fire (pig uses 150 us)
+RX_DURATION_S       = 100e-6                               # s, receive length
+RX_FS_HZ            = 5e6                                  # Hz, 50 MHz / integer
+INTERROG_CT_S       = 0.4e-6                               # s, interrogation charge time
+INTERROG_GAIN_DB    = 6.0                                  # dB
+RAW_FAST_HZ         = 50.0                                 # Hz, raw high rate (raw rates = this and 10 Hz)
+LIVE_PRFS_HZ        = (100.0, 10.0)                        # Hz, live rates
+LIVE_REF_RULE       = "medoid"                             # "medoid" or "home_medoid"
+LIVE_HOME_TOL_M     = 0.25e-3                              # m, home_medoid tolerance
+LIVE_HOME_TOL_RAD   = np.deg2rad(0.1)                      # rad
+BOARD_FILL_FRACTION = 0.5                                  # of the 64 MiB per-channel board buffer
+START_LATENCY_S     = 0.0                                  # s, assumed executeCommand -> first fire (hw_checkout latency)
+RESULT_LATENCY_S    = 2.0e-3                               # s, assumed fire -> live result
+BULK_RATE_BYTES_S   = 37e6                                 # B/s, after_loop transfer (hw_checkout transfer)
+
+# ---- speckle pulses (common/speckle_events.py, events.py) ----
+RECORD_SPECKLE_EVENTS = True                               # raw mode records E1-E9 (+ repeats)
+CT_SPECKLE_S        = 0.4e-6                               # s, rim clusters
+CT_FULL_S           = 0.12e-6                              # s, E9 full aperture
+GAIN_SPECKLE_DB     = 6.0                                  # dB
+GAIN_FULL_DB        = 6.0                                  # dB
+DELTA_EV_S          = None                                 # s, fire-to-fire spacing; None = layer minimum (hw_checkout reverb)
+INCLUDE_FULL        = True                                 # E9
+REPEAT_PRFS_HZ      = (10.0,)                              # Hz, raw rates that get the 10 ms diagonal repeats
+REPEAT_DELAY_S      = 10e-3                                # s
+SPECKLE_RX_START_S  = 150e-6                               # s after each speckle event's fire
+SPECKLE_RX_DURATION_S = 80e-6                              # s
+
+# ---- motion (common/config.py; experiments derive from these) ----
+EXCURSION_M         = 0.0225                               # m, excursion from home
+EXCURSION_SPEED_M_S = 0.025                                # m/s
+MOVE_ACCEL_M_S2     = 0.1                                  # m/s^2
+ROT_EXCURSION_RAD   = np.deg2rad(5.0)                      # rad, PLACEHOLDER rotation amplitude
+ROT_SPEED_RAD_S     = np.deg2rad(5.0)                      # rad/s, PLACEHOLDER
+ROT_ACCEL_RAD_S2    = np.deg2rad(20.0)                     # rad/s^2
+HOLD_S              = 2.0                                  # s, hold at home
+N_REPEATS           = 3                                    # excursions per test phase
+REF_CYCLES          = 3                                    # cycles in a reference phase
+STAIR_HOLD_S        = 2.0                                  # s
+STAIR_SPEED_M_S     = 0.005                                # m/s
+ELLIPSE_A_M         = 0.0075                               # m, loop major semi-axis (15 mm p-p)
+ELLIPSE_B_M         = 0.0025                               # m, loop minor semi-axis
+ELLIPSE_PERIOD_S    = 4.0                                  # s
+ELLIPSE_DWELL_FRAC  = 0.4                                  # of the period at end-exhale
+PIVOT_MAX_RAD       = np.deg2rad(3.0)                      # rad, exp3 ramp amplitude
+PIVOT_SPEED_RAD_S   = np.deg2rad(1.0)                      # rad/s
+EXP1_STAIR_MODE     = "from_home"                          # "from_home" | "cumulative"
+EXP1_STAIR_STEPS_M  = (0.25e-3, 0.5e-3, 1e-3, 2e-3, 3e-3, 5e-3)   # m
+EXP1_STAIR_STEPS_RAD = tuple(np.deg2rad([0.1, 0.25, 0.5, 1.0, 2.0, 4.0]))   # rad, PLACEHOLDER
+EXP1_STAIR_REPEATS  = 2
+EXP2_TEST_CYCLES    = 18                                   # loop cycles per test phase
+EXP2_LOOP_TILT_RAD  = np.deg2rad(30.0)                     # rad
+EXP3_TEST_REPEATS   = 3                                    # ramp cycles per test phase
+EXP3_REF_REPEATS    = 1
+EXP3_STAIR_ANGLES_RAD = tuple(np.deg2rad([0.05, 0.1, 0.2, 0.5, 1.0, 2.0]))   # rad
+EXP3_STAIR_HOLD_S   = 2.0                                  # s
+EXP3_MATCH_DISTANCES_M = (0.01, 0.02, 0.04)                # m, matched-translation lever arms
+EXP3_MISSET_OFFSET_M = 0.003                               # m, deliberate pivot error
+EXP4_SPEEDS_M_S     = (0.005, 0.010, 0.025)                # m/s
+EXP4_DIST_M         = 0.010                                # m
+EXP4_HOLD_S         = 1.0                                  # s
+
+# ---- analysis conventions ----
+EXP1_HOME_TOL_M     = 0.10e-3                              # m
+EXP1_HOME_TOL_RAD   = np.deg2rad(0.04)                     # rad
+EXP1_SPECS          = (0.95, 0.99)                         # matched specificities
+EXP2_TOL_M          = 1.0e-3                               # m, distance to a configuration's pose
+EXP2_MATCHED_SPEC   = (0.95, 0.99)
+EXP3_HOME_TOL_M     = 0.25e-3                              # m
+EXP3_HOME_TOL_RAD   = np.deg2rad(0.02)                     # rad
+EXP3_SPEC_TARGET    = 0.95
+EXP4_HOME_TOL_M     = 0.05e-3                              # m
+EXP4_HOME_TOL_RAD   = np.deg2rad(0.05)                     # rad
+EXP4_SPECS          = (0.95, 0.99)
+
+
+# =====================================================================================
+# RUNS: uncomment what to run, in order. Analyses take "today", a "ddMonyy" day, or files.
+# =====================================================================================
+def RUNS():
+    return [
+        # ---- 0. calibration (today) ----
+        # calibrate(),
+        # ---- 1. arm only ----
+        # checkout("arm_packets"),
+        # checkout("arm_axes"),
+        # checkout("arm_rotation"),
+        # checkout("arm_speed"),
+        # checkout("arm_long"),
+        # ---- 2. array only ----
+        # checkout("array_cold"),
+        # checkout("trigger"),
+        # checkout("transfer"),
+        # checkout("live_check"),
+        # checkout("array_hv"),
+        # checkout("reverb"),
+        # ---- 3. combined ----
+        # checkout("latency"),
+        # checkout("pivot_offset"),
+        # live_view(),                                  # e.g. live_view("--event", "rim3", "--rate", "5")
+        # ---- exp1: motion regimes ----
+        # exp1("axial", "live", 100),
+        # exp1("axial", "live", 10),
+        # exp1("axial", "raw", 50),
+        # exp1("axial", "raw", 10),
+        # exp1("lateral_x", "live", 100),
+        # exp1("lateral_x", "live", 10),
+        # exp1("lateral_x", "raw", 50),
+        # exp1("lateral_x", "raw", 10),
+        # exp1("lateral_y", "live", 100),
+        # exp1("lateral_y", "live", 10),
+        # exp1("lateral_y", "raw", 50),
+        # exp1("lateral_y", "raw", 10),
+        # exp1("rotation", "live", 100),
+        # exp1("rotation", "live", 10),
+        # exp1("rotation", "raw", 50),
+        # exp1("rotation", "raw", 10),
+        # exp1("stair_axial", "live", 100),
+        # exp1("stair_axial", "live", 10),
+        # exp1("stair_axial", "raw", 50),
+        # exp1("stair_axial", "raw", 10),
+        # exp1("stair_lateral_x", "live", 100),
+        # exp1("stair_lateral_x", "live", 10),
+        # exp1("stair_lateral_x", "raw", 50),
+        # exp1("stair_lateral_x", "raw", 10),
+        # exp1("stair_lateral_y", "live", 100),
+        # exp1("stair_lateral_y", "live", 10),
+        # exp1("stair_lateral_y", "raw", 50),
+        # exp1("stair_lateral_y", "raw", 10),
+        # exp1("stair_rotation", "live", 100),
+        # exp1("stair_rotation", "live", 10),
+        # exp1("stair_rotation", "raw", 50),
+        # exp1("stair_rotation", "raw", 10),
+        # ---- exp2: closed loop ----
+        # exp2("live", 100),
+        # exp2("live", 10),
+        # exp2("raw", 50),
+        # exp2("raw", 10),
+        # ---- exp3: pivot about the focus ----
+        # exp3("pivot_x", "live", 100),
+        # exp3("pivot_x", "live", 10),
+        # exp3("pivot_x", "raw", 50),
+        # exp3("pivot_x", "raw", 10),
+        # exp3("pivot_y", "live", 100),
+        # exp3("pivot_y", "live", 10),
+        # exp3("pivot_y", "raw", 50),
+        # exp3("pivot_y", "raw", 10),
+        # exp3("stair_x", "live", 100),
+        # exp3("stair_x", "live", 10),
+        # exp3("stair_x", "raw", 50),
+        # exp3("stair_x", "raw", 10),
+        # exp3("stair_y", "live", 100),
+        # exp3("stair_y", "live", 10),
+        # exp3("stair_y", "raw", 50),
+        # exp3("stair_y", "raw", 10),
+        # exp3("match_x", "live", 100),
+        # exp3("match_x", "live", 10),
+        # exp3("match_x", "raw", 50),
+        # exp3("match_x", "raw", 10),
+        # exp3("match_y", "live", 100),
+        # exp3("match_y", "live", 10),
+        # exp3("match_y", "raw", 50),
+        # exp3("match_y", "raw", 10),
+        # exp3("misset_x", "live", 100),
+        # exp3("misset_x", "live", 10),
+        # exp3("misset_x", "raw", 50),
+        # exp3("misset_x", "raw", 10),
+        # exp3("misset_y", "live", 100),
+        # exp3("misset_y", "live", 10),
+        # exp3("misset_y", "raw", 50),
+        # exp3("misset_y", "raw", 10),
+        # ---- exp4: speckle stress (10 Hz) ----
+        # exp4("raw"),
+        # exp4("live"),
+        # ---- analyses ----
+        # analyze(1, "today"),
+        # analyze(2, "today"),
+        # analyze(3, "today"),
+        # analyze(4, "today"),
+        # view_data("exp1"),                            # today's exp1 folder; or "checkout", or any path
+    ]
+
+
+# =====================================================================================
+# dispatcher (nothing to edit below)
+# =====================================================================================
+import argparse          # noqa: E402
+import datetime          # noqa: E402
+import glob              # noqa: E402
+import os                # noqa: E402
+import shlex             # noqa: E402
+import shutil            # noqa: E402
+import subprocess        # noqa: E402
+import sys               # noqa: E402
+import time              # noqa: E402
+from dataclasses import dataclass, field   # noqa: E402
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+PY = sys.executable
+CHILD_GRACE_S = 30.0          # s, after Ctrl-C the child gets this long to clean up (HV off, arm stop) before SIGTERM
+FREE_MARGIN = 1.2             # free disk must exceed planned raw bytes x this
+FREE_EXTRA_B = 5e9            # B, plus this
+
+
+@dataclass
+class Entry:
+    """One queued run: a script and its arguments; the master adds device flags and paths."""
+    label: str
+    script: str
+    args: list
+    folder: str                    # "exp1".."exp4", "calibration", "checkout"
+    arm: bool = False              # touches the arm
+    array: bool = False            # touches the array
+    raw_bytes: float = 0.0         # planned disk use (raw acquisitions)
+    plan_flag: bool = False        # the script supports --plan
+    optional_script: bool = False  # script may not exist yet (live_view, view_data)
+    files_from: str | None = None  # analyses: "expN:<day>"
+    extra: dict = field(default_factory=dict)
+
+
+def _today() -> str:
+    return datetime.datetime.now().strftime("%d%b%y")
+
+
+def calibrate() -> Entry:
+    return Entry("calibrate", "session_calibration.py", [], "calibration", arm=True)
+
+
+ARM_STEPS = ("arm_packets", "arm_axes", "arm_rotation", "arm_speed", "arm_long")
+ARRAY_STEPS = ("array_cold", "trigger", "transfer", "live_check", "array_hv", "reverb")
+
+
+def checkout(step: str) -> Entry:
+    arm = step in ARM_STEPS or step in ("latency", "pivot_offset")
+    array = step in ARRAY_STEPS or step in ("latency", "pivot_offset")
+    return Entry(f"checkout {step}", "hw_checkout.py", ["--steps", step], "checkout", arm=arm, array=array)
+
+
+def _raw_bytes(mode: str, prf: float, phases: int = 2) -> float:
+    if mode != "raw":
+        return 0.0
+    sys.path.insert(0, HERE)
+    from common import array_io, events
+    r = array_io.segment_report(events.event_list(prf, "raw"), prf)
+    return phases * r["iterations"] * 238 * sum(2 * e.n_samples for e in events.event_list(prf, "raw"))
+
+
+def exp1(regime: str, mode: str, rate: float) -> Entry:
+    return Entry(f"exp1 {regime} {mode} {rate:g} Hz", "exp1_motion_regimes.py",
+                 ["--regime", regime, "--mode", mode, "--rate", f"{rate:g}"], "exp1", True, True,
+                 _raw_bytes(mode, rate), plan_flag=True)
+
+
+def exp2(mode: str, rate: float) -> Entry:
+    return Entry(f"exp2 loop {mode} {rate:g} Hz", "exp2_closed_loop.py", ["--mode", mode, "--prf", f"{rate:g}"],
+                 "exp2", True, True, _raw_bytes(mode, rate))
+
+
+def exp3(condition: str, mode: str, rate: float) -> Entry:
+    return Entry(f"exp3 {condition} {mode} {rate:g} Hz", "exp3_pivot_about_focus.py",
+                 ["--mode", mode, "--prf", f"{rate:g}", "--conditions", condition], "exp3", True, True,
+                 _raw_bytes(mode, rate))
+
+
+def exp4(mode: str) -> Entry:
+    return Entry(f"exp4 stress {mode} 10 Hz", "exp4_speckle_stress.py", ["--mode", mode], "exp4", True, True,
+                 _raw_bytes(mode, 10.0, phases=4))
+
+
+ANALYSIS = {1: "exp1_analysis.py", 2: "exp2_analysis.py", 3: "exp3_analysis.py", 4: "exp4_speckle_analysis.py"}
+
+
+def analyze(n: int, *what: str) -> Entry:
+    """Analysis of experiment n: what = "today", a "ddMonyy" day, or explicit run files."""
+    what = what or ("today",)
+    files = [w for w in what if w.endswith(".h5")]
+    day = next((w for w in what if not w.endswith(".h5")), None)
+    return Entry(f"analysis exp{n} {' '.join(what)}", ANALYSIS[n], files, f"exp{n}",
+                 files_from=None if files else f"exp{n}:{_today() if day == 'today' else day}")
+
+
+def live_view(*args: str) -> Entry:
+    """Live receive view. args are live_view.py flags, e.g. live_view("--event", "rim3", "--rate", "5").
+    Array and supply flags follow REAL_ARRAY / USE_POWER_SUPPLY; the arm is never touched."""
+    return Entry("live_view " + " ".join(args), "live_view.py", list(args), "checkout", arm=False, array=True,
+                 optional_script=True)
+
+
+def view_data(path: str = "exp1") -> Entry:
+    """Viewer. path = "exp1".."exp4" or "checkout" (today's folder under SAVE_ROOT), or any file/folder path."""
+    return Entry(f"view_data {path}", "view_data.py", [path], "exp1", optional_script=True)
+
+
+# ---- master logic ----------------------------------------------------------------------
+def user_settings() -> dict:
+    """Every REGISTRY setting from this file's constants (validated by common/settings.py)."""
+    sys.path.insert(0, HERE)
+    from common import settings as S
+    g = globals()
+    out = {}
+    for name in S.REGISTRY:
+        if name in S.INTERNAL:
+            continue
+        if name not in g:
+            raise SystemExit(f"run_vpets.py is missing the setting {name}")
+        v = g[name]
+        out[name] = list(map(float, v)) if isinstance(v, (tuple, list, np.ndarray)) else \
+            (float(v) if isinstance(v, np.floating) else v)
+        S.convert(name, out[name])
+    return out
+
+
+def print_settings() -> None:
+    sys.path.insert(0, HERE)
+    from common import settings as S
+    vals = user_settings()
+    print(f"{'setting':26s} {'value':34s} consumed by")
+    for name, (mod, attr, kind, _, note) in S.REGISTRY.items():
+        if name in S.INTERNAL:
+            print(f"{name:26s} {'(set by the master per run)':34s} {mod}.{attr}")
+            continue
+        print(f"{name:26s} {str(vals[name])[:34]:34s} {mod}.{attr}  {note}")
+    print("master only: REAL_ARM, REAL_ARRAY, USE_POWER_SUPPLY, ROBOT_HOST, PS_VOLTAGE, PS_CURRENT, ALLOW_HIGH_CT, "
+          "SAVE_ROOT, CALIBRATION_FILE, CAL_MOUNT, CAL_OFFSET_MM (passed as command-line flags)")
+
+
+def calibration_path(root: str) -> str:
+    return CALIBRATION_FILE or os.path.join(root, "calibration", f"calibration_{_today()}.json")
+
+
+def out_dir(root: str, e: Entry) -> str:
+    if e.folder == "calibration":
+        return os.path.join(root, "calibration")
+    return os.path.join(root, e.folder, _today())
+
+
+def command(e: Entry, root: str) -> list:
+    """The child's command line: script args + device flags + paths. No hardware flag when the
+    corresponding device constant is False."""
+    dry_arm, dry_array = not REAL_ARM, not REAL_ARRAY
+    cal = calibration_path(root)
+    dev = []
+    if e.script == "session_calibration.py":
+        dev = ["--dry-run", "--yes"] if dry_arm else ["--robot-host", ROBOT_HOST]
+        if CAL_OFFSET_MM is None and not dry_arm:
+            raise SystemExit("CAL_OFFSET_MM is None: measure the installed-TCP -> phantom-point offset "
+                             "and set it in SETTINGS before calibrating with the real arm")
+        offset = CAL_OFFSET_MM if CAL_OFFSET_MM is not None else (0.0, 0.0, 200.0)   # dry run only
+        os.makedirs(os.path.join(root, "calibration"), exist_ok=True)
+        return [PY, os.path.join(HERE, e.script), *dev, "--mount", CAL_MOUNT, "--offset-mm",
+                *[f"{v:g}" for v in offset], "--out", cal]
+    if e.script == "hw_checkout.py":
+        needs_real = (e.arm and not dry_arm) or (e.array and not dry_array)
+        needs_fake = (e.arm and dry_arm) or (e.array and dry_array)
+        if needs_real and needs_fake:
+            raise SystemExit(f"{e.label}: needs both arm and array, set REAL_ARM and REAL_ARRAY the same")
+        if needs_fake:
+            dev = ["--dry-run", "--yes"]
+        else:
+            if e.arm:
+                dev += ["--robot-host", ROBOT_HOST, "--hardware"]
+            if e.array:
+                dev += ["--array"]
+        if e.arm:
+            dev += ["--calibration", cal]
+        if e.array and not dry_array and USE_POWER_SUPPLY:
+            dev += ["--power-supply", "--ps-voltage", f"{PS_VOLTAGE:g}", "--ps-current", f"{PS_CURRENT:g}"]
+        if ALLOW_HIGH_CT:
+            dev += ["--allow-high-ct"]
+        return [PY, os.path.join(HERE, e.script), *e.args, *dev, "--out-dir", os.path.join(root, "checkout")]
+    if e.script == "live_view.py":
+        if not dry_array:
+            dev += ["--array"]
+            if USE_POWER_SUPPLY:
+                dev += ["--power-supply", "--ps-voltage", f"{PS_VOLTAGE:g}", "--ps-current", f"{PS_CURRENT:g}"]
+        if ALLOW_HIGH_CT:
+            dev += ["--allow-high-ct"]
+        return [PY, os.path.join(HERE, e.script), *e.args, *dev]
+    if e.script == "view_data.py":
+        path = e.args[0]
+        if path in ("exp1", "exp2", "exp3", "exp4", "checkout"):   # today's folder on the drive
+            path = os.path.join(root, path, _today())
+        return [PY, os.path.join(HERE, e.script), path]
+    if e.script in ANALYSIS.values() or e.optional_script:
+        files = list(e.args)
+        if e.files_from:
+            folder, day = e.files_from.split(":")
+            files = sorted(glob.glob(os.path.join(root, folder, day, "*.h5")))
+            if not files:
+                raise SystemExit(f"{e.label}: no run files in {os.path.join(root, folder, day)}")
+        return [PY, os.path.join(HERE, e.script), *files]
+    # acquisitions
+    if not dry_arm:
+        dev += ["--robot-host", ROBOT_HOST]
+    if not dry_array:
+        dev += ["--array"]
+        if USE_POWER_SUPPLY:
+            dev += ["--power-supply", "--ps-voltage", f"{PS_VOLTAGE:g}", "--ps-current", f"{PS_CURRENT:g}"]
+    if ALLOW_HIGH_CT:
+        dev += ["--allow-high-ct"]
+    return [PY, os.path.join(HERE, e.script), *e.args, "--calibration", cal, *dev]
+
+
+def write_settings(e: Entry, root: str, values: dict) -> str:
+    sys.path.insert(0, HERE)
+    from common import settings as S
+    d = out_dir(root, e)
+    os.makedirs(d, exist_ok=True)
+    tag = "".join(c if c.isalnum() else "_" for c in e.label)[:60]
+    path = os.path.join(d, f"settings_{datetime.datetime.now().strftime('%H%M%S')}_{tag}.json")
+    save = os.path.join(root, e.folder) if e.folder != "calibration" else os.path.join(root, "checkout")
+    return S.write(path, {**values, "SAVE_DIR": save})
+
+
+def _run_child(cmd: list, env: dict) -> int:
+    """Child in the foreground with the terminal passed through. Ctrl-C reaches the child too (same
+    process group); the master waits CHILD_GRACE_S for its cleanup, then terminates/kills it."""
+    p = subprocess.Popen(cmd, env=env, cwd=HERE)
+    try:
+        return p.wait()
+    except KeyboardInterrupt:
+        print(f"\n[master] Ctrl-C: waiting up to {CHILD_GRACE_S:.0f} s for the child to clean up (HV off, arm stop)")
+        try:
+            return p.wait(CHILD_GRACE_S)
+        except (subprocess.TimeoutExpired, KeyboardInterrupt):
+            p.terminate()
+            try:
+                p.wait(5)
+            except subprocess.TimeoutExpired:
+                p.kill()
+                p.wait()
+        raise
+
+
+def _new_files(d: str, before: set) -> list:
+    now = set(glob.glob(os.path.join(d, "**", "*"), recursive=True)) if os.path.isdir(d) else set()
+    return sorted(f for f in now - before if os.path.isfile(f))
+
+
+def main(argv=None, ask=input, runs=None) -> int:
+    """Dispatch the uncommented RUNS. Returns 0 if every run completed, 1 if the queue stopped."""
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--print-settings", action="store_true")
+    ap.add_argument("--save-root", default=None, help="override SAVE_ROOT (tests)")
+    args = ap.parse_args(argv)
+    if args.print_settings:
+        print_settings()
+        return 0
+    root = args.save_root or SAVE_ROOT
+    if not os.path.isdir(root):
+        raise SystemExit(f"SAVE_ROOT {root} does not exist (drive not mounted?); refusing, nothing written")
+    if USE_POWER_SUPPLY and (not REAL_ARRAY or PS_VOLTAGE is None or PS_CURRENT is None):
+        raise SystemExit("USE_POWER_SUPPLY needs REAL_ARRAY and explicit PS_VOLTAGE / PS_CURRENT")
+    values = user_settings()
+    queue = runs if runs is not None else RUNS()
+    dry = not (REAL_ARM or REAL_ARRAY or USE_POWER_SUPPLY)
+    print("=" * 78)
+    if dry:
+        print("DRY RUN: REAL_ARM, REAL_ARRAY and USE_POWER_SUPPLY are all False -> fake arm, synthetic array")
+    print(f"REAL_ARM={REAL_ARM} ({ROBOT_HOST})  REAL_ARRAY={REAL_ARRAY}  USE_POWER_SUPPLY={USE_POWER_SUPPLY} "
+          f"({PS_VOLTAGE} V, {PS_CURRENT} A)")
+    print(f"save root: {root}\ncalibration: {calibration_path(root)}")
+    print(f"queued ({len(queue)}):")
+    for i, e in enumerate(queue, 1):
+        print(f"  {i:2d}. {e.label}")
+    print("=" * 78)
+    if not queue:
+        print("nothing uncommented in RUNS")
+        return 0
+    for i, e in enumerate(queue, 1):
+        script = os.path.join(HERE, e.script)
+        if e.optional_script and not os.path.exists(script):
+            print(f"\n[{i}] {e.label}: {e.script} does not exist yet; skipped")
+            continue
+        try:
+            cmd = command(e, root)
+        except SystemExit as exc:
+            print(f"\n[{i}] {e.label}: {exc}; queue stopped")
+            return 1
+        d = out_dir(root, e)
+        print(f"\n[{i}/{len(queue)}] {e.label}\n  command: {shlex.join(cmd)}\n  output:  {d}")
+        if e.raw_bytes:
+            free = shutil.disk_usage(root).free
+            print(f"  planned raw data <= {e.raw_bytes / 1e9:.1f} GB, free {free / 1e9:.1f} GB")
+            if free < e.raw_bytes * FREE_MARGIN + FREE_EXTRA_B:
+                print("  NOT ENOUGH FREE SPACE; queue stopped")
+                return 1
+        env = {**os.environ, "VPETS_SETTINGS": write_settings(e, root, values)}
+        print(f"  settings: {env['VPETS_SETTINGS']}")
+        if e.plan_flag:
+            subprocess.run([*cmd, "--plan"], cwd=HERE, env=env)
+        try:
+            ans = ask("  go = run, s = skip, q = quit: ").strip()
+        except EOFError:
+            ans = "q"
+        if ans == "s":
+            continue
+        if ans != "go":
+            print("  quit")
+            return 1
+        before = set(glob.glob(os.path.join(d, "**", "*"), recursive=True)) if os.path.isdir(d) else set()
+        t0 = time.time()
+        try:
+            rc = _run_child(cmd, env)
+        except KeyboardInterrupt:
+            print("[master] interrupted; queue stopped")
+            return 1
+        print(f"\n[{i}] {e.label}: exit {rc} after {time.time() - t0:.0f} s; new files:")
+        for f in _new_files(d, before):
+            print(f"    {f}")
+        if rc != 0:
+            try:
+                more = ask(f"  run {i} failed or was aborted (exit {rc}). Type 'continue' to go on, anything else stops: ")
+            except EOFError:
+                more = ""
+            if more.strip() != "continue":
+                return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

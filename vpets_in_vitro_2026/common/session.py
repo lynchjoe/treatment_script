@@ -33,7 +33,7 @@ from typing import Any, Callable, Iterator
 
 import numpy as np
 
-from . import arm_io, array_io, calibration, config as C, runfile
+from . import arm_io, array_io, calibration, config as C, runfile, settings
 from .geometry import (EnvelopeError, Frames, R_to_rotvec, RuntimeFence, Trajectory, approach, rot_angle,
                        validate_trajectory)
 from .sync import interp_pose
@@ -513,7 +513,8 @@ def run(experiment: str, phases: list[PhaseSpec], devices: Devices, calibration_
         claim_real_device_run(f"{experiment} -> {out_path}")
     writer = runfile.RunWriter(out_path, experiment=experiment, params={
         "phases": {ph.name: {"role": ph.role, "prf_hz": ph.prf_hz, **plans[ph.name]} for ph in phases},
-        **(params or {})}, calibration=cal, channels=channels, devices=devices.describe())
+        **(params or {}), "settings": settings.active()}, calibration=cal, channels=channels,
+        devices=devices.describe())
     writer.set_json_attr("timing", timing)
     if devices.real_array:
         os.environ.setdefault("HISTO_SKIP_DONE_DIALOG", "1")  # else the script never exits (sukesChip CLAUDE.md 3)

@@ -38,6 +38,9 @@ ACCEL_M_S2      = C.MOVE_ACCEL_M_S2                     # m/s^2
 HOLD_S          = 1.0                                   # s, hold at home before, between and after
 REF_CYCLES      = C.REF_CYCLES                          # cycles in each reference phase
 TEST_REPEATS    = 1                                     # excursions per test phase
+from common import settings as _settings  # noqa: E402  (run_vpets.py overrides)
+_settings.apply(globals(), "exp4_speckle_stress")
+
 
 
 def motion_id(axes: tuple, speeds: tuple, ph: list) -> str:

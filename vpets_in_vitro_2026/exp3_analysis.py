@@ -108,6 +108,9 @@ PHANTOM_FACE_Z_M   = (-0.05, 0.05)                          # m, phantom faces o
 LATERAL_POINT_M    = 0.02                                   # m, an off-axis point at the focal depth (array x)
 
 CHUNK              = 128                                    # pulses per distance block
+from common import settings as _settings  # noqa: E402  (run_vpets.py overrides)
+_settings.apply(globals(), "exp3_analysis")
+
 
 
 # ---- geometry of the record -------------------------------------------------------
