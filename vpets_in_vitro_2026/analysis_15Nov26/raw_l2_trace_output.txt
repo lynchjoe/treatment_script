@@ -1,0 +1,28 @@
+
+exp2_resp-r1-f1c7f3fa_raw_100hz_142820.h5
+  still: n 1000 | L2 no-slip median 0.0081, 5-95 % 0.0047-0.0166 | first half 0.0084, second half 0.0079 | slips 125 (12.5 %), slip L2 median 0.016 | no-slip pulses above 0.06: 0
+  motion: n 6464 | L2 max 5.05, 99th pct 4.94 | at home (< 50 um): n 1803, no-slip median 0.0308, 95th pct 0.2022 | slips flagged 781 (12.1 %)
+  reference board period median 9.9992 ms, pulses more than 0.1 ms off: 0, largest 0.095 ms | peak |sample| min 956 max 1196 | identical consecutive L2: 0
+  test      board period median 9.9994 ms, pulses more than 0.1 ms off: 2, largest 0.262 ms | peak |sample| min 769 max 1773 | identical consecutive L2: 0
+  page join at pulse 5017: L2 [2.7525 2.4067 2.0841 1.817  1.6828 1.4547] | board dt [10.005  9.999 10.003  9.999 10.026] ms
+
+exp2_resp-r1-7a3846db_raw_100hz_143404.h5
+  still: n 1000 | L2 no-slip median 0.0090, 5-95 % 0.0052-0.0164 | first half 0.0095, second half 0.0086 | slips 140 (14.0 %), slip L2 median 0.013 | no-slip pulses above 0.06: 1
+  motion: n 6480 | L2 max 5.16, 99th pct 4.98 | at home (< 50 um): n 843, no-slip median 0.0153, 95th pct 0.1343 | slips flagged 725 (11.2 %)
+  reference board period median 9.9992 ms, pulses more than 0.1 ms off: 0, largest 0.098 ms | peak |sample| min 951 max 1185 | identical consecutive L2: 0
+  test      board period median 9.9991 ms, pulses more than 0.1 ms off: 8, largest 0.623 ms | peak |sample| min 811 max 1785 | identical consecutive L2: 0
+  page join at pulse 5017: L2 [3.7029 3.7454 3.8253 3.8239 3.8834 3.9318] | board dt [10.     9.999 10.006 10.001 10.002] ms
+
+exp3_cone-r1-aa8a4629_raw_100hz_144756.h5
+  still: n 1000 | L2 no-slip median 0.0085, 5-95 % 0.0051-0.0163 | first half 0.0090, second half 0.0081 | slips 120 (12.0 %), slip L2 median 0.016 | no-slip pulses above 0.06: 4
+  motion: n 7001 | L2 max 3.85, 99th pct 3.66 | at home (tilt < 0.02 deg): n 124, no-slip median 0.0133, 95th pct 0.0929 | slips flagged 781 (11.2 %)
+  reference board period median 9.9986 ms, pulses more than 0.1 ms off: 2, largest 0.426 ms | peak |sample| min 1019 max 1214 | identical consecutive L2: 0
+  test      board period median 9.9992 ms, pulses more than 0.1 ms off: 4, largest 0.519 ms | peak |sample| min 817 max 1478 | identical consecutive L2: 0
+  page join at pulse 5017: L2 [1.1812 1.2151 1.1651 1.1665 1.111  1.1169] | board dt [ 9.996  9.998 10.003  9.999  9.998] ms
+
+exp3_cone-r1-aa8a4629_raw_100hz_145013.h5
+  still: n 1000 | L2 no-slip median 0.0082, 5-95 % 0.0049-0.0142 | first half 0.0084, second half 0.0079 | slips 154 (15.4 %), slip L2 median 0.016 | no-slip pulses above 0.06: 3
+  motion: n 7001 | L2 max 3.94, 99th pct 3.68 | at home (tilt < 0.02 deg): n 139, no-slip median 0.0114, 95th pct 0.0445 | slips flagged 824 (11.8 %)
+  reference board period median 9.9992 ms, pulses more than 0.1 ms off: 1, largest 0.168 ms | peak |sample| min 1003 max 1200 | identical consecutive L2: 0
+  test      board period median 9.9994 ms, pulses more than 0.1 ms off: 3, largest 0.891 ms | peak |sample| min 806 max 1484 | identical consecutive L2: 0
+  page join at pulse 5017: L2 [1.1323 1.1461 1.1354 1.1856 1.2097 1.2052] | board dt [ 9.997 10.001  9.993 10.001 10.004] ms
