@@ -36,8 +36,10 @@ cd ~/research/treatment_script/vpets_in_vitro_2026
 | `session_calibration.py` | Teach home and the array axes (or state the axes as robot-base directions with `--axes-base=+y,-x`, set by `CAL_AXES_BASE`), state the envelope, guided direction check; writes the calibration file |
 | `hw_checkout.py` | Separately runnable hardware checks per subsystem (`--list`) |
 | `exp1_motion_regimes.py`, `exp1_analysis.py` | Experiment 1 |
-| `exp2_closed_loop.py`, `exp2_analysis.py` | Experiment 2 |
-| `exp3_pivot_about_focus.py`, `exp3_analysis.py` | Experiment 3 |
+| `exp2_respiration.py` | Experiment 2 (breathing motion; no analysis yet) |
+| `legacy_closed_loop.py`, `legacy_closed_loop_analysis.py` | Legacy closed loop (the former experiment 2; never run on hardware) |
+| `exp3_cone_pivot.py` | Experiment 3 (cone pivot about the fiducial; no analysis yet) |
+| `legacy_pivot.py`, `legacy_pivot_analysis.py` | Legacy pivot about the focus (the former experiment 3; never run on the phantom) |
 | `exp4_speckle_stress.py`, `exp4_speckle_analysis.py` | Experiment 4 |
 | `common/` | Shared layer: geometry and trajectories, calibration, arm logging, array programs, run files, clock alignment, VPETS maths, speckle events and estimator, synthetic source |
 | `tests/` | Hardware-free tests (`$PY -m pytest`, about 5 minutes) |
@@ -105,40 +107,65 @@ Does VPETS call the phantom "home" only when it is home, and how far must it mov
   sampling floor (speed / rate) beside it; detection probability against step size;
   detection latency; a regime-by-rate bar chart and a table of every number.
 
-## Experiment 2: closed loop
+## Experiment 2: breathing motion
 
-Multi-configuration classification on a respiration-like loop, validated against the robot.
+Does VPETS call the phantom "home" only at end-exhale of a varied, liver-like 3-D breathing path?
+Built to test a predictor that forecasts from the previous breaths.
 
-- **Motion:** a tilted ellipse (15 mm by 5 mm peak to peak, lateral x axial plane) with a
-  long dwell at one end, 4 s period, 3 reference cycles and 18 test cycles.
-- **Run:** `$PY exp2_closed_loop.py --calibration <file> --mode raw --prf 50`
-- **Outputs (raw runs):** references placed around the loop by logged position; per
-  configuration sensitivity, specificity and confusion matrix including "untracked";
-  capture range along the path; timing error; fraction of time per configuration;
-  untracked-interval durations; multi-match counts under both tie rules; results against
-  number of configurations; the Fig. 9 equivalent with true configuration on the same axis.
-- **Outputs (live runs):** the dwell-only result at the operating rate: sensitivity,
-  specificity, capture window, duty cycle, entry and exit timing.
-- Two threshold schemes are always reported and labelled: thresholds calibrated on the
-  reference phase at a target specificity (headline), and the paper's rule.
+- **Motion (`exp2_respiration.py`, motion id `resp-r<n>-...`).** A planar ellipse through home
+  (end-exhale): per array axis a peak-to-peak extent (`EXP2_RESP_EXTENT_M`, 4 / 15 / 5 mm x / y / z),
+  a direction at inhale (`EXP2_RESP_SIGN`, +x, +y, -z = toward the array) and a phase lag
+  (`EXP2_RESP_LAG_RAD`; 30 deg on z is a placeholder) that opens the loop. `EXP2_RESP_CYCLES` breaths of
+  `EXP2_RESP_PERIOD_S` (4 s), `EXP2_RESP_DWELL_FRAC` (40 %) of each held at home. Each breath is scaled
+  reproducibly in amplitude and period (`EXP2_RESP_AMP_SCALE_RANGE`, `EXP2_RESP_PERIOD_SCALE_RANGE`,
+  `EXP2_RESP_VAR_SEED`); the per-breath table is in the run file. Peak speed at nominal amplitude is
+  29.5 mm/s, close to the usual 30 mm/s envelope: amplitude scales above 1 can be refused.
+- **Phases.** `EXP2_STILL_SETTLE_S` (5 s) still, `EXP2_REF_STILL_S` (10 s) still reference at home with
+  full waveforms, the breaths (live: board norms; raw: full waveforms), and in live mode a settle and
+  `EXP2_DRIFT_STILL_S` still set at home.
+- **Arm only (`exp2("armonly")`).** For filming with an external imager: settle, the breaths and
+  `EXP2_ARMONLY_TAIL_S` (3 s) at home on the arm alone. The array and the supply are never connected,
+  whatever REAL_ARRAY / USE_POWER_SUPPLY say; the file (`exp2_resp-r<n>-<hash>_armonly_<time>.h5`)
+  holds the arm log, the trajectory with its per-breath table, calibration and settings, and no
+  waveforms or norms.
+- **Raw at 100 Hz.** `EXP2_RAW_NO_SPECKLE = True` passes `--no-speckle` (interrogation pulse only):
+  one board segment then holds 401 s at 100 Hz, against 40 s with the speckle events.
+- **Run:** `exp2("live", 10)` etc. in `run_vpets.py`, or `$PY exp2_respiration.py --calibration <file>
+  --mode live --rate 10` (`--plan` prints durations and segments). Files go to `<SAVE_ROOT>/exp2/<day>/`.
+- **Outputs:** none yet (`analyze(2)` refuses).
 
-## Experiment 3: pivot about the focus
+**Legacy closed loop** (`legacy_closed_loop.py`, formerly experiment 2; never run on hardware): a
+tilted ellipse with multi-configuration classification. Kept runnable as `legacy_closed_loop(mode, rate)`
+and `analyze_legacy_closed_loop(...)`, files in `<SAVE_ROOT>/legacy_loop/<day>/`, settings `LEGACY_LOOP_*`.
 
-Does VPETS respond when material away from the focus moves while the focal point does not?
+## Experiment 3: cone pivot about the fiducial
 
-- **Conditions:** `pivot_<axis>` (ramps to 3 degrees at 1 degree/s about each axis
-  perpendicular to the acoustic axis; the acoustic axis as a control), `stair_<axis>`
-  (0.05 to 2 degrees), `match_<axis>_<mm>` (pure translation by the distance material at
-  that lever arm travels, same time course), `misset_<axis>` (the same ramps about a point
-  3 mm off the focus).
-- **Run:** `$PY exp3_pivot_about_focus.py --calibration <file> --mode live --prf 100 --conditions pivot_x`
-  (a match condition with real devices also needs one `--match-mm`; in `run_vpets.py` that is
-  `exp3("match_x", "live", 100, match_mm=20)`, one line per lever arm)
-- **Outputs:** angle at first detection with the residual focal translation and the
-  displacement of material at several depths at that moment; detection probability against
-  angle; rotation-versus-translation lever arm; and, for raw runs, the split of the
-  distance into focal, pre-focal and post-focal parts, plus the same on the full-aperture
-  pulse.
+Does VPETS respond when the phantom tilts about the fiducial (at the focus) while the fiducial does not move?
+
+- **Motion (`exp3_cone_pivot.py`, motion id `cone-r<n>-...`).** The phantom hangs from a rod whose home
+  direction is `EXP3_CONE_AXIS_A` (array y). The fiducial stays fixed while the rod's axis sweeps a cone of
+  half-angle `EXP3_CONE_HALF_ANGLE_RAD` (1 deg) about that direction: the flange moves round a small
+  circle and the phantom leans toward every azimuth, without spinning about the rod. The tilt spirals out
+  over `EXP3_CONE_RAMP_S` (5 s) while the azimuth already turns, stays at the half-angle for
+  `EXP3_CONE_REVS` (3) revolutions of `EXP3_CONE_PERIOD_S` (20 s), sense `EXP3_CONE_DIRECTION`, then spirals
+  in: 70 s. All cone values are placeholders.
+- **Safety.** The validation sees the whole path: rotation bound, angular speed and acceleration, the
+  tool point's circle (about 2.9 mm at 1 deg on the bench offset) and the phantom corners: tilting about
+  a horizontal axis swings the top and bottom edges toward the array (about 1.65 mm at 1 deg for the
+  190 mm phantom).
+- **Phases and modes** exactly as experiment 2: settle + still reference, the cone (live: board norms;
+  raw: full waveforms), live drift set; `exp3("armonly")` runs the cone on the arm only (no array, no
+  supply, no waveforms); `EXP3_RAW_NO_SPECKLE` for raw at 100 Hz (70 s fits one segment only without the
+  speckle events at 100 Hz). Files in `<SAVE_ROOT>/exp3/<day>/`.
+- **Analysis (not written yet):** board norms and waveforms against the LOGGED tilt and azimuth, with
+  the logged fiducial displacement as a covariate (it wandered 40-60 um std, up to 0.4 mm, in earlier
+  pivots on this arm). The run file has the commanded tilt / azimuth (`geometry.cone_angles`) and the
+  arm log (actual and commanded tool pose, phantom point and rotation). `analyze(3)` refuses.
+
+**Legacy pivot about the focus** (`legacy_pivot.py`, formerly experiment 3; never run on the phantom):
+ramps, staircases, matched translations and missets about the focus. Kept runnable as
+`legacy_pivot(condition, mode, rate, match_mm=...)` and `analyze_legacy_pivot(...)`, files in
+`<SAVE_ROOT>/legacy_pivot/<day>/`, settings `LEGACY_PIVOT_*`.
 
 ## Experiment 4: speckle-tracking comparison
 
@@ -191,7 +218,7 @@ variants) as the baseline, from the raw runs of any experiment.
 - **The paper's threshold rule** does not carry over to mid-cycle configurations, and the
   automatic reference can land slightly off home when holds are short. The analyses print
   where the reference landed; `LIVE_REF_RULE = "home_medoid"` restricts it to home pulses.
-- **Experiment 3.** The robot log cannot reveal a tool-offset error, so "the focus did not
+- **Legacy pivot (former experiment 3).** The robot log cannot reveal a tool-offset error, so "the focus did not
   move" rests on the mis-set control and the speckle track. The interrogation pulse's own
   focal time gate is not focus-selective (it is a shell of range with eight foci); only
   the full-aperture pulse, or receive focusing at full channel count, isolates the focus.

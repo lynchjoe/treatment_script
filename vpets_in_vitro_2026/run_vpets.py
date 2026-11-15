@@ -28,7 +28,7 @@ ALLOW_HIGH_CT       = False                                # True permits 2-3 us
 
 # ---- paths ----
 SAVE_ROOT           = "/Volumes/T7/VPETS_invitro"   # expN/<day>/, calibration/, checkout/<day>/
-CALIBRATION_FILE    = "/Volumes/T7/VPETS_invitro/calibration/calibration_15Nov26_phantom.json"   # None = <SAVE_ROOT>/calibration/calibration_<ddMonyy>.json (today's)
+CALIBRATION_FILE    = "/Volumes/T7/VPETS_invitro/calibration/calibration_15Nov26_phantom_33mms.json"   # None = <SAVE_ROOT>/calibration/calibration_<ddMonyy>.json (today's)
 CAL_MOUNT           = "phantom 17.5 x 19 x 6 cm on rod, fiducial 360 mm from flange on the rod axis, in tank, ~50 mm gap; tilt 0.92 deg not levelled"   # description stored in the calibration
 CAL_OFFSET_MM       = (-88.9, 0.0, -140.7)                  # mm (x, y, z), installed TCP -> phantom point (tool frame). flange (0, 0, 360) mm (fiducial), pendant TCP (-88.9, 0, 219.3) mm, RY pi
 CAL_AXES_BASE       = ("+y", "+x")                         # (array +z, array +x) as robot-base directions, e.g. ("+y", "-x"); None = teach by jogging
@@ -78,7 +78,7 @@ ELLIPSE_A_M         = 0.0075                               # m, loop major semi-
 ELLIPSE_B_M         = 0.0025                               # m, loop minor semi-axis
 ELLIPSE_PERIOD_S    = 4.0                                  # s
 ELLIPSE_DWELL_FRAC  = 0.4                                  # of the period at end-exhale
-PIVOT_MAX_RAD       = np.deg2rad(3.0)                      # rad, exp3 ramp amplitude
+PIVOT_MAX_RAD       = np.deg2rad(3.0)                      # rad, legacy pivot ramp amplitude
 PIVOT_SPEED_RAD_S   = np.deg2rad(1.0)                      # rad/s
 EXP1_STAIR_MODE     = "from_home"                          # "from_home" | "cumulative" | "sweep" (continuous through home; translation, "servo" only)
 EXP1_STAIR_STEPS_M  = (-0.4e-3, -0.3e-3, -0.2e-3, -0.1e-3, 0.1e-3, 0.2e-3, 0.3e-3, 0.4e-3)   # m, signed offsets from home (still holds)
@@ -93,14 +93,39 @@ EXP1_SWEEP_SPEED_M_S = 0.0002                               # m/s, sweep cruise 
 EXP1_SWEEP_CYCLES   = 10                                   # cycles of -extent -> +extent -> -extent
 EXP1_SWEEP_EXTENT_RAD = np.deg2rad(0.5)                    # rad, stair_rotation sweep half-angle about the acoustic axis
 EXP1_SWEEP_ROT_SPEED_RAD_S = np.deg2rad(0.2)               # rad/s, stair_rotation sweep cruise angular speed
-EXP2_TEST_CYCLES    = 18                                   # loop cycles per test phase
-EXP2_LOOP_TILT_RAD  = np.deg2rad(30.0)                     # rad
-EXP3_TEST_REPEATS   = 3                                    # ramp cycles per test phase
-EXP3_REF_REPEATS    = 1
-EXP3_STAIR_ANGLES_RAD = tuple(np.deg2rad([0.05, 0.1, 0.2, 0.5, 1.0, 2.0]))   # rad
-EXP3_STAIR_HOLD_S   = 2.0                                  # s
-EXP3_MATCH_DISTANCES_M = (0.01, 0.02, 0.04)                # m, matched-translation lever arms
-EXP3_MISSET_OFFSET_M = 0.003                               # m, deliberate pivot error
+EXP2_RESP_EXTENT_M  = (0.004, 0.015, 0.005)                # m, peak-to-peak per array axis (x, y, z)
+EXP2_RESP_SIGN      = (1.0, 1.0, -1.0)                     # +-1 per array axis at inhale: +x, +y (bench down), -z = toward the array
+EXP2_RESP_LAG_RAD   = (0.0, 0.0, np.deg2rad(30.0))         # rad, per-axis phase lag (y = reference); z 30 deg is a PLACEHOLDER
+EXP2_RESP_PERIOD_S  = 4.0                                  # s, one breath
+EXP2_RESP_DWELL_FRAC = 0.4                                 # of the period, held at home (end-exhale)
+EXP2_RESP_CYCLES    = 15                                   # breaths per test phase
+EXP2_RESP_AMP_SCALE_RANGE = (0.85, 1.08)                     # (lo, hi), per-breath displacement scale; (1, 1) = identical breaths
+EXP2_RESP_PERIOD_SCALE_RANGE = (1.0, 1.1)                  # (lo, hi), per-breath period scale (motion and dwell)
+EXP2_RESP_VAR_SEED  = 2                                    # seed of the per-breath draws
+EXP2_RAW_NO_SPECKLE = True                                # True: exp2 raw runs get --no-speckle (interrogation pulse only)
+EXP2_REF_STILL_S    = 10.0                                 # s, still reference at home before the breaths
+EXP2_DRIFT_STILL_S  = 10.0                                 # s, still set at home after the breaths (live)
+EXP2_STILL_SETTLE_S = 5.0                                  # s, arm still at home before each still set (and before an arm-only run's breaths)
+EXP2_ARMONLY_TAIL_S = 3.0                                  # s, arm-only run: hold at home after the last breath
+EXP3_CONE_HALF_ANGLE_RAD = np.deg2rad(1.0)                 # rad, cone half-angle (tilt of the rod from home); PLACEHOLDER
+EXP3_CONE_AXIS_A    = (0.0, 1.0, 0.0)                      # unit vector in the array frame: the rod's home direction (array y); PLACEHOLDER
+EXP3_CONE_PERIOD_S  = 20.0                                 # s per revolution of the azimuth; PLACEHOLDER
+EXP3_CONE_REVS      = 3                                    # full revolutions at the half-angle; PLACEHOLDER
+EXP3_CONE_RAMP_S    = 5.0                                  # s, spiral out (and in): tilt 0 -> half-angle while the azimuth advances; PLACEHOLDER
+EXP3_CONE_DIRECTION = 1                                    # +1 / -1, sense of the azimuth about the cone axis; PLACEHOLDER
+EXP3_RAW_NO_SPECKLE = True                                # True: exp3 raw runs get --no-speckle (interrogation pulse only)
+EXP3_REF_STILL_S    = 10.0                                 # s, still reference at home before the cone
+EXP3_DRIFT_STILL_S  = 10.0                                 # s, still set at home after the cone (live)
+EXP3_STILL_SETTLE_S = 5.0                                  # s, arm still at home before each still set (and before an arm-only run's cone)
+EXP3_ARMONLY_TAIL_S = 3.0                                  # s, arm-only run: hold at home after the cone
+LEGACY_LOOP_TEST_CYCLES = 18                               # legacy closed loop (formerly exp2): loop cycles per test phase
+LEGACY_LOOP_TILT_RAD = np.deg2rad(30.0)                    # rad, legacy closed loop
+LEGACY_PIVOT_TEST_REPEATS   = 3                                    # ramp cycles per test phase
+LEGACY_PIVOT_REF_REPEATS    = 1
+LEGACY_PIVOT_STAIR_ANGLES_RAD = tuple(np.deg2rad([0.05, 0.1, 0.2, 0.5, 1.0, 2.0]))   # rad
+LEGACY_PIVOT_STAIR_HOLD_S   = 2.0                                  # s
+LEGACY_PIVOT_MATCH_DISTANCES_M = (0.01, 0.02, 0.04)                # m, matched-translation lever arms
+LEGACY_PIVOT_MISSET_OFFSET_M = 0.003                               # m, deliberate pivot error
 EXP4_SPEEDS_M_S     = (0.005, 0.010, 0.025)                # m/s
 EXP4_DIST_M         = 0.010                                # m
 EXP4_HOLD_S         = 1.0                                  # s
@@ -109,11 +134,11 @@ EXP4_HOLD_S         = 1.0                                  # s
 EXP1_HOME_TOL_M     = 0.10e-3                              # m
 EXP1_HOME_TOL_RAD   = np.deg2rad(0.04)                     # rad
 EXP1_SPECS          = (0.95, 0.99)                         # matched specificities
-EXP2_TOL_M          = 1.0e-3                               # m, distance to a configuration's pose
-EXP2_MATCHED_SPEC   = (0.95, 0.99)
-EXP3_HOME_TOL_M     = 0.25e-3                              # m
-EXP3_HOME_TOL_RAD   = np.deg2rad(0.02)                     # rad
-EXP3_SPEC_TARGET    = 0.95
+LEGACY_LOOP_TOL_M   = 1.0e-3                               # m, legacy closed-loop analysis: distance to a configuration's pose
+LEGACY_LOOP_MATCHED_SPEC = (0.95, 0.99)                    # legacy closed-loop analysis
+LEGACY_PIVOT_HOME_TOL_M     = 0.25e-3                              # m
+LEGACY_PIVOT_HOME_TOL_RAD   = np.deg2rad(0.02)                     # rad
+LEGACY_PIVOT_SPEC_TARGET    = 0.95
 EXP4_HOME_TOL_M     = 0.05e-3                              # m
 EXP4_HOME_TOL_RAD   = np.deg2rad(0.05)                     # rad
 EXP4_SPECS          = (0.95, 0.99)
@@ -176,68 +201,82 @@ def RUNS():
         # exp1("stair_rotation", "live", 10),
         # exp1("stair_rotation", "raw", 50),
         # exp1("stair_rotation", "raw", 10),
-        # ---- exp2: closed loop ----
-        # exp2("live", 100),
+        # ---- exp2: breathing motion (resp) ----
+        # exp2("armonly"),                              # arm only (external imager): no array, no supply
         # exp2("live", 10),
+        # exp2("live", 100),
+        # exp2("raw", 100),                             # off-protocol rate; meant with EXP2_RAW_NO_SPECKLE = True
         # exp2("raw", 50),
         # exp2("raw", 10),
-        # ---- exp3: pivot about the focus ----
-        # exp3("pivot_x", "live", 100),
-        # exp3("pivot_x", "live", 10),
-        # exp3("pivot_x", "raw", 50),
-        # exp3("pivot_x", "raw", 10),
-        # exp3("pivot_y", "live", 100),
-        # exp3("pivot_y", "live", 10),
-        # exp3("pivot_y", "raw", 50),
-        # exp3("pivot_y", "raw", 10),
-        # exp3("stair_x", "live", 100),
-        # exp3("stair_x", "live", 10),
-        # exp3("stair_x", "raw", 50),
-        # exp3("stair_x", "raw", 10),
-        # exp3("stair_y", "live", 100),
-        # exp3("stair_y", "live", 10),
-        # exp3("stair_y", "raw", 50),
-        # exp3("stair_y", "raw", 10),
-        # exp3("match_x", "live", 100, match_mm=10),
-        # exp3("match_x", "live", 100, match_mm=20),
-        # exp3("match_x", "live", 100, match_mm=40),
-        # exp3("match_x", "live", 10, match_mm=10),
-        # exp3("match_x", "live", 10, match_mm=20),
-        # exp3("match_x", "live", 10, match_mm=40),
-        # exp3("match_x", "raw", 50, match_mm=10),
-        # exp3("match_x", "raw", 50, match_mm=20),
-        # exp3("match_x", "raw", 50, match_mm=40),
-        # exp3("match_x", "raw", 10, match_mm=10),
-        # exp3("match_x", "raw", 10, match_mm=20),
-        # exp3("match_x", "raw", 10, match_mm=40),
-        # exp3("match_y", "live", 100, match_mm=10),
-        # exp3("match_y", "live", 100, match_mm=20),
-        # exp3("match_y", "live", 100, match_mm=40),
-        # exp3("match_y", "live", 10, match_mm=10),
-        # exp3("match_y", "live", 10, match_mm=20),
-        # exp3("match_y", "live", 10, match_mm=40),
-        # exp3("match_y", "raw", 50, match_mm=10),
-        # exp3("match_y", "raw", 50, match_mm=20),
-        # exp3("match_y", "raw", 50, match_mm=40),
-        # exp3("match_y", "raw", 10, match_mm=10),
-        # exp3("match_y", "raw", 10, match_mm=20),
-        # exp3("match_y", "raw", 10, match_mm=40),
-        # exp3("misset_x", "live", 100),
-        # exp3("misset_x", "live", 10),
-        # exp3("misset_x", "raw", 50),
-        # exp3("misset_x", "raw", 10),
-        # exp3("misset_y", "live", 100),
-        # exp3("misset_y", "live", 10),
-        # exp3("misset_y", "raw", 50),
-        # exp3("misset_y", "raw", 10),
+        # ---- exp3: cone pivot about the fiducial ----
+        # exp3("armonly"),                              # arm only (external imager): no array, no supply
+        # exp3("live", 100),
+        # exp3("live", 10),
+        # exp3("raw", 100),                             # off-protocol rate; meant with EXP3_RAW_NO_SPECKLE = True
+        # exp3("raw", 50),
+        # exp3("raw", 10),
         # ---- exp4: speckle stress (10 Hz) ----
         # exp4("raw"),
         # exp4("live"),
-        # ---- analyses ----
+        # ---- legacy closed loop (formerly exp2; never run on hardware) ----
+        # legacy_closed_loop("live", 100),
+        # legacy_closed_loop("live", 10),
+        # legacy_closed_loop("raw", 50),
+        # legacy_closed_loop("raw", 10),
+        # ---- legacy pivot about the focus (formerly exp3; never run on the phantom) ----
+        # legacy_pivot("pivot_x", "live", 100),
+        # legacy_pivot("pivot_x", "live", 10),
+        # legacy_pivot("pivot_x", "raw", 50),
+        # legacy_pivot("pivot_x", "raw", 10),
+        # legacy_pivot("pivot_y", "live", 100),
+        # legacy_pivot("pivot_y", "live", 10),
+        # legacy_pivot("pivot_y", "raw", 50),
+        # legacy_pivot("pivot_y", "raw", 10),
+        # legacy_pivot("stair_x", "live", 100),
+        # legacy_pivot("stair_x", "live", 10),
+        # legacy_pivot("stair_x", "raw", 50),
+        # legacy_pivot("stair_x", "raw", 10),
+        # legacy_pivot("stair_y", "live", 100),
+        # legacy_pivot("stair_y", "live", 10),
+        # legacy_pivot("stair_y", "raw", 50),
+        # legacy_pivot("stair_y", "raw", 10),
+        # legacy_pivot("match_x", "live", 100, match_mm=10),
+        # legacy_pivot("match_x", "live", 100, match_mm=20),
+        # legacy_pivot("match_x", "live", 100, match_mm=40),
+        # legacy_pivot("match_x", "live", 10, match_mm=10),
+        # legacy_pivot("match_x", "live", 10, match_mm=20),
+        # legacy_pivot("match_x", "live", 10, match_mm=40),
+        # legacy_pivot("match_x", "raw", 50, match_mm=10),
+        # legacy_pivot("match_x", "raw", 50, match_mm=20),
+        # legacy_pivot("match_x", "raw", 50, match_mm=40),
+        # legacy_pivot("match_x", "raw", 10, match_mm=10),
+        # legacy_pivot("match_x", "raw", 10, match_mm=20),
+        # legacy_pivot("match_x", "raw", 10, match_mm=40),
+        # legacy_pivot("match_y", "live", 100, match_mm=10),
+        # legacy_pivot("match_y", "live", 100, match_mm=20),
+        # legacy_pivot("match_y", "live", 100, match_mm=40),
+        # legacy_pivot("match_y", "live", 10, match_mm=10),
+        # legacy_pivot("match_y", "live", 10, match_mm=20),
+        # legacy_pivot("match_y", "live", 10, match_mm=40),
+        # legacy_pivot("match_y", "raw", 50, match_mm=10),
+        # legacy_pivot("match_y", "raw", 50, match_mm=20),
+        # legacy_pivot("match_y", "raw", 50, match_mm=40),
+        # legacy_pivot("match_y", "raw", 10, match_mm=10),
+        # legacy_pivot("match_y", "raw", 10, match_mm=20),
+        # legacy_pivot("match_y", "raw", 10, match_mm=40),
+        # legacy_pivot("misset_x", "live", 100),
+        # legacy_pivot("misset_x", "live", 10),
+        # legacy_pivot("misset_x", "raw", 50),
+        # legacy_pivot("misset_x", "raw", 10),
+        # legacy_pivot("misset_y", "live", 100),
+        # legacy_pivot("misset_y", "live", 10),
+        # legacy_pivot("misset_y", "raw", 50),
+        # legacy_pivot("misset_y", "raw", 10),
+        # ---- analyses (experiments 2 and 3 have none yet) ----
         # analyze(1, "today"),
-        # analyze(2, "today"),
-        # analyze(3, "today"),
         # analyze(4, "today"),
+        # analyze_legacy_closed_loop("today"),
+        # analyze_legacy_pivot("today"),
         # view_data("exp1"),                            # today's exp1 folder; or "checkout", or any path
     ]
 
@@ -297,13 +336,14 @@ def checkout(step: str) -> Entry:
     return Entry(f"checkout {step}", "hw_checkout.py", ["--steps", step], "checkout", arm=arm, array=array)
 
 
-def _raw_bytes(mode: str, prf: float, phases: int = 2) -> float:
+def _raw_bytes(mode: str, prf: float, phases: int = 2, speckle: bool = True) -> float:
     if mode != "raw":
         return 0.0
     sys.path.insert(0, HERE)
     from common import array_io, events
-    r = array_io.segment_report(events.event_list(prf, "raw"), prf)
-    return phases * r["iterations"] * 238 * sum(2 * e.n_samples for e in events.event_list(prf, "raw"))
+    ev = events.event_list(prf, "raw", speckle=None if speckle else False)
+    r = array_io.segment_report(ev, prf)
+    return phases * r["iterations"] * 238 * sum(2 * e.n_samples for e in ev)
 
 
 def exp1(regime: str, mode: str, rate: float) -> Entry:
@@ -312,46 +352,83 @@ def exp1(regime: str, mode: str, rate: float) -> Entry:
                  _raw_bytes(mode, rate), plan_flag=True)
 
 
-def exp2(mode: str, rate: float) -> Entry:
-    return Entry(f"exp2 loop {mode} {rate:g} Hz", "exp2_closed_loop.py", ["--mode", mode, "--prf", f"{rate:g}"],
-                 "exp2", True, True, _raw_bytes(mode, rate))
+def exp2(mode: str, rate: float | None = None) -> Entry:
+    """One experiment 2 (breathing motion) run: exp2("live", 10), exp2("raw", 100), or exp2("armonly")
+    (the breaths on the arm only: never --array or --power-supply, whatever REAL_ARRAY /
+    USE_POWER_SUPPLY say). A raw run gets --no-speckle when EXP2_RAW_NO_SPECKLE is True."""
+    if mode == "armonly":
+        if rate is not None:
+            raise SystemExit('exp2("armonly") takes no rate: the array is not used')
+        return Entry("exp2 resp armonly", "exp2_respiration.py", ["--mode", "armonly"], "exp2", arm=True, array=False,
+                     plan_flag=True)
+    if rate is None:
+        raise SystemExit(f'exp2("{mode}") needs a rate, e.g. exp2("{mode}", 10)')
+    nosp = mode == "raw" and EXP2_RAW_NO_SPECKLE
+    return Entry(f"exp2 resp {mode} {rate:g} Hz" + (" no speckle" if nosp else ""), "exp2_respiration.py",
+                 ["--mode", mode, "--rate", f"{rate:g}"] + (["--no-speckle"] if nosp else []),
+                 "exp2", True, True, _raw_bytes(mode, rate, speckle=not nosp), plan_flag=True)
 
 
-def exp3(condition: str, mode: str, rate: float, match_mm: float | None = None) -> Entry:
-    """One exp3 run. A ``match_<axis>`` condition expands to one unit per lever arm in the script
-    (exp3_pivot_about_focus.units), and real devices allow one unit per invocation, so a match entry
+def legacy_closed_loop(mode: str, rate: float) -> Entry:
+    """Legacy closed loop (formerly experiment 2, never run on hardware): legacy_closed_loop.py, files
+    in <SAVE_ROOT>/legacy_loop/<day>/."""
+    return Entry(f"legacy closed loop {mode} {rate:g} Hz", "legacy_closed_loop.py",
+                 ["--mode", mode, "--prf", f"{rate:g}"], "legacy_loop", True, True, _raw_bytes(mode, rate))
+
+
+def exp3(mode: str, rate: float | None = None) -> Entry:
+    """One experiment 3 (cone pivot about the fiducial) run: exp3("live", 10), exp3("raw", 100), or
+    exp3("armonly") (the cone on the arm only: never --array or --power-supply, whatever REAL_ARRAY /
+    USE_POWER_SUPPLY say). A raw run gets --no-speckle when EXP3_RAW_NO_SPECKLE is True."""
+    if mode == "armonly":
+        if rate is not None:
+            raise SystemExit('exp3("armonly") takes no rate: the array is not used')
+        return Entry("exp3 cone armonly", "exp3_cone_pivot.py", ["--mode", "armonly"], "exp3", arm=True, array=False,
+                     plan_flag=True)
+    if rate is None:
+        raise SystemExit(f'exp3("{mode}") needs a rate, e.g. exp3("{mode}", 10)')
+    nosp = mode == "raw" and EXP3_RAW_NO_SPECKLE
+    return Entry(f"exp3 cone {mode} {rate:g} Hz" + (" no speckle" if nosp else ""), "exp3_cone_pivot.py",
+                 ["--mode", mode, "--rate", f"{rate:g}"] + (["--no-speckle"] if nosp else []),
+                 "exp3", True, True, _raw_bytes(mode, rate, speckle=not nosp), plan_flag=True)
+
+
+def legacy_pivot(condition: str, mode: str, rate: float, match_mm: float | None = None) -> Entry:
+    """One legacy pivot run (formerly experiment 3, never run on the phantom; files in
+    <SAVE_ROOT>/legacy_pivot/<day>/). A ``match_<axis>`` condition expands to one unit per lever arm in the script
+    (legacy_pivot.units), and real devices allow one unit per invocation, so a match entry
     names its single lever arm and passes it as ``--match-mm``.
 
-    :param condition: exp3 condition, e.g. "pivot_x" or "match_x"
+    :param condition: legacy pivot condition, e.g. "pivot_x" or "match_x"
     :type condition: str
     :param mode: "live" or "raw"
     :type mode: str
     :param rate: iteration rate, Hz
     :type rate: float
     :param match_mm: matched-translation lever arm, mm; required for match_*, None otherwise
-    :type match_mm: float or None, one of EXP3_MATCH_DISTANCES_M
+    :type match_mm: float or None, one of LEGACY_PIVOT_MATCH_DISTANCES_M
     :returns: queue entry
     :rtype: Entry
     :raises SystemExit: match_mm missing on a match condition, given on any other, or not a
         listed distance
     """
-    call = f'exp3("{condition}", "{mode}", {rate:g}' + (f", match_mm={match_mm:g})" if match_mm is not None else ")")
-    avail = ", ".join(f"{r * 1e3:g}" for r in EXP3_MATCH_DISTANCES_M)
+    call = f'legacy_pivot("{condition}", "{mode}", {rate:g}' + (f", match_mm={match_mm:g})" if match_mm is not None else ")")
+    avail = ", ".join(f"{r * 1e3:g}" for r in LEGACY_PIVOT_MATCH_DISTANCES_M)
     if condition.startswith("match_") and match_mm is None:
         raise SystemExit(f"{call}: a match condition needs match_mm=<mm>, one line per lever arm "
-                         f"(EXP3_MATCH_DISTANCES_M: {avail} mm)")
+                         f"(LEGACY_PIVOT_MATCH_DISTANCES_M: {avail} mm)")
     if not condition.startswith("match_") and match_mm is not None:
         raise SystemExit(f"{call}: match_mm applies to match_* conditions only")
     # tolerance of 1 um: mm and m forms of one distance differ in the last float bit
-    if match_mm is not None and not any(abs(match_mm * 1e-3 - r) < 1e-6 for r in EXP3_MATCH_DISTANCES_M):
-        raise SystemExit(f"{call}: {match_mm:g} mm is not in EXP3_MATCH_DISTANCES_M ({avail} mm); "
+    if match_mm is not None and not any(abs(match_mm * 1e-3 - r) < 1e-6 for r in LEGACY_PIVOT_MATCH_DISTANCES_M):
+        raise SystemExit(f"{call}: {match_mm:g} mm is not in LEGACY_PIVOT_MATCH_DISTANCES_M ({avail} mm); "
                          f"add it there first")
     args =["--mode", mode, "--prf", f"{rate:g}", "--conditions", condition]
-    label = f"exp3 {condition} {mode} {rate:g} Hz"
+    label = f"legacy pivot {condition} {mode} {rate:g} Hz"
     if match_mm is not None:
         args += ["--match-mm", f"{match_mm:g}"]
-        label = f"exp3 {condition} {match_mm:g} mm {mode} {rate:g} Hz"
-    return Entry(label, "exp3_pivot_about_focus.py", args, "exp3", True, True, _raw_bytes(mode, rate))
+        label = f"legacy pivot {condition} {match_mm:g} mm {mode} {rate:g} Hz"
+    return Entry(label, "legacy_pivot.py", args, "legacy_pivot", True, True, _raw_bytes(mode, rate))
 
 
 def exp4(mode: str) -> Entry:
@@ -359,16 +436,40 @@ def exp4(mode: str) -> Entry:
                  _raw_bytes(mode, 10.0, phases=4))
 
 
-ANALYSIS = {1: "exp1_analysis.py", 2: "exp2_analysis.py", 3: "exp3_analysis.py", 4: "exp4_speckle_analysis.py"}
+ANALYSIS = {1: "exp1_analysis.py", 4: "exp4_speckle_analysis.py"}   # experiments 2 and 3: none yet
+LEGACY_ANALYSIS = "legacy_closed_loop_analysis.py"
+LEGACY_PIVOT_ANALYSIS = "legacy_pivot_analysis.py"
 
 
 def analyze(n: int, *what: str) -> Entry:
     """Analysis of experiment n: what = "today", a "ddMonyy" day, or explicit run files."""
+    if n not in ANALYSIS:
+        raise SystemExit(f"analyze({n}): there is no analysis for experiment {n}"
+                         + {2: " (breathing motion) yet; the legacy closed-loop analysis does not read its files",
+                            3: " (cone pivot) yet; the legacy pivot analysis does not read its files"}.get(n, ""))
     what = what or ("today",)
     files = [w for w in what if w.endswith(".h5")]
     day = next((w for w in what if not w.endswith(".h5")), None)
     return Entry(f"analysis exp{n} {' '.join(what)}", ANALYSIS[n], files, f"exp{n}",
                  files_from=None if files else f"exp{n}:{_today() if day == 'today' else day}")
+
+
+def analyze_legacy_closed_loop(*what: str) -> Entry:
+    """Analysis of legacy closed-loop runs (<SAVE_ROOT>/legacy_loop/<day>/): "today", a "ddMonyy" day, or files."""
+    what = what or ("today",)
+    files = [w for w in what if w.endswith(".h5")]
+    day = next((w for w in what if not w.endswith(".h5")), None)
+    return Entry(f"analysis legacy closed loop {' '.join(what)}", LEGACY_ANALYSIS, files, "legacy_loop",
+                 files_from=None if files else f"legacy_loop:{_today() if day == 'today' else day}")
+
+
+def analyze_legacy_pivot(*what: str) -> Entry:
+    """Analysis of legacy pivot runs (<SAVE_ROOT>/legacy_pivot/<day>/): "today", a "ddMonyy" day, or files."""
+    what = what or ("today",)
+    files = [w for w in what if w.endswith(".h5")]
+    day = next((w for w in what if not w.endswith(".h5")), None)
+    return Entry(f"analysis legacy pivot {' '.join(what)}", LEGACY_PIVOT_ANALYSIS, files, "legacy_pivot",
+                 files_from=None if files else f"legacy_pivot:{_today() if day == 'today' else day}")
 
 
 def live_view(*args: str) -> Entry:
@@ -472,10 +573,10 @@ def command(e: Entry, root: str) -> list:
         return [PY, os.path.join(HERE, e.script), *e.args, *dev]
     if e.script == "view_data.py":
         path = e.args[0]
-        if path in ("exp1", "exp2", "exp3", "exp4", "checkout"):   # today's folder on the drive
+        if path in ("exp1", "exp2", "exp3", "exp4", "legacy_loop", "legacy_pivot", "checkout"):   # today's folder on the drive
             path = os.path.join(root, path, _today())
         return [PY, os.path.join(HERE, e.script), path]
-    if e.script in ANALYSIS.values() or e.optional_script:
+    if e.script in ANALYSIS.values() or e.script in (LEGACY_ANALYSIS, LEGACY_PIVOT_ANALYSIS) or e.optional_script:
         files = list(e.args)
         if e.files_from:
             folder, day = e.files_from.split(":")
@@ -483,10 +584,10 @@ def command(e: Entry, root: str) -> list:
             if not files:
                 raise SystemExit(f"{e.label}: no run files in {os.path.join(root, folder, day)}")
         return [PY, os.path.join(HERE, e.script), *files]
-    # acquisitions
+    # acquisitions (an arm-only entry, e.array False, never gets --array or --power-supply)
     if not dry_arm:
         dev += ["--robot-host", ROBOT_HOST]
-    if not dry_array:
+    if e.array and not dry_array:
         dev += ["--array"]
         if USE_POWER_SUPPLY:
             dev += ["--power-supply", "--ps-voltage", f"{PS_VOLTAGE:g}", "--ps-current", f"{PS_CURRENT:g}"]

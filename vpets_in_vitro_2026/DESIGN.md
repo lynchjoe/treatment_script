@@ -7,7 +7,8 @@ first version.**
 anything earlier that disagrees.**
 
 Interface reference for the people writing the four experiment scripts (exp1 motion regimes,
-exp2 closed loop, exp3 pivot, exp4 speckle comparison) on top of this layer. Nothing here
+exp2 breathing motion, exp3 cone pivot, exp4 speckle comparison; the former exp2 closed loop is
+`legacy_closed_loop.py`, see section 20, and the former exp3 pivot is `legacy_pivot.py`, section 21) on top of this layer. Nothing here
 has run on hardware; section 7 lists what that means call by call.
 
 ```
@@ -625,9 +626,9 @@ Differences between the pig code and this layer (all deliberate unless noted):
   `RUNS()` (every action on one commented line: calibration, each hw_checkout step, every
   exp1-4 regime/condition x mode x rate, the analyses, `live_view()` / `view_data()` placeholders).
   Uncomment, run. `--print-settings` lists every setting and the module that consumes it.
-  exp3 match lines carry `match_mm=` (one lever arm per line, passed as `--match-mm`), since real
+  legacy_pivot (former exp3) match lines carry `match_mm=` (one lever arm per line, passed as `--match-mm`), since real
   devices allow one unit per invocation; omitting it, giving it on another condition, or giving a distance not in
-  `EXP3_MATCH_DISTANCES_M`, is refused.
+  `LEGACY_PIVOT_MATCH_DISTANCES_M`, is refused.
 - **Dispatch:** for each entry the master prints the command, output folder, planned raw size
   (refuses if free space < 1.2 x planned + 5 GB) and, for exp1, the script's own `--plan`; asks
   `go` / `s` / `q`; runs the entry as its own process with the terminal passed through (the
@@ -769,3 +770,93 @@ recorded right after a move can contain them.
   phases and experiments keep 0. The wait is a full `settle_s` from the moment it starts, whatever
   came before (the approach home, the test phase's return, or nothing); time spent at the
   operator's "go" prompt only adds to it. It adds wall time, not pulses.
+
+
+## 20. Experiment 2: breathing motion "resp" (added 2026-11-15 in exp1, moved to its own experiment the same day)
+
+Experiment 2 is now `exp2_respiration.py` (EXPERIMENT "exp2", files `exp2_resp-r<n>-<hash>_<mode>_<rate>hz_<time>.h5` in `<SAVE_ROOT>/exp2/<day>/`, `params.exp2`, settings `EXP2_RESP_*`, `EXP2_RAW_NO_SPECKLE`, `EXP2_REF_STILL_S`, `EXP2_DRIFT_STILL_S`, `EXP2_STILL_SETTLE_S`, `EXP2_ARMONLY_TAIL_S`); exp1 no longer has a `resp` regime. The former experiment 2 (closed loop, never run on hardware) is kept as `legacy_closed_loop.py` / `legacy_closed_loop_analysis.py` (EXPERIMENT and params key "legacy_loop", master folder `legacy_loop`, settings `LEGACY_LOOP_*`); `analyze(2)` refuses, `analyze_legacy_closed_loop(...)` runs the old analysis.
+
+`exp2_respiration.resp_trajectory`. Per array axis i, d_i(phi) = s_i r_i [cos(lag_i) - cos(phi - lag_i)],
+r_i = `RESP_EXTENT_M`[i] / 2, s_i = `RESP_SIGN`[i] (+-1), lag_i = `RESP_LAG_RAD`[i] (y is the reference,
+lag 0; the default 30 deg on z is a PLACEHOLDER). Each axis spans exactly its p-p extent, d(0) = 0 (home =
+end-exhale), phi = pi is end-inhale, and a lagged axis passes home on the far side by r_i (1 - cos lag_i)
+(z: 0.33 mm away from the array at the defaults; the toward-array reach is 4.665 mm, not 5). Same-frequency
+sinusoids, so the path is a planar ellipse p = A (1 - cos phi) + B sin phi with A_i = s_i r_i cos lag_i,
+B_i = -s_i r_i sin lag_i. `geometry.tilted_ellipse` cannot express it (it orthogonalises the sin term
+against the cos term), so `geometry.ellipse_loop` (beside it) takes A and B with the same timing: dwell
+`RESP_DWELL_FRAC x RESP_PERIOD_S` at home, then per breath phi = pi (1 - cos(pi s)) (rest at both ends),
+then the dwell; `RESP_CYCLES` breaths. Defaults (4, 15, 5) mm, (+1, +1, -1), (0, 0, 30 deg), 4 s, 0.4, 5:
+21.6 s, peak speed 29.5 mm/s, peak acceleration 0.136 m/s^2 (finite differences at 125 Hz, the quantities
+`validate_trajectory` checks), loop width 2.41 mm. Phases (`build_phases`) as an exp1 staircase with a still reference:
+`REF_STILL_S` still reference with the `STILL_SETTLE_S` settle, test, and in live mode the drift phase; `params.exp2.ref_motion`
+= "still". Raw: one board segment like every raw phase (`check_plan`).
+
+Breath-to-breath variation (`RESP_AMP_SCALE_RANGE`, `RESP_PERIOD_SCALE_RANGE`, default (1, 1); `RESP_VAR_SEED`, default 1): breath k is the nominal breath with every displacement times a_k and its whole period (motion and dwell) times q_k, both uniform draws from one `default_rng(seed)`, all amplitudes first, then all periods (`resp_breath_scales`); the lead-in dwell stays nominal, (1, 1) gives the unvaried samples exactly, peaks / ranges / duration and the raw sizing are of the realised path, and `trajectory_meta.breaths` / `params.exp2.resp_breaths` hold the per-breath table (scales, period, start, end-inhale, dwell start, end, sample indices).
+
+Run file: motion id `resp-r<n>-<hash>`. `phases/test` trajectory_meta kind `resp`: `extent_m`, `sign`,
+`lag_rad`, `period_s`, `dwell_frac`, `cycles`, `A_m`, `B_m`, `center_m` (= A), `semi_major_m` /
+`semi_minor_m` (semi-axis vectors from the SVD of [-A B]), `plane_normal` ((-A) x B normalised; None when
+the loop is a line), `loop_width_m` (2 |semi_minor|: the largest inhale/exhale separation normal to the
+major axis), `range_min_m` / `range_max_m` (sampled per-axis extremes), `end_inhale_m`, `end_inhale_s`,
+`peak_speed_m_s`, `peak_accel_m_s2`, `move_s`, `dwell_s`, `cycle_s`, `duration_s`, and `segments`:
+"lead_in" (first dwell), "c<NN>_inhale" (phi 0 -> pi), "c<NN>_exhale", "c<NN>_dwell", each with `kind`,
+`cycle`, inclusive `i0` / `i1`, `t0_s` / `t1_s`; a dwell's t0_s / t1_s are where the dwell at home starts
+and ends. `params.exp2` repeats these as `resp_*` (and `resp` = True).
+
+Raw rate. Nothing in this layer limits raw mode to 50 / 10 Hz: `config.RAW_PRFS_HZ` is the protocol list
+(`RAW_FAST_HZ`, "lower it if the hardware cannot keep up"), and the scripts only print a note for another
+rate. The checks that do bound a rate are the iteration timing (`array_io.iteration_layout`: 2.2 ms with
+the speckle events, 0.22 ms without) and the board fill per segment (`array_io.board_max_iterations`).
+Interrogation only, one segment holds 40 097 iterations (401 s at 100 Hz); with the 10 speckle events,
+4 009 (40 s at 100 Hz). Whether the bench sustains raw 100 Hz was not checked here. `EXP2_RAW_NO_SPECKLE` (master, default
+False; module `RAW_NO_SPECKLE`) makes the master pass `--no-speckle` to exp2 raw entries and the script
+treat it as given.
+
+Arm-only mode (`--mode armonly`, master `exp2("armonly")`, for filming with an external imager): one phase
+"test" in `config.MODE_ARM_ONLY` ("armonly", not in `config.MODES`): `STILL_SETTLE_S` still at home (phase
+settle), the breaths, then `ARMONLY_TAIL_S` streamed hold at home (`trajectory_meta.armonly_tail_s`,
+`breaths_duration_s`). `session.run` uses `session.NullSource` (connects to nothing; `prepare` /
+`run_segment` raise) and refuses the run if the real array or the supply is requested; the plan has
+n_seg = 0, so no array program exists and no HV prompt is asked; the master never emits `--array` or
+`--power-supply` for an entry with `array=False`, and the script refuses those flags. The file has the arm
+log, the trajectory and its metadata, calibration and settings; `wfs/` and `segments/` are empty groups,
+no `live/`, `array_info` = {"arm_only": true, "note": ...}, `devices.array` = "none (arm only)", `timing` =
+{"arm_only": true}, phase attr `mode` = "armonly", `params.exp2.prf_hz` = null. Named
+`exp2_resp-r<n>-<hash>_armonly_<time>.h5`; the motion id includes the tail, so it never pairs with a live or
+raw run.
+
+## 21. Experiment 3: cone pivot about the fiducial (added 2026-11-15)
+
+`exp3_cone_pivot.py` (EXPERIMENT "exp3", motion id `cone-r<n>-<hash>`, files
+`exp3_cone-r<n>-<hash>_<mode>_<rate>hz_<time>.h5` / `..._armonly_<time>.h5` in `<SAVE_ROOT>/exp3/<day>/`,
+`params.exp3`), structured as `exp2_respiration.py`: modes live / raw / armonly, `EXP3_RAW_NO_SPECKLE`,
+`EXP3_REF_STILL_S`, `EXP3_DRIFT_STILL_S`, `EXP3_STILL_SETTLE_S`, `EXP3_ARMONLY_TAIL_S`; same phases.
+
+Trajectory `geometry.cone_pivot(axis, half_angle, period, revs, ramp, direction)`. Frame
+(`geometry.cone_frame`): a = unit cone axis (`CONE_AXIS_A`, any non-zero A-frame vector, normalised; the
+registry asks for |a| = 1 within 1e-6; default A y), e1 = A z orthogonalised against a (A x if a is
+along A z), e2 = a x e1. Lean direction l(phi) = cos(phi) e1 + sin(phi) e2, tilt axis u = a x l,
+R = rotation by theta about u through the phantom point (p = 0), so R a = cos(theta) a + sin(theta) l:
+pure swing, rotvec . a = 0 (no twist). For the default a = A y: phi = 0 leans toward A z (away from the
+array), phi = +90 deg toward A x. phi = direction 2 pi i / n_rev from the first motion sample (constant
+rate throughout); theta = half_angle (s - sin(2 pi s) / (2 pi)) on the ramp out, the half-angle for revs
+revolutions, the mirror on the ramp in, so theta' and theta'' vanish at the ramp ends (angular velocity
+and acceleration continuous). One repeated home sample at each end. Segments `ramp_out`, `rev_01` ..
+`rev_NN`, `ramp_in` (i0 / i1 inclusive, t0_s / t1_s). Per-sample commanded tilt and azimuth:
+`geometry.cone_angles(trajectory_meta, n)` (exact, phi unwrapped), or tilt = |rotvec|, lean = rotvec x a.
+`trajectory_meta` also carries e1, e2, azimuth_rate_rad_s, n_ramp, n_rev, i_motion0 / i_motion1 and the
+finite-difference peaks `peak_ang_speed_rad_s`, `peak_ang_accel_rad_s2`; `params.exp3` repeats them as
+`cone_*`.
+
+Defaults (1 deg, A y, 20 s, 3 revs, 5 s ramp): 70.016 s, peak angular speed 0.0076 rad/s (0.43 deg/s),
+peak angular acceleration (second difference of rotvec, as validated) 0.0064 rad/s^2. Bench calibration
+(`calibration_15Nov26_phantom_33mms.json`, offset (-88.9, 0, -140.7) mm, phantom 175 x 190 x 60 mm,
+clearance 50 mm): TCP excursion 2.90 mm (limit 30 mm), nearest-corner approach toward the array 1.65 mm
+(limit 25 mm = min(max |z| 25 mm, clearance - 5 mm)), so about 48.3 mm of the 50 mm gap remains. The
+validation's angular-acceleration metric (second difference of rotvec) includes the rotvec's rotation
+about the cone axis, theta phi'^2: a short period at a large half-angle raises it quickly.
+
+The former experiment 3 (`exp3_pivot_about_focus.py` / `exp3_analysis.py`, never run on the phantom) is
+`legacy_pivot.py` / `legacy_pivot_analysis.py`: EXPERIMENT, params key and master folder "legacy_pivot",
+output files `legacy_pivot_summary.json` etc., settings `LEGACY_PIVOT_*`, master `legacy_pivot(...)` and
+`analyze_legacy_pivot(...)`; `analyze(3)` refuses.

@@ -21,7 +21,7 @@ def _all_lines():
     """Every RUNS line of run_vpets.py, uncommented and evaluated."""
     src = open(os.path.join(HERE, "run_vpets.py")).read()
     block = src[src.index("def RUNS():"):src.index("# dispatcher")]
-    return [eval(m, vars(RV)) for m in re.findall(r"^\s*# ((?:calibrate|checkout|exp[1-4]|analyze|live_view|view_data)\(.*\)),", block, re.M)]
+    return [eval(m, vars(RV)) for m in re.findall(r"^\s*# ((?:calibrate|checkout|exp[1-4]|analyze|analyze_legacy_closed_loop|legacy_closed_loop|analyze_legacy_pivot|legacy_pivot|live_view|view_data)\(.*\)),", block, re.M)]
 
 
 def test_master_defaults_equal_module_defaults():
@@ -48,12 +48,12 @@ def test_every_line_parses_and_no_hardware_flag_when_dry(tmp_path, monkeypatch):
             assert flag not in cmd, (e.label, cmd)
 
 
-def test_exp3_match_entry_is_one_unit(tmp_path, monkeypatch):
-    import exp3_pivot_about_focus as E3
+def test_legacy_pivot_match_entry_is_one_unit(tmp_path, monkeypatch):
+    import legacy_pivot as E3
     for name in ("REAL_ARM", "REAL_ARRAY", "USE_POWER_SUPPLY"):
         monkeypatch.setattr(RV, name, False)
-    e = RV.exp3("match_x", "live", 10, match_mm=20)
-    assert e.label == "exp3 match_x 20 mm live 10 Hz"
+    e = RV.legacy_pivot("match_x", "live", 10, match_mm=20)
+    assert e.label == "legacy pivot match_x 20 mm live 10 Hz"
     cmd = RV.command(e, str(tmp_path))
     assert cmd[cmd.index("--match-mm") + 1] == "20" and cmd.count("--match-mm") == 1
     seen = {}
@@ -73,19 +73,19 @@ def test_exp3_match_entry_is_one_unit(tmp_path, monkeypatch):
     assert [u[0] for u in seen["units"]] == ["match_x_20mm"] and seen["prf"] == [10.0]
 
 
-def test_exp3_match_mm_required_only_for_match():
-    with pytest.raises(SystemExit, match=r'exp3\("match_y", "raw", 50\).*10, 20, 40 mm'):
-        RV.exp3("match_y", "raw", 50)
+def test_legacy_pivot_match_mm_required_only_for_match():
+    with pytest.raises(SystemExit, match=r'legacy_pivot\("match_y", "raw", 50\).*10, 20, 40 mm'):
+        RV.legacy_pivot("match_y", "raw", 50)
     with pytest.raises(SystemExit, match="match_\\* conditions only"):
-        RV.exp3("pivot_x", "live", 100, match_mm=20)
-    assert "--match-mm" not in RV.exp3("pivot_x", "live", 100).args
+        RV.legacy_pivot("pivot_x", "live", 100, match_mm=20)
+    assert "--match-mm" not in RV.legacy_pivot("pivot_x", "live", 100).args
 
 
-def test_exp3_match_mm_must_be_a_listed_distance():
-    with pytest.raises(SystemExit, match=r"15 mm is not in EXP3_MATCH_DISTANCES_M \(10, 20, 40 mm\)"):
-        RV.exp3("match_x", "live", 10, match_mm=15)
+def test_legacy_pivot_match_mm_must_be_a_listed_distance():
+    with pytest.raises(SystemExit, match=r"15 mm is not in LEGACY_PIVOT_MATCH_DISTANCES_M \(10, 20, 40 mm\)"):
+        RV.legacy_pivot("match_x", "live", 10, match_mm=15)
     for mm in (10, 20, 40):
-        assert RV.exp3("match_x", "live", 10, match_mm=mm).args[-2:] == ["--match-mm", f"{mm}"]
+        assert RV.legacy_pivot("match_x", "live", 10, match_mm=mm).args[-2:] == ["--match-mm", f"{mm}"]
 
 
 def test_calibrate_command_passes_axes_base(tmp_path, monkeypatch):

@@ -1,4 +1,4 @@
-"""exp2: closed respiration-like loop, multi-configuration classification.
+"""Legacy closed loop (formerly experiment 2; never run on hardware, superseded by exp2_respiration.py): closed respiration-like loop, multi-configuration classification.
 
 The phantom point follows a tilted elliptical hysteresis loop (common/geometry.py
 tilted_ellipse: dwell at end-exhale = home, then inhale and exhale on different branches)
@@ -11,7 +11,7 @@ Two acquisition modes (DESIGN.md section 10), run along the identical commanded 
   segment means a transfer gap of minutes), checked with session.plan before anything runs.
 - live: interrogation pulse only; the boards hold one reference (medoid of the reference
   phase) and return its norm per pulse: the single-reference dwell result at the real rate.
-References for the raw analysis are chosen offline (exp2_analysis.py).
+References for the raw analysis are chosen offline (legacy_closed_loop_analysis.py).
 
 Dry run by default (fake arm, synthetic array): ``--calibration`` is required and the
 hardware paths need the shared layer's explicit flags (common/session.py add_device_args).
@@ -23,7 +23,7 @@ import numpy as np
 
 from common import array_io, config as C, events, geometry as G, runfile, session
 
-EXPERIMENT       = "exp2"
+EXPERIMENT       = "legacy_loop"                      # file prefix, params key and master folder
 MOTION_NAME      = "loop"                             # label; runfile.motion_id appends a hash of the commanded paths
 
 LOOP_PERIOD_S    = C.ELLIPSE_PERIOD_S                 # s, 4 s respiration-like cycle
@@ -39,7 +39,7 @@ TEST_CYCLES      = 18                                 # cycles in the test phase
 
 RECORD_SPECKLE   = None                               # raw mode: None -> common/events.py RECORD_SPECKLE_EVENTS
 from common import settings as _settings  # noqa: E402  (run_vpets.py overrides)
-_settings.apply(globals(), "exp2_closed_loop")
+_settings.apply(globals(), "legacy_closed_loop")
 
 
 
@@ -121,13 +121,13 @@ def check_segments(phases: list[session.PhaseSpec], n_ch: int) -> dict:
 
 
 def params(prf_hz: float, mode: str, ref_cycles: int, test_cycles: int, motion: str = "") -> dict:
-    """Loop parameters stored in the run file (exp2_analysis.py reads ``params["exp2"]``).
+    """Loop parameters stored in the run file (legacy_closed_loop_analysis.py reads ``params[EXPERIMENT]``).
 
     :returns: JSON-able dict
     :rtype: dict
     """
     u1, u2 = loop_axes()
-    return {"exp2": {"prf_hz": prf_hz, "mode": mode, "motion_id": motion, "period_s": LOOP_PERIOD_S,
+    return {EXPERIMENT: {"prf_hz": prf_hz, "mode": mode, "motion_id": motion, "period_s": LOOP_PERIOD_S,
                      "dwell_frac": LOOP_DWELL_FRAC, "a_m": LOOP_A_M, "b_m": LOOP_B_M, "u1": u1.tolist(),
                      "u2": u2.tolist(), "plane_e1": list(LOOP_PLANE_E1), "plane_e2": list(LOOP_PLANE_E2),
                      "tilt_rad": float(LOOP_TILT_RAD), "ref_cycles": ref_cycles, "test_cycles": test_cycles}}
@@ -160,7 +160,7 @@ def main(argv: list[str] | None = None) -> list[str]:
         motion = runfile.motion_id(MOTION_NAME, [ph.trajectory for ph in phases])
         out = args.out
         if out:
-            # keep the paired tag in the name so exp2_analysis.py can pair live and raw runs
+            # keep the paired tag in the name so legacy_closed_loop_analysis.py can pair live and raw runs
             out = out.removesuffix(".h5") + f"_{runfile.paired_tag(motion, args.mode, prf)}.h5"
         out = out or runfile.paired_run_path(EXPERIMENT, motion, args.mode, prf)
         path = session.run(EXPERIMENT, phases, dev, args.calibration, out,

@@ -211,9 +211,11 @@ class PhaseSpec:
     @property
     def kind(self) -> str:
         """:returns: program kind for the array source: "raw" (raw mode, and every ROLE_DRIFT
-            phase), "live_ref" or "live_test"
+            phase), "live_ref", "live_test", or "none" (C.MODE_ARM_ONLY: no array program)
         :rtype: str
         """
+        if self.mode == C.MODE_ARM_ONLY:
+            return "none"
         if self.mode == C.MODE_RAW or self.role == C.ROLE_DRIFT:
             return "raw"
         return "live_ref" if self.role == "reference" else "live_test"
@@ -405,8 +407,11 @@ def plan(phases: list[PhaseSpec], n_ch: int, streamed: bool = True) -> dict:
     """
     out = {}
     for ph in phases:
-        n_iter = max(1, int(ph.acq_duration_s * ph.prf_hz))
         kind = ph.kind
+        if kind == "none":
+            out[ph.name] = {"n_iter": 0, "n_per": 0, "n_seg": 0, "program": "", "kind": kind, "mode": ph.mode}
+            continue
+        n_iter = max(1, int(ph.acq_duration_s * ph.prf_hz))
         if kind == "raw":
             n_per, n_seg = array_io.segment_plan(ph.events, n_iter, n_ch, host_limit=not streamed)
         elif kind == "live_ref":
@@ -426,7 +431,14 @@ def _check_phases(phases: list[PhaseSpec]) -> None:
     if len(set(names)) != len(names):
         raise ValueError("phase names must be unique")
     loaded = None                                  # the live reference currently held on the boards
+    arm_only = [ph.mode == C.MODE_ARM_ONLY for ph in phases]
+    if any(arm_only) and not all(arm_only):
+        raise ValueError("arm-only phases cannot be mixed with array phases in one run")
     for ph in phases:
+        if ph.mode == C.MODE_ARM_ONLY:
+            if ph.events or ph.reference_phase or ph.move_plan is not None:
+                raise ValueError(f"arm-only phase {ph.name}: no events, no reference phase, streamed motion only")
+            continue
         if ph.mode not in C.MODES:
             raise ValueError(f"phase {ph.name}: mode {ph.mode!r} not in {C.MODES}")
         if ph.mode == C.MODE_LIVE:
@@ -541,6 +553,9 @@ def run(experiment: str, phases: list[PhaseSpec], devices: Devices, calibration_
                                                "(session_calibration.py); refused for a real arm")
     if devices.use_power_supply and not devices.real_array:
         raise ValueError("power supply without the real array")
+    arm_only = bool(phases) and all(ph.mode == C.MODE_ARM_ONLY for ph in phases)
+    if arm_only and (devices.real_array or devices.use_power_supply):
+        raise ValueError("arm-only run with the array or the power supply requested; refused (no array is used)")
     frames, env = calibration.frames(cal), calibration.envelope(cal)
     limits = arm_io.default_limits()
     _check_phases(phases)
@@ -555,7 +570,8 @@ def run(experiment: str, phases: list[PhaseSpec], devices: Devices, calibration_
         tcps[ph.name] = frames.tcp_from_array(ph.trajectory.p, ph.trajectory.R)
         for e in ph.events:
             e.validate()
-        array_io.iteration_layout(ph.events, ph.prf_hz)
+        if not arm_only:
+            array_io.iteration_layout(ph.events, ph.prf_hz)
 
     dead = calibration.tx_dead(cal)
     if devices.real_array:
@@ -564,7 +580,10 @@ def run(experiment: str, phases: list[PhaseSpec], devices: Devices, calibration_
         channels = array_io.load_channel_map(max_channels=devices.n_channels, subset=devices.channel_set,
                                              elements=devices.elements, tx_dead=dead)
     plans = plan(phases, len(channels))
-    timing = devices.timing()
+    timing = {"arm_only": True} if arm_only else devices.timing()
+    dev_desc = devices.describe()
+    if arm_only:
+        dev_desc.update(array="none (arm only)", power_supply=False, n_channels=None)
     out_path = _prepare_out(out_path or runfile.new_run_path(experiment))
     if real_arm:
         calibration.confirm_for_invocation(cal, confirm)            # typed, every invocation, before any device
@@ -573,9 +592,11 @@ def run(experiment: str, phases: list[PhaseSpec], devices: Devices, calibration_
     writer = runfile.RunWriter(out_path, experiment=experiment, params={
         "phases": {ph.name: {"role": ph.role, "prf_hz": ph.prf_hz, **plans[ph.name]} for ph in phases},
         **(params or {}), "settings": settings.active()}, calibration=cal, channels=channels,
-        devices=devices.describe())
+        devices=dev_desc)
     writer.set_json_attr("timing", timing)
-    if devices.real_array:
+    if arm_only:
+        source = NullSource()
+    elif devices.real_array:
         os.environ.setdefault("HISTO_SKIP_DONE_DIALOG", "1")  # else the script never exits (sukesChip CLAUDE.md 3)
         source = array_io.TransducerSource(channels, devices.use_power_supply, devices.ps_voltage, devices.ps_current)
     else:
@@ -590,7 +611,8 @@ def run(experiment: str, phases: list[PhaseSpec], devices: Devices, calibration_
         guard = SigintGuard().install()
         for ph in phases:
             pl = plans[ph.name]
-            source.prepare(pl["program"], ph.events, ph.prf_hz, pl["n_per"], kind=pl["kind"])
+            if pl["kind"] != "none":
+                source.prepare(pl["program"], ph.events, ph.prf_hz, pl["n_per"], kind=pl["kind"])
         with arm_io.open_arm(devices.arm_host, fake_kwargs=devices.fake_arm) as arm:
             guard.on_hard_exit = lambda: (source.hv_off(), arm.stop())
             try:
@@ -598,10 +620,11 @@ def run(experiment: str, phases: list[PhaseSpec], devices: Devices, calibration_
                 setpoints = arm_io.SetpointBox()
                 plog = arm_io.PoseLogger(arm, setpoints).start()
                 fence = RuntimeFence(frames, env)
-                if not devices.real_array:
+                if not devices.real_array and not arm_only:
                     source.pose_at = pose_provider(plog, frames)
-                source.ref_chooser = reference_chooser(devices.live_ref_rule, plog, frames, source,
-                                                       timing["start_latency_s"])
+                if not arm_only:
+                    source.ref_chooser = reference_chooser(devices.live_ref_rule, plog, frames, source,
+                                                           timing["start_latency_s"])
                 writer.set_json_attr("array_info", {**array_info, "preflight": pre})
                 stream_kw = dict(arm=arm, fence=fence, plog=plog, setpoints=setpoints, limits=limits)
                 move_kw = dict(frames=frames, env=env, fence=fence, plog=plog, limits=limits)
@@ -709,6 +732,34 @@ def run(experiment: str, phases: list[PhaseSpec], devices: Devices, calibration_
     if interrupted:
         raise RunAborted(out_path, reason)
     return out_path
+
+
+class NullSource:
+    """Stand-in for the array in an arm-only run (C.MODE_ARM_ONLY): connects to nothing, fires
+    nothing, has no supply. Its phases have n_seg = 0, so run_segment is never called; the run
+    file gets empty wfs/segments groups and array_info {"arm_only": True}."""
+    loop_stalls = None
+
+    def connect(self) -> dict:
+        return {"arm_only": True, "note": "no array connected: this file holds no waveforms and no board norms"}
+
+    def prepare(self, *a, **k) -> None:
+        raise RuntimeError("NullSource: an arm-only run has no array program")
+
+    def run_segment(self, *a, **k):
+        raise RuntimeError("NullSource: an arm-only run has no array program")
+
+    def hv_on(self) -> None:
+        pass
+
+    def hv_off(self) -> None:
+        pass
+
+    def abort(self) -> None:
+        pass
+
+    def close(self, kill: bool = False) -> None:
+        pass
 
 
 def _settle_still(settle_s: float, plog: arm_io.PoseLogger) -> dict:

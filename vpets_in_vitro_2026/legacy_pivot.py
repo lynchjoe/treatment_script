@@ -1,4 +1,4 @@
-"""exp3: pivot about the focus. Re-orient the phantom about the point placed at the array
+"""Legacy pivot (formerly experiment 3; never run on the phantom, superseded by exp3_cone_pivot.py): pivot about the focus. Re-orient the phantom about the point placed at the array
 focus, so material at the focus does not translate while material at distance r from it
 moves r * theta.
 
@@ -31,7 +31,7 @@ one rate):
   segment means minutes of transfer gap mid-motion): the script refuses otherwise
   (``--allow-segments`` overrides).
 
-Nothing is scored here (exp3_analysis.py reads the run files). Dry run by default (fake arm,
+Nothing is scored here (legacy_pivot_analysis.py reads the run files). Dry run by default (fake arm,
 synthetic array); ``--calibration`` is required and the hardware paths need the shared
 layer's explicit flags (common/session.py add_device_args).
 """
@@ -43,7 +43,7 @@ import numpy as np
 
 from common import arm_io, array_io, calibration, config as C, events, geometry as G, runfile, session
 
-EXPERIMENT         = "exp3"                                   # run-file prefix (runfile.paired_run_path)
+EXPERIMENT         = "legacy_pivot"                           # run-file prefix, params key and master folder
 MODE               = C.MODE_LIVE                              # default acquisition mode; rates from events.rates(mode)
 CONDITIONS         = ("pivot_x", "pivot_y", "stair_x", "stair_y", "match_x", "match_y",
                       "misset_x", "misset_y")                 # run in this order; pivot_z is the optional control
@@ -70,7 +70,7 @@ MISSET_OFFSET_AXIS = (0.0, 0.0, 1.0)                          # A frame; must no
 
 RECORD_SPECKLE     = None                                     # None: common/events.py RECORD_SPECKLE_EVENTS
 from common import settings as _settings  # noqa: E402  (run_vpets.py overrides)
-_settings.apply(globals(), "exp3_pivot_about_focus")
+_settings.apply(globals(), "legacy_pivot")
 
 
 
@@ -244,7 +244,7 @@ def staircase(axis, angles_rad=STAIR_ANGLES_RAD, mode: str = STAIR_MODE, repeats
 def build_condition(name: str, repeats: int, angle_rad: float = RAMP_ANGLE_RAD, w_max: float = RAMP_SPEED_RAD_S,
                     hold_s: float = RAMP_HOLD_S, match_m=MATCH_DISTANCES_M, misset_m: float = MISSET_OFFSET_M,
                     stair_rad=STAIR_ANGLES_RAD) -> G.Trajectory:
-    """Trajectory of one condition, its parameters in ``meta`` (read by exp3_analysis.py).
+    """Trajectory of one condition, its parameters in ``meta`` (read by legacy_pivot_analysis.py).
 
     :param name: "<pivot|stair|match|misset>_<x|y|z>"
     :type name: str
@@ -269,7 +269,7 @@ def build_condition(name: str, repeats: int, angle_rad: float = RAMP_ANGLE_RAD, 
     if ax not in AXES:
         raise ValueError(f"condition {name!r}: axis must be one of {list(AXES)}")
     axis = np.asarray(AXES[ax])
-    meta = {"kind": "exp3", "condition": name, "type": kind, "axis": axis.tolist(), "angle_rad": float(angle_rad),
+    meta = {"kind": "legacy_pivot", "condition": name, "type": kind, "axis": axis.tolist(), "angle_rad": float(angle_rad),
             "w_max_rad_s": float(w_max), "accel_rad_s2": float(RAMP_ACCEL_RAD_S2), "hold_s": float(hold_s),
             "repeats": int(repeats), "signs": list(RAMP_SIGNS), "center_m": [0.0, 0.0, 0.0]}
     if kind == "pivot":
@@ -470,7 +470,7 @@ def main(argv: list[str] | None = None) -> list[str]:
             stem, ext = os.path.splitext(out)
             out = f"{stem}_{u[0]}_{prf:g}hz{ext}"
         out = out or runfile.paired_run_path(EXPERIMENT, mid, args.mode, prf, base=args.save_dir)
-        params = {"exp3": {"mode": args.mode, "prf_hz": prf, "motion_id": mid, "unit": u[0], "condition": u[1],
+        params = {EXPERIMENT: {"mode": args.mode, "prf_hz": prf, "motion_id": mid, "unit": u[0], "condition": u[1],
                            "ref_repeats": args.ref_repeats, "test_repeats": args.repeats,
                            "ramp_angle_rad": kw["angle_rad"], "ramp_speed_rad_s": kw["w_max"],
                            "ramp_accel_rad_s2": RAMP_ACCEL_RAD_S2, "hold_s": args.hold_s,

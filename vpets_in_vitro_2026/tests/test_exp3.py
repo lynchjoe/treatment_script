@@ -1,231 +1,254 @@
-"""exp3 (pivot about the focus): trajectories, gate split, receive focusing, pivot fit, and a
-synthetic dry run through session -> run file -> exp3_analysis. Hardware-free."""
+"""Experiment 3 (cone pivot about the fiducial, exp3_cone_pivot.py): the trajectory, settings,
+envelope refusals, run-file metadata, fake-device live / raw-100-no-speckle / arm-only runs, and
+the master's command lines. Fake arm and synthetic array only; nothing on the external drive."""
 
+import datetime
 import json
 import os
 
 import numpy as np
 import pytest
 
-import exp3_analysis as X
-import exp3_pivot_about_focus as E
-from common import arm_io, array_io as A, config as C, geometry as G, vpets as V
-from common.synthetic import SyntheticModel
+import exp3_cone_pivot as M
+import run_vpets as RV
+from common import array_io, arm_io, config as C, events, geometry as G, runfile, session, settings as S
 
 
-def _full_aperture_event() -> A.EventSpec:
-    """E9-like event built here so the test does not depend on common/speckle_events.py."""
-    el = A.load_element_table()
-    ok = tuple(int(i) for i in np.flatnonzero(~el["bad_tx"]))
-    return A.EventSpec("full", (A.TxGroup(ok, 0.0, C.INTERROG_CT_S, None),), rx_start_s=150e-6, rx_duration_s=80e-6)
+class Stop(Exception):
+    pass
 
 
-# ---- trajectories ---------------------------------------------------------------------
-def test_pivot_keeps_phantom_point(frames, envelope):
-    tr = E.build_condition("pivot_x", repeats=1)
-    assert np.abs(tr.p).max() < 1e-12
-    th = G.R_to_rotvec(tr.R) @ np.array([1.0, 0, 0])
-    assert th.max() == pytest.approx(E.RAMP_ANGLE_RAD) and th.min() == pytest.approx(-E.RAMP_ANGLE_RAD)
-    G.validate_trajectory(tr, frames, envelope, arm_io.default_limits())
-    for c in ("pivot_y", "pivot_z", "stair_x", "match_y", "misset_y"):
-        G.validate_trajectory(E.build_condition(c, 1), frames, envelope, arm_io.default_limits())
+@pytest.fixture
+def fake_arms(monkeypatch):
+    made = []
+
+    class Recording(arm_io.FakeURArm):
+        def __init__(self, *a, **k):
+            super().__init__(*a, **k)
+            made.append(self)
+    monkeypatch.setattr(arm_io, "FakeURArm", Recording)
+    return made
 
 
-def test_match_has_rotation_time_course():
-    rot = E.build_condition("pivot_x", 1, match_m=(0.02,))
-    trn = E.build_condition("match_x", 1, match_m=(0.02,))
-    th = G.R_to_rotvec(rot.R) @ np.array([1.0, 0, 0])
-    assert len(rot) == len(trn)
-    u = np.asarray(trn.meta["direction"])
-    assert np.allclose(trn.p @ u, 0.02 * th, atol=1e-12)
-    # proximal on-axis material (z < 0) moves along u for positive rotation about x
-    q = np.array([0, 0, -0.02])
-    k = int(np.argmax(th))
-    dq = rot.R[k] @ q - q
-    assert np.allclose(dq, trn.p[k], atol=0.02 * (1 - np.cos(th[k])) + 1e-9)   # equal up to the 2nd-order axial term
-    assert dq @ u == pytest.approx(0.02 * np.sin(th[k]))
-    with pytest.raises(ValueError):
-        E.build_condition("match_z", 1)
+def _cal_with(tmp_path, fake_cal, **env) -> str:
+    cal = json.loads(json.dumps(fake_cal, default=float))
+    cal["envelope"].update(env)
+    p = tmp_path / "cal_env.json"
+    p.write_text(json.dumps(cal))
+    return str(p)
 
 
-def test_misset_moves_focus_by_known_amount():
-    tr = E.build_condition("misset_x", 1, misset_m=0.003)
-    c = np.asarray(tr.meta["center_m"])
-    assert np.allclose(tr.p, np.einsum("nij,j->ni", tr.R - np.eye(3), -c), atol=1e-12)
-    assert np.linalg.norm(tr.p, axis=1).max() == pytest.approx(0.003 * 2 * np.sin(E.RAMP_ANGLE_RAD / 2), rel=1e-6)
-    fit = X.effective_pivot(tr.p, tr.R)
-    assert np.allclose(fit["pivot_m"], c, atol=1e-9)
+# ---- trajectory ---------------------------------------------------------------------------------
+def test_cone_defaults_path(frames, envelope):
+    """Defaults: phantom point fixed, tilt reaches 1 deg, the azimuth advances CONE_REVS revolutions at the
+    half-angle (plus the ramps), rest at home at both ends, no twist about the cone axis, continuous angular
+    velocity, valid in the dry-run envelope."""
+    assert M.CONE_HALF_ANGLE_RAD == pytest.approx(np.deg2rad(1.0)) and M.CONE_AXIS_A == (0.0, 1.0, 0.0)
+    assert (M.CONE_PERIOD_S, M.CONE_REVS, M.CONE_RAMP_S, M.CONE_DIRECTION) == (20.0, 3, 5.0, 1)
+    tr = M.cone_trajectory()
+    m, rate = tr.meta, tr.rate_hz
+    a = np.array(m["axis"])
+    assert np.abs(tr.p).max() < 1e-15                                          # pivot about the phantom point
+    assert np.allclose(tr.R[[0, 1, -2, -1]], np.eye(3), atol=0)                # rest at home at both ends
+    tilt = G.rot_angle(tr.R)
+    assert tilt.max() == pytest.approx(M.CONE_HALF_ANGLE_RAD, rel=1e-9)
+    lean_tilt = np.arccos(np.clip(tr.R @ a @ a, -1, 1))                        # angle of R a from a
+    assert np.allclose(lean_tilt, tilt, atol=1e-7)                             # the whole rotation is lean
+    assert np.abs(tr.rotvec @ a).max() < 1e-15                                 # no twist about the cone axis
+    th, ph = G.cone_angles(m, len(tr))
+    assert np.allclose(th, tilt, atol=1e-12)
+    lean = np.cross(tr.rotvec, a)                                              # theta * lean direction
+    ok = th > 1e-6
+    az = np.arctan2(lean[ok] @ m["e2"], lean[ok] @ m["e1"])
+    assert np.abs(np.angle(np.exp(1j * (az - ph[ok])))).max() < 1e-9         # azimuth reconstructs exactly
+    seg = {g["label"]: g for g in m["segments"]}
+    assert [g["label"] for g in m["segments"]] == ["ramp_out", "rev_01", "rev_02", "rev_03", "ramp_in"]
+    for k in range(1, 4):
+        g = seg[f"rev_{k:02d}"]
+        assert ph[g["i1"]] - ph[g["i0"]] == pytest.approx(2 * np.pi) and np.allclose(th[g["i0"]:g["i1"] + 1],
+                                                                                        M.CONE_HALF_ANGLE_RAD)
+        assert g["t1_s"] - g["t0_s"] == pytest.approx(M.CONE_PERIOD_S)
+    assert seg["ramp_out"]["i0"] == 1 and seg["ramp_in"]["i1"] == len(tr) - 2
+    assert all(g1["i0"] == g0["i1"] for g0, g1 in zip(m["segments"], m["segments"][1:]))
+    assert tr.duration_s == pytest.approx(2 * M.CONE_RAMP_S + M.CONE_REVS * M.CONE_PERIOD_S + 2 / rate)
+    w = G.R_to_rotvec(np.swapaxes(tr.R[:-1], -1, -2) @ tr.R[1:]) * rate       # (n - 1, 3) body angular velocity
+    assert np.linalg.norm(np.diff(w, axis=0), axis=1).max() < 1e-4            # continuous: no step in velocity
+    rep = G.validate_trajectory(tr, frames, envelope, arm_io.default_limits())
+    assert rep["angular speed (rad/s)"] == pytest.approx(m["peak_ang_speed_rad_s"])
+    assert rep["angular acceleration (rad/s^2)"] == pytest.approx(m["peak_ang_accel_rad_s2"])
+    assert rep["|p| (m)"] < 1e-12 and rep["tcp_excursion_m"] > 0               # the tool point moves; the fiducial does not
+    rev = M.cone_trajectory(direction=-1, revs=1, axis=(0.0, 0.0, 1.0))
+    th2, ph2 = G.cone_angles(rev.meta, len(rev))
+    assert ph2[-1] < 0 and rev.meta["e1"] == [1.0, 0.0, 0.0]                    # axis along A z: azimuth from A x
 
 
-def test_staircase_levels():
-    lv = np.deg2rad([0.1, 0.5, 1.0])
-    for mode in ("from_home", "cumulative"):
-        tr = E.staircase((0, 1, 0), lv, mode=mode, hold_s=0.2)
-        a = G.rot_angle(tr.R)
-        for v in lv:
-            assert np.sum(np.abs(a - v) < 1e-9) >= 20     # held at each level
-        assert G.rot_angle(tr.R[-1]) < 1e-9 and np.abs(tr.p).max() < 1e-12
+def test_cone_bad_values_and_settings():
+    for kw in ({"half_angle_rad": 0.0}, {"revs": 0}, {"direction": 2}, {"ramp_s": 0.0}, {"period_s": 0.0},
+               {"axis": (0.0, 0.0, 0.0)}):
+        with pytest.raises(ValueError):
+            M.cone_trajectory(**kw)
+    assert S.convert("EXP3_CONE_AXIS_A", [0.0, 0.6, 0.8]) == (0.0, 0.6, 0.8)
+    assert S.convert("EXP3_CONE_DIRECTION", -1) == -1 and S.convert("EXP3_RAW_NO_SPECKLE", True) is True
+    cap = float(C.HARD_MAX_ROT_RAD)
+    for name, bad in (("EXP3_CONE_HALF_ANGLE_RAD", 0.0), ("EXP3_CONE_HALF_ANGLE_RAD", cap * 1.01),
+                      ("EXP3_CONE_AXIS_A", [0.0, 2.0, 0.0]), ("EXP3_CONE_AXIS_A", [0.0, 1.0]),
+                      ("EXP3_CONE_PERIOD_S", 0.0), ("EXP3_CONE_REVS", 0), ("EXP3_CONE_REVS", 1.5),
+                      ("EXP3_CONE_RAMP_S", 0.0), ("EXP3_CONE_DIRECTION", 0), ("EXP3_CONE_DIRECTION", 1.0),
+                      ("EXP3_STILL_SETTLE_S", -1.0), ("EXP3_ARMONLY_TAIL_S", -1.0), ("EXP3_RAW_NO_SPECKLE", 1)):
+        with pytest.raises(S.SettingsError):
+            S.convert(name, bad)
 
 
-# ---- synthetic model behaviour (not modified, only checked) ---------------------------
-def test_synthetic_rotation_leaves_pivot_material_still(model_small):
-    R = G.axis_angle_R((1, 0, 0), np.deg2rad(1.0))
-    x0, x1 = model_small.positions(np.zeros(3), np.eye(3)), model_small.positions(np.zeros(3), R)
-    disp, dist = np.linalg.norm(x1 - x0, axis=1), np.linalg.norm(model_small.q[:, 1:], axis=1)
-    assert np.allclose(disp, 2 * np.sin(np.deg2rad(0.5)) * dist, rtol=1e-9)   # |displacement| = 2 sin(a/2) r_perp
-    assert disp[dist < 0.002].max() < 4e-5 and disp[dist > 0.04].min() > 6e-4
+# ---- safety -------------------------------------------------------------------------------------
+def test_cone_envelope_refusals(tmp_path, fake_cal, frames, envelope, fake_arms, monkeypatch):
+    """A half-angle beyond the rotation bound, and a clearance too small for the phantom corners (a tilt
+    about a horizontal axis moves the top and bottom edges toward the array), are refused, in
+    validate_trajectory and in session.run before any device."""
+    lim = arm_io.default_limits()
+    big = M.cone_trajectory(half_angle_rad=envelope.max_rotation_rad * 1.1, period_s=60.0, ramp_s=10.0, revs=1)
+    with pytest.raises(G.EnvelopeError, match="rotation"):
+        G.validate_trajectory(big, frames, envelope, lim)
+    corners = [(sx * 0.0875, sy * 0.095, sz * 0.03) for sx in (-1, 1) for sy in (-1, 1) for sz in (-1, 1)]
+    tr = M.cone_trajectory()
+    reach = G.Envelope(**{**envelope.to_dict(), "phantom_corners_m": corners}).corner_approach_m(tr.p, tr.R).max()
+    assert reach == pytest.approx(0.095 * np.sin(M.CONE_HALF_ANGLE_RAD), rel=0.02)   # ~1.65 mm: the 95 mm half-height swings
+    tight = G.Envelope(**{**envelope.to_dict(), "phantom_corners_m": corners,
+                          "clearance_m": C.CLEARANCE_MARGIN_M + 0.5 * reach})
+    with pytest.raises(G.EnvelopeError, match="toward the array of the nearest phantom corner"):
+        G.validate_trajectory(tr, frames, tight, lim)
+    G.validate_trajectory(tr, frames, G.Envelope(**{**tight.to_dict(), "phantom_corners_m": corners,
+                                                    "clearance_m": C.CLEARANCE_MARGIN_M + 1.5 * reach}), lim)
+    cal = json.loads(json.dumps(fake_cal, default=float))
+    cal["envelope"]["clearance_m"] = C.CLEARANCE_MARGIN_M + 0.5 * reach
+    cal["phantom_corners_m"] = corners
+    p = tmp_path / "cal_tight.json"
+    p.write_text(json.dumps(cal))
+    phases, params = M.build_phases(10.0, events.event_list(10.0, C.MODE_LIVE), C.MODE_LIVE)
+    out = tmp_path / "refused.h5"
+    with pytest.raises(G.EnvelopeError, match="toward the array"):
+        session.run("exp3", phases, session.Devices(n_channels=8), str(p), out_path=str(out), params={"exp3": params})
+    assert fake_arms == [] and not out.exists()
 
 
-# ---- gate split and receive focusing ------------------------------------------------------
-def test_gates_partition_and_sum_exactly(channels_small, model_small, rng):
-    ev = A.interrogation_event()
-    tf = X.focal_echo_time_s(ev, A.load_element_table()["xyz_m"])
-    names, masks = X.gate_masks(ev, channels_small, tf)
-    g = {n: masks[i] for i, n in enumerate(names)}
-    assert np.array_equal(g["focal"] + g["pre"] + g["post"], g["full"])
-    assert np.array_equal(g["focal_inner"] + g["focal_outer"], g["focal"])
-    p = np.zeros((4, 3))
-    R = G.axis_angle_R((1, 0, 0), np.deg2rad([0, 0.3, 0.6, 1.0]))
-    w = model_small.render(ev, p, R, rng=rng)
-    d = X.gated_distances(w, w[0], masks)
-    assert np.array_equal(d[:, 0], V.sq_distance(w, w[0]))
-    assert np.array_equal(d[:, 1] + d[:, 2] + d[:, 3], d[:, 0])
+# ---- phases, params, raw sizing -----------------------------------------------------------------
+def test_cone_phases_params_and_raw_sizing():
+    phases, p = M.build_phases(100.0, events.event_list(100.0, C.MODE_LIVE), C.MODE_LIVE)
+    ref, test, drift = phases
+    assert (ref.trajectory.meta["kind"], test.trajectory.meta["kind"], drift.trajectory.meta["kind"]) == (
+        "reference_still", "cone_pivot", "drift_still")
+    assert [ph.settle_s for ph in phases] == [M.STILL_SETTLE_S, 0.0, M.STILL_SETTLE_S]
+    assert p["cone"] and p["regime"] == "cone" and p["dof"] == "rotation" and p["drift_phase"]
+    for k in M.CONE_PARAM_KEYS:
+        assert p[f"cone_{k}"] == test.trajectory.meta[k], k
+    mid = M.motion_id(1, phases)
+    assert mid.startswith("cone-r1-")
+    for prf, sp in ((100.0, False), (50.0, None), (10.0, None), (100.0, None)):
+        raw, rp = M.build_phases(prf, events.event_list(prf, C.MODE_RAW, speckle=sp), C.MODE_RAW)
+        assert [ph.name for ph in raw] == ["reference", "test"] and not rp["drift_phase"]
+        assert G.trajectory_hash(raw[1].trajectory) == G.trajectory_hash(test.trajectory)
+        problems = M.check_plan(raw)[1]
+        assert bool(problems) == (prf == 100.0 and sp is None)                 # 70 s > one 100 Hz speckle segment (40 s)
+    arm, ap = M.build_armonly_phases()
+    assert [ph.mode for ph in arm] == ["armonly"] and ap["prf_hz"] is None and ap["cone_segments"]
+    assert arm[0].trajectory.meta["armonly_tail_s"] == M.ARMONLY_TAIL_S
 
 
-@pytest.mark.parametrize("which", ["interrogation", "full"])
-def test_receive_focus_on_point_scatterer(channels_small, element_table, which):
-    ev = A.interrogation_event() if which == "interrogation" else _full_aperture_event()
-    tf = X.focal_echo_time_s(ev, element_table["xyz_m"])
-    m = SyntheticModel(channels_small.xyz_m, channels_small.sync_lag, element_table["xyz_m"], ~element_table["bad_tx"],
-                       scatterers=(np.zeros((1, 3)), np.ones(1)))
-    w = m.render(ev, np.zeros((1, 3)), np.eye(3)[None], noise=False, as_float=True)
-    ramp, gate = X.beam_setup(ev, channels_small, tf, 50e-6)
-    B = np.fft.irfft((np.fft.rfft(w, axis=-1) * ramp).sum(1), n=ev.n_samples)[0]
-    t = ev.rx_start_s + np.arange(ev.n_samples) / ev.fs_hz
-    assert abs(t[np.argmax(np.abs(B))] - tf) < 1e-6               # gate centre on the focal echo
-    assert np.abs(B).max() > 0.85 * np.abs(w[0]).max(axis=1).sum()  # channels add coherently
+# ---- master command lines ----------------------------------------------------------------------
+def test_master_exp3_entries_parse(tmp_path, cal_path, monkeypatch):
+    """exp3 entries: labels, folder; armonly never gets --array / --power-supply even with them set in the
+    master; every emitted line parses; analyze(3) refuses; the legacy pivot keeps its own folder."""
+    monkeypatch.setattr(RV, "REAL_ARM", False)
+    monkeypatch.setattr(RV, "REAL_ARRAY", True)
+    monkeypatch.setattr(RV, "USE_POWER_SUPPLY", True)
+    monkeypatch.setattr(RV, "EXP3_RAW_NO_SPECKLE", False)                      # independent of the bench SETTINGS
+    live, arm = RV.exp3("live", 100), RV.exp3("armonly")
+    assert (live.label, arm.label) == ("exp3 cone live 100 Hz", "exp3 cone armonly")
+    assert live.folder == arm.folder == "exp3" and arm.array is False
+    assert RV.legacy_pivot("pivot_x", "live", 10).folder == "legacy_pivot"
+    c_live, c_arm = RV.command(live, str(tmp_path)), RV.command(arm, str(tmp_path))
+    assert "--array" in c_live and "--array" not in c_arm and "--power-supply" not in c_arm
+    monkeypatch.setattr(RV, "EXP3_RAW_NO_SPECKLE", True)
+    c_raw = RV.command(RV.exp3("raw", 100), str(tmp_path))
+    assert "--no-speckle" in c_raw
+    seen = []
+
+    def stop(args):
+        seen.append((args.mode, args.rate, args.array))
+        raise Stop
+    monkeypatch.setattr(M.session, "devices_from_args", stop)
+    for cmd in (c_live, c_raw, c_arm):
+        i = cmd.index("--calibration")
+        with pytest.raises(Stop):
+            M.main(cmd[2:i] + ["--calibration", cal_path] + cmd[i + 2:])
+    assert seen == [("live", 100.0, True), ("raw", 100.0, True), ("armonly", None, False)]
+    for bad in (lambda: RV.exp3("armonly", 10), lambda: RV.exp3("live"), lambda: RV.analyze(3, "today")):
+        with pytest.raises(SystemExit):
+            bad()
+    assert RV.out_dir(str(tmp_path), arm) == os.path.join(str(tmp_path), "exp3", datetime.datetime.now().strftime("%d%b%y"))
 
 
-def _relative_change(ev, channels, element_table, p, R) -> list[dict]:
-    """d / 2E per part (exp3_analysis gate split + beam_focal) of states 1.. against state 0, default phantom, noise-free."""
-    m = SyntheticModel(channels.xyz_m, channels.sync_lag, element_table["xyz_m"], ~element_table["bad_tx"],
-                       scale_event=ev)
-    tf = X.focal_echo_time_s(ev, element_table["xyz_m"])
-    names, masks = X.gate_masks(ev, channels, tf, rings=False)
-    bs = X.beam_setup(ev, channels, tf)
-    w = m.render(ev, p, R, noise=False)
-    d = X.gated_distances(w, w[0], masks, bsetup=bs)
-    rw = w[0].astype(float)
-    E_ = np.r_[np.einsum("cs,gcs->g", rw ** 2, masks), np.sum(X.beam(rw[None], *bs) ** 2)]
-    return [dict(zip(names + ["beam_focal"], row / (2 * E_))) for row in d[1:]]
+# ---- end to end ---------------------------------------------------------------------------------
+@pytest.fixture
+def short_cone(monkeypatch):
+    for k, v in {"CONE_HALF_ANGLE_RAD": np.deg2rad(0.5), "CONE_PERIOD_S": 2.0, "CONE_REVS": 1, "CONE_RAMP_S": 0.5, "REF_STILL_S": 0.5, "DRIFT_STILL_S": 0.5,
+                 "STILL_SETTLE_S": 0.3, "ARMONLY_TAIL_S": 0.3}.items():
+        monkeypatch.setattr(M, k, v)
 
 
-def test_split_on_default_phantom(channels_small, element_table):
-    """Default phantom (focal speckle region, config.SYN_FOCAL_*): under a pivot the focal parts of
-    the full-aperture event stay stable while pre/post change; under translation all parts change
-    alike. The interrogation pulse's focal TIME gate (8 foci, a range shell) is not selective."""
-    p = np.array([[0, 0, 0], [0, 0, 0], [0, 0.25e-3, 0]], float)
-    R = np.stack([np.eye(3), G.axis_angle_R((1, 0, 0), np.deg2rad(0.5)), np.eye(3)])
-    rot, trn = _relative_change(_full_aperture_event(), channels_small, element_table, p, R)
-    assert rot["pre"] > 5 * rot["focal"] and rot["post"] > 5 * rot["focal"]
-    assert rot["pre"] > 10 * rot["beam_focal"] and rot["post"] > 10 * rot["beam_focal"]
-    assert trn["focal"] > 0.5 * trn["pre"] and trn["beam_focal"] > 0.5 * trn["pre"]
-    assert trn["beam_focal"] > 5 * rot["beam_focal"]
-    irot, _ = _relative_change(A.interrogation_event(), channels_small, element_table, p, R)
-    assert irot["focal"] > 0.3 * irot["pre"]
+def _common_checks(path: str, mode: str) -> None:
+    assert os.path.basename(os.path.dirname(path)) == "exp3" and os.path.basename(path).startswith("exp3_cone-r1-")
 
 
-# ---- helpers ------------------------------------------------------------------------------
-def test_excursions_and_first_run():
-    x = np.r_[np.zeros(5), np.linspace(0, 1, 6)[1:], np.ones(3), np.linspace(1, 0, 6)[:-1], np.zeros(5), [0.5, 0.5]]
-    ex = X.excursions(x, 0.01)
-    assert len(ex) == 1 and ex[0][0] == 5 and x[ex[0][1]] == 1.0
-    mv = np.array([0, 1, 0, 1, 1, 1], bool)
-    assert X.first_run(mv, 1) == 1 and X.first_run(mv, 3) == 3 and X.first_run(mv, 4) == -1
+def test_cone_live_end_to_end(tmp_path, cal_path, short_cone, fake_arms):
+    """Fake-device live run: exp3_ file under exp3/, parameters, segments, and an arm log that shows the
+    tilt and the fixed fiducial."""
+    (path,) = M.main(["--calibration", cal_path, "--mode", "live", "--rate", "10", "--channels", "16",
+                      "--out-dir", str(tmp_path / "exp3")])
+    _common_checks(path, "live")
+    assert runfile.parse_paired_name(path, "exp3")["mode"] == "live"
+    with runfile.RunFile(path) as rf:
+        assert rf.attrs["experiment"] == "exp3" and not rf.attrs["aborted"]
+        assert rf.phase_names == ["reference", "test", "drift"]
+        p = rf.params["exp3"]
+        assert p["cone"] and p["cone_revs"] == 1 and p["motion_id"].startswith("cone-r1-")
+        test = rf.phase("test")
+        tm = test.trajectory_meta
+        assert tm["kind"] == "cone_pivot" and [g["label"] for g in tm["segments"]] == ["ramp_out", "rev_01", "ramp_in"]
+        rv = test.g["trajectory/rotvec"][()]
+        th, _ = G.cone_angles(tm, len(rv))
+        assert np.allclose(np.linalg.norm(rv, axis=1), th, atol=1e-12)          # stored path reconstructs the tilt
+        assert test.live["score"].size and test.stream_result["reason"] == "done"
+        log = rf.arm_log()
+        sr = test.stream_result
+        during = (log["host_t"] >= sr["t_first"]) & (log["host_t"] <= sr["t_last"])
+        assert G.rot_angle(G.rotvec_to_R(log["rotvec"][during])).max() > 0.8 * np.deg2rad(0.5)
+        assert np.linalg.norm(log["p_m"][during], axis=1).max() < 0.2e-3         # the fiducial stays put
+        assert {"actual_tcp", "commanded_tcp", "p_m", "rotvec"} <= set(log)
 
 
-def test_units_and_raw_segment_refusal():
-    ph = E.build_phases(10.0, ("pivot_x", "match_x"), mode="raw", match_m=(0.01, 0.02))
-    assert [p.name for p in ph] == ["pivot_x_ref", "pivot_x_test", "match_x_10mm_ref", "match_x_10mm_test",
-                                    "match_x_20mm_ref", "match_x_20mm_test"]
-    assert all(p.mode == "raw" for p in ph)
-    live = E.build_phases(100.0, ("pivot_x",), mode="live")
-    assert [e.name for e in live[0].events] == ["interrogation"]
-    for prf in C.RAW_PRFS_HZ:                                    # defaults fit one raw segment at both raw rates
-        E.check_plan(E.build_phases(prf, mode="raw"), 238)
-    long = E.build_phases(C.RAW_FAST_HZ, ("pivot_x",), test_repeats=10, mode="raw")
-    with pytest.raises(SystemExit, match="one segment"):
-        E.check_plan(long, 238)
+def test_cone_raw_100hz_no_speckle_end_to_end(tmp_path, cal_path, short_cone):
+    (path,) = M.main(["--calibration", cal_path, "--mode", "raw", "--rate", "100", "--channels", "16", "--no-speckle",
+                      "--out-dir", str(tmp_path / "exp3")])
+    _common_checks(path, "raw")
+    assert "_raw_100hz" in path
+    with runfile.RunFile(path) as rf:
+        assert rf.attrs["experiment"] == "exp3" and rf.phase_names == ["reference", "test"]
+        test = rf.phase("test")
+        assert [e.name for e in test.events] == ["interrogation"]
+        assert test.wfs("interrogation").shape[:2] == (int(test.trajectory_meta["duration_s"] * 100), 16)
 
 
-# ---- dry runs end to end (live + raw; one file per unit, paired per unit) -------------------
-def test_one_run_per_invocation_with_hardware(cal_path):
-    with pytest.raises(SystemExit, match="one run per invocation"):
-        E.main(["--calibration", cal_path, "--robot-host", "192.0.2.1", "--mode", "live", "--prf", "100",
-                "--conditions", "pivot_x", "misset_x"])
-    with pytest.raises(SystemExit, match="one run per invocation"):
-        E.main(["--calibration", cal_path, "--array", "--mode", "live", "--conditions", "pivot_x"])  # two rates
-
-
-@pytest.fixture(scope="module")
-def dry_runs(tmp_path_factory):
-    d = tmp_path_factory.mktemp("exp3")
-    from common import calibration
-    cal = d / "cal.json"
-    cal.write_text(json.dumps(calibration.fake_calibration()))
-    common_args = ["--calibration", str(cal), "--channels", "16", "--angle-deg", "1", "--speed-deg-s", "4",
-                   "--hold-s", "0.3", "--repeats", "1", "--match-mm", "20", "--misset-mm", "3", "--save-dir", str(d)]
-    live = E.main(common_args + ["--mode", "live", "--prf", "10", "--conditions", "pivot_x", "misset_x", "match_x"])
-    raw = E.main(common_args + ["--mode", "raw", "--prf", "5", "--conditions", "pivot_x"])
-    assert len(live) == 3 and len(raw) == 1
-    summaries = X.main(live + raw + ["--out", str(d / "fig")])
-    by = {(sm["modes"][0], sm["phases"][0]["condition"]): sm for sm in summaries}
-    return d, by
-
-
-def test_live_analysis(dry_runs):
-    d, by = dry_runs
-    s = by[("live", "pivot_x")]
-    assert s["skipped_because_live"] and "cannot reveal" in s["focal_translation_caveat"]
-    assert any("not focus-selective" in n for n in s["notes"]) and any("oracle" in n for n in s["notes"])
-    assert s["timing_systematic_ms"]["status"].startswith("assumed")
-    ph = s["phases"][0]
-    assert ph["residual"]["max_um"] < 20                                    # fake arm: noise only
-    assert np.allclose(by[("live", "misset_x")]["phases"][0]["residual"]["effective_pivot_mm"], [0, 0, 3], atol=0.2)
-    ev = ph["events"]["interrogation"]
-    assert ev["names"] == ["full", "ring_inner", "ring_outer"] and ev["n_invalid"] == 0
-    assert ev["summary"]["full/rule"]["detected_frac"] == 1.0
-    assert 0 < ev["summary"]["full/rule"]["median"] <= np.deg2rad(1.0)
-    assert {"full/refspec", "full/oracle_spec"} <= set(ev["summary"]) and "full/spec" not in ev["summary"]
-    assert ev["specificity_rule"]["full"] > 0.9 and ev["reference_pose"]["rule"] == C.LIVE_REF_RULE
-    cmp = json.load(open(d / "fig" / "exp3_comparisons.json"))["comparisons"]["live_10hz"]["x"]
-    assert np.isfinite(cmp["rule_effective_lever_arm_mm"]) and "oracle_spec_effective_lever_arm_mm" in cmp
-    assert "full/rule" in cmp["pivot_vs_misset_first_detect_deg"]
-    stem = os.path.splitext(os.path.basename(s["run"]))[0]
-    for f in ("exp3_summary.json", "exp3_first_detection.csv", f"fig8_{ph['phase']}.png", "p_detect_vs_angle.png"):
-        assert os.path.exists(d / "fig" / stem / f), f
-    assert not os.path.exists(d / "fig" / stem / "gate_split_pivot_x_test.png")
-    assert os.path.exists(d / "fig" / "comparisons_live_10hz" / "match_x.png")
-
-
-def test_raw_analysis_and_pair(dry_runs):
-    d, by = dry_runs
-    s = by[("raw", "pivot_x")]
-    ev = s["phases"][0]["events"]
-    assert ev["interrogation"]["names"][:5] == ["full", "focal", "pre", "post", "beam_focal"]
-    assert "full" in ev                                           # E9 from common/speckle_events
-    stem = os.path.splitext(os.path.basename(s["run"]))[0]
-    assert os.path.exists(d / "fig" / stem / "gate_split_pivot_x_test.png")
-    pairs = json.load(open(d / "fig" / "exp3_pairs.json"))["pairs"]
-    assert len(pairs) == 1 and pairs[0]["same_commanded_paths"]   # only pivot_x has both modes
-    row = pairs[0]["phases"]["pivot_x_test"]
-    assert row["max_dtheta_deg"] < 0.05 and row["max_dp_um"] < 20
-    assert row["live_rule_first_detect_deg"] > 0 and row["raw_rule_first_detect_deg"] > 0
-
-
-def test_non_strict_pair_is_separated(dry_runs):
-    _, by = dry_runs
-    lv, rw = by[("live", "misset_x")], by[("raw", "pivot_x")]
-    pr = X.compare_pair(lv["run"], rw["run"], lv, rw)
-    assert not pr["same_commanded_paths"] and pr["label"].startswith("NOT the same commanded path")
-    assert not any("first_detect" in k for row in pr["phases"].values() for k in row)
+def test_cone_armonly_end_to_end(tmp_path, cal_path, short_cone, fake_arms, monkeypatch):
+    def refuse(*a, **k):
+        raise AssertionError("an array source was constructed in an arm-only run")
+    monkeypatch.setattr(array_io, "TransducerSource", refuse)
+    monkeypatch.setattr(array_io, "SyntheticSource", refuse)
+    (path,) = M.main(["--calibration", cal_path, "--mode", "armonly", "--out-dir", str(tmp_path / "exp3")])
+    _common_checks(path, "armonly")
+    assert path.endswith("_armonly.h5")
+    with runfile.RunFile(path) as rf:
+        assert rf.attrs["experiment"] == "exp3" and rf.phase_names == ["test"] and not rf.attrs["aborted"]
+        assert rf.params["exp3"]["mode"] == "armonly" and rf.devices["array"] == "none (arm only)"
+        test = rf.phase("test")
+        assert test.mode == "armonly" and len(test.g["wfs"]) == 0 and "live" not in test.g
+        assert test.trajectory_meta["armonly_tail_s"] == 0.3 and len(rf.arm_log()["host_t"]) > 100

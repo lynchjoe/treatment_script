@@ -1,7 +1,7 @@
-"""exp3 analysis: VPETS detection while the phantom pivots about the focus, from run files only.
+"""Legacy pivot analysis (formerly the experiment 3 analysis; reads legacy_pivot.py files only): VPETS detection while the phantom pivots about the focus, from run files only.
 
 Per test phase (``<unit>_test``, reference = its ``<unit>_ref`` phase, conditions as in
-exp3_pivot_about_focus.py). LIVE runs (board norms only) give everything that needs just the
+legacy_pivot.py). LIVE runs (board norms only) give everything that needs just the
 score: first detection vs angle, residual focal translation and material displacement at
 that moment, P(detect) vs angle, lever arm, k sweep and matched specificity on the stored
 scores, the reference chosen at acquisition and its logged pose, and a split of the board
@@ -9,7 +9,7 @@ values by element ring (``ch_vals``). RAW runs add the time-gate split, the rece
 focal score and the full-aperture (E9) analysis; what a live run skipped is listed in the
 output. Given a LIVE and a RAW run of the same motion id (runfile.paired_run_path names),
 the commanded-path hashes, the agreement of the two LOGGED paths (aligned at motion onset;
-the runs are not simultaneous) and the detection values are compared (exp3_pairs.json).
+the runs are not simultaneous) and the detection values are compared (legacy_pivot_pairs.json).
 
 - Ground truth from the LOGGED pose (common/sync.py align_phase): signed rotation angle about
   the condition axis, residual translation of the phantom point |p|, and the displacement
@@ -56,11 +56,11 @@ the runs are not simultaneous) and the detection values are compared (exp3_pairs
 
 Outputs (``data/<run-name>/figures/`` next to the run file unless ``--out``): fig8_<phase>
 (score and decision vs time, angle and residual focal translation on the same time axis),
-p_detect_vs_angle, gate_split_<phase>, match_<axis>, staircase (if present), exp3_summary.json
-and exp3_first_detection.csv.
+p_detect_vs_angle, gate_split_<phase>, match_<axis>, staircase (if present), legacy_pivot_summary.json
+and legacy_pivot_first_detection.csv.
 
-    ~/.venvs/vpets_in_vitro/bin/python exp3_analysis.py save_data/13Nov26/exp3_pivot_x_live_100hz_*.h5 \
-        save_data/13Nov26/exp3_pivot_x_raw_10hz_*.h5
+    ~/.venvs/vpets_in_vitro/bin/python legacy_pivot_analysis.py save_data/13Nov26/legacy_pivot_pivot_x_live_100hz_*.h5 \
+        save_data/13Nov26/legacy_pivot_pivot_x_raw_10hz_*.h5
 """
 
 from __future__ import annotations
@@ -109,7 +109,7 @@ LATERAL_POINT_M    = 0.02                                   # m, an off-axis poi
 
 CHUNK              = 128                                    # pulses per distance block
 from common import settings as _settings  # noqa: E402  (run_vpets.py overrides)
-_settings.apply(globals(), "exp3_analysis")
+_settings.apply(globals(), "legacy_pivot_analysis")
 
 
 
@@ -898,8 +898,8 @@ def compare_conditions(phases: list, out_dir: str, figs: list) -> dict:
 
 def analyse_run(path: str, out_dir: str | None = None, half_s: float = FOCAL_GATE_HALF_S,
                 latency_s: float | None = None) -> dict:
-    """Analyse one run file (live or raw); writes figures, exp3_summary.json and
-    exp3_first_detection.csv.
+    """Analyse one run file (live or raw); writes figures, legacy_pivot_summary.json and
+    legacy_pivot_first_detection.csv.
 
     :param path: run file
     :type path: str
@@ -934,7 +934,7 @@ def analyse_run(path: str, out_dir: str | None = None, half_s: float = FOCAL_GAT
                 figs.append(fig_gate_split(ph, out_dir))
     figs.append(fig_p_vs_angle(phases, out_dir))
     figs.append(fig_staircase(phases, out_dir))
-    summary = {"run": path, "modes": modes, "pairing": runfile.parse_paired_name(path, "exp3"), "aborted": aborted,
+    summary = {"run": path, "modes": modes, "pairing": runfile.parse_paired_name(path, "legacy_pivot"), "aborted": aborted,
                "timing": timing, "focal_gate_half_s": half_s, "k": K_DEFAULT, "spec_target": SPEC_TARGET,
                "skipped_because_live": list(LIVE_SKIPPED) if C.MODE_LIVE in modes else [],
                "focal_translation_caveat": TOOL_OFFSET_CAVEAT, "notes": list(NOTES),
@@ -943,9 +943,9 @@ def analyse_run(path: str, out_dir: str | None = None, half_s: float = FOCAL_GAT
                                         "status": "assumed, unmeasured until hw_checkout --steps latency"},
                "phases": [_phase_json(ph) for ph in phases], "figures": [f for f in figs if f]}
     os.makedirs(out_dir, exist_ok=True)
-    with open(os.path.join(out_dir, "exp3_summary.json"), "w") as f:
+    with open(os.path.join(out_dir, "legacy_pivot_summary.json"), "w") as f:
         json.dump(_fmt(summary), f, indent=1)
-    _write_csv(phases, os.path.join(out_dir, "exp3_first_detection.csv"))
+    _write_csv(phases, os.path.join(out_dir, "legacy_pivot_first_detection.csv"))
     _print(summary)
     summary["_phases"] = phases                                   # internal: cross-file comparisons (not in the JSON)
     summary["_out_dir"] = out_dir
@@ -1092,7 +1092,7 @@ def _print(s: dict) -> None:
 
 def main(argv: list[str] | None = None) -> list[dict]:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("runs", nargs="+", help="exp3 run files (live and/or raw); pairs are matched by motion id")
+    ap.add_argument("runs", nargs="+", help="legacy_pivot.py run files (live and/or raw); pairs are matched by motion id")
     ap.add_argument("--out", default=None, help="output directory (one run) or parent (several)")
     ap.add_argument("--gate-half-us", type=float, default=FOCAL_GATE_HALF_S * 1e6, help="focal gate half-width")
     ap.add_argument("--start-latency-ms", type=float, default=None, help="override the latency stored in the file")
@@ -1121,7 +1121,7 @@ def main(argv: list[str] | None = None) -> list[dict]:
     if comps:
         od = args.out or os.path.dirname(out[0]["_out_dir"])
         os.makedirs(od, exist_ok=True)
-        with open(os.path.join(od, "exp3_comparisons.json"), "w") as f:
+        with open(os.path.join(od, "legacy_pivot_comparisons.json"), "w") as f:
             json.dump(_fmt({"comparisons": comps, "notes": list(NOTES)}), f, indent=1)
     pairs = []
     for i, a in enumerate(out):
@@ -1136,7 +1136,7 @@ def main(argv: list[str] | None = None) -> list[dict]:
         os.makedirs(od, exist_ok=True)
         strict = [pr for pr in pairs if pr["same_commanded_paths"]]
         loose = [pr for pr in pairs if not pr["same_commanded_paths"]]
-        with open(os.path.join(od, "exp3_pairs.json"), "w") as f:
+        with open(os.path.join(od, "legacy_pivot_pairs.json"), "w") as f:
             json.dump(_fmt({"pairs": strict, "NOT_same_commanded_path_logged_only": loose,
                             "focal_translation_caveat": TOOL_OFFSET_CAVEAT}), f, indent=1)
         for pr in strict + loose:

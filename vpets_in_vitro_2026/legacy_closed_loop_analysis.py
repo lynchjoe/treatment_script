@@ -1,4 +1,4 @@
-"""exp2 analysis: configuration classification on a respiration-like loop, scored against the
+"""Legacy closed-loop analysis (formerly the experiment 2 analysis; reads legacy_closed_loop.py files only): configuration classification on a respiration-like loop, scored against the
 LOGGED phantom-point position. Reads run files only; handles both acquisition modes.
 
 - RAW runs (every waveform): multi-configuration classification, references chosen here.
@@ -10,7 +10,7 @@ LOGGED phantom-point position. Reads run files only; handles both acquisition mo
 Definitions (constants below):
 
 - Loop coordinates. Logged position p (A frame) is projected on the loop's major axis u1
-  (run params ``exp2``): phi0 = arccos(1 - p.u1 / a) in [0, pi]. Branch: dwell when
+  (run params ``legacy_loop``): phi0 = arccos(1 - p.u1 / a) in [0, pi]. Branch: dwell when
   |p| < MOVE_RADIUS_M, else inhale (outbound) when the logged velocity along u1 is >= 0, exhale
   otherwise; loop angle phi = phi0 (inhale) or 2 pi - phi0 (exhale), 0 in the dwell. Path
   coordinate s = arc length of the nominal ellipse at phi. Only this parametrisation uses
@@ -65,7 +65,7 @@ import numpy as np
 
 from common import config as C, figstyle, geometry as G, runfile, sync, vpets as V
 
-EXPERIMENT       = "exp2"
+EXPERIMENT       = "legacy_loop"
 EVENT            = "interrogation"
 
 N_TOTAL          = 4                                  # configurations incl. C0 (paper: 4)
@@ -95,7 +95,7 @@ FIG9_CYCLES      = 4                                  # cycles in the zoomed Fig
 COLOR_UNTRACKED  = "0.6"
 BRANCH_NAMES     = ("dwell", "inhale", "exhale")
 from common import settings as _settings  # noqa: E402  (run_vpets.py overrides)
-_settings.apply(globals(), "exp2_analysis")
+_settings.apply(globals(), "legacy_closed_loop_analysis")
 
 
 
@@ -103,7 +103,7 @@ _settings.apply(globals(), "exp2_analysis")
 class Loop:
     """Nominal loop (u1, u2, a, b) used to parametrise logged positions.
 
-    :param prm: run params["exp2"] (u1, u2, a_m, b_m, period_s)
+    :param prm: run params["legacy_loop"] (u1, u2, a_m, b_m, period_s)
     :type prm: dict
     """
 
@@ -753,7 +753,7 @@ def analyse(rf: runfile.RunFile, test_name: str, n_total: int = N_TOTAL, tol_m: 
     :returns: results (JSON-able under "numbers") plus arrays for the figures under "_arrays"
     :rtype: dict
     """
-    prm = rf.params["exp2"]
+    prm = rf.params[EXPERIMENT]
     loop = Loop(prm)
     test = load_phase(rf, test_name, loop)
     ref = load_phase(rf, rf.phase(test_name).reference_phase, loop)
@@ -1192,7 +1192,7 @@ def write_outputs(res: dict, out_dir: Path, tag: str) -> list[Path]:
     """
     n = res["numbers"]
     out_dir.mkdir(parents=True, exist_ok=True)
-    (out_dir / f"exp2_{tag}.json").write_text(json.dumps(_jsonable(n), indent=1))
+    (out_dir / f"{EXPERIMENT}_{tag}.json").write_text(json.dumps(_jsonable(n), indent=1))
     pc = []
     for sch in SCHEMES:
         for rule in TIE_RULES:
@@ -1200,18 +1200,18 @@ def write_outputs(res: dict, out_dir: Path, tag: str) -> list[Path]:
             pc += [{"scheme": sch, "tie_rule": rule, "config": c["name"], "branch": c["branch"], "s_mm": c["s_mm"],
                     "threshold": t, **m, **{f"timing_{k}": v for k, v in tm.items() if k != "config"}}
                    for c, t, m, tm in zip(n["configs"], r["thresholds"], r["per_config"], r["timing"])]
-    write_csv(out_dir / f"exp2_{tag}_per_config.csv", pc)
-    write_csv(out_dir / f"exp2_{tag}_sweeps.csv", n["sweep_k_upper"] + n["sweep_refspec"] + n["sweep_n"] + n["sweep_tol"])
-    write_csv(out_dir / f"exp2_{tag}_passes.csv", res["_arrays"]["by"][SCHEME][TIE_RULE]["timing_rows"])
+    write_csv(out_dir / f"{EXPERIMENT}_{tag}_per_config.csv", pc)
+    write_csv(out_dir / f"{EXPERIMENT}_{tag}_sweeps.csv", n["sweep_k_upper"] + n["sweep_refspec"] + n["sweep_n"] + n["sweep_tol"])
+    write_csv(out_dir / f"{EXPERIMENT}_{tag}_passes.csv", res["_arrays"]["by"][SCHEME][TIE_RULE]["timing_rows"])
     figstyle.apply_style()
     fd = out_dir / "figures"
     t_end = FIG9_CYCLES * float(n["loop"]["period_s"]) + 0.5
-    return [figstyle.save(fig_timeline(res), fd, f"exp2_{tag}_fig9_full"),
-            figstyle.save(fig_timeline(res, (-0.5, t_end)), fd, f"exp2_{tag}_fig9"),
-            figstyle.save(fig_path(res), fd, f"exp2_{tag}_path"),
-            figstyle.save(fig_confusion(res), fd, f"exp2_{tag}_confusion"),
-            figstyle.save(fig_sweeps(res), fd, f"exp2_{tag}_sweeps"),
-            figstyle.save(fig_timing(res), fd, f"exp2_{tag}_timing")]
+    return [figstyle.save(fig_timeline(res), fd, f"{EXPERIMENT}_{tag}_fig9_full"),
+            figstyle.save(fig_timeline(res, (-0.5, t_end)), fd, f"{EXPERIMENT}_{tag}_fig9"),
+            figstyle.save(fig_path(res), fd, f"{EXPERIMENT}_{tag}_path"),
+            figstyle.save(fig_confusion(res), fd, f"{EXPERIMENT}_{tag}_confusion"),
+            figstyle.save(fig_sweeps(res), fd, f"{EXPERIMENT}_{tag}_sweeps"),
+            figstyle.save(fig_timing(res), fd, f"{EXPERIMENT}_{tag}_timing")]
 
 
 def print_summary(n: dict) -> None:
@@ -1250,7 +1250,7 @@ def print_summary(n: dict) -> None:
 
 def main(argv: list[str] | None = None) -> list[dict]:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("runs", nargs="+", help="exp2 run files (raw and/or live)")
+    ap.add_argument("runs", nargs="+", help="legacy_closed_loop.py run files (raw and/or live)")
     ap.add_argument("--out", default=None, help="output folder (default <run dir>/data/<run name>/)")
     ap.add_argument("--n-total", type=int, default=N_TOTAL, help="raw: configurations incl. C0")
     ap.add_argument("--tol-mm", type=float, default=TOL_M * 1e3)
@@ -1282,9 +1282,9 @@ def main(argv: list[str] | None = None) -> list[dict]:
             od = (Path(args.out) if args.out else Path(args.runs[0]).parent / "data") / \
                 f"pair_{Path(lv['numbers']['run']).stem}__{Path(rw['numbers']['run']).stem}"
             od.mkdir(parents=True, exist_ok=True)
-            (od / "exp2_pair.json").write_text(json.dumps(_jsonable(cmp_), indent=1))
+            (od / f"{EXPERIMENT}_pair.json").write_text(json.dumps(_jsonable(cmp_), indent=1))
             figstyle.apply_style()
-            figstyle.save(fig_pair(lv, rw), od / "figures", "exp2_pair_paths")
+            figstyle.save(fig_pair(lv, rw), od / "figures", f"{EXPERIMENT}_pair_paths")
             d = cmp_.get("dwell", {}).get(SCHEME)
             print(f"pair {cmp_['live']} vs {cmp_['raw']}: {cmp_['label']}, "
                   f"mean-path rms diff {cmp_.get('mean_path_rms_diff_mm', float('nan')):.3f} mm, C0 pose diff "

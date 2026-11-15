@@ -65,6 +65,8 @@ def pytest_configure(config):
 FULL_FIXTURES = {"dry_runs", "short_runs", "paired_runs", "runs"}      # module-scoped simulated runs, 4-14 s each
 FULL_TESTS = {                                                          # single tests over ~3 s
     "test_exp1.py::test_end_to_end",
+    "test_exp2.py::test_master_dry_run_writes_exp2_files",
+    "test_exp3.py::test_cone_raw_100hz_no_speckle_end_to_end",
     "test_exp4.py::test_stress_driver_and_paired_analysis",
     "test_modes.py::test_hw_checkout_combined_steps_dry_run",
     "test_modes.py::test_start_latency_estimator",

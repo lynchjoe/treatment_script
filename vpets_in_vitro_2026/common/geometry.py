@@ -678,6 +678,187 @@ def tilted_ellipse(u1: np.ndarray, u2: np.ndarray, a_m: float = C.ELLIPSE_A_M, b
     return tr
 
 
+def ellipse_loop(A_m: np.ndarray, B_m: np.ndarray, period_s: float, dwell_frac: float, n_cycles: int,
+                 rate_hz: float = C.RTDE_RATE_HZ, amp_scales=None, period_scales=None) -> Trajectory:
+    """Closed loop p(phi) = A (1 - cos phi) + B sin phi with the timing of ``tilted_ellipse``.
+
+    The general form of tilted_ellipse: A and B need not be orthogonal, so any same-frequency
+    per-axis sinusoids that start at home (d_i = c_i (1 - cos phi) + s_i sin phi) are expressible.
+    Dwell of ``dwell_frac * period_s`` at home, then per cycle phi = pi (1 - cos(pi s)), s in [0, 1]
+    (rest at both ends), then the dwell again. B = 0 is a straight line out and back. Cycle k may
+    be scaled: every displacement by amp_scales[k] (still starts and ends at home) and its whole
+    period, motion and following dwell alike, by period_scales[k]; the lead-in dwell stays nominal.
+    Scales of exactly 1.0 give the unscaled samples bit for bit.
+
+    :param A_m: (1 - cos phi) coefficient in A, (3,) m (p(pi) = 2 A)
+    :type A_m: ndarray
+    :param B_m: sin phi coefficient in A, (3,) m
+    :type B_m: ndarray
+    :param period_s: nominal cycle period (motion + dwell), s
+    :type period_s: float
+    :param dwell_frac: fraction of the period held at home
+    :type dwell_frac: float in [0, 1)
+    :param n_cycles: cycles
+    :type n_cycles: int
+    :param rate_hz: sample rate, Hz
+    :type rate_hz: float
+    :param amp_scales: per-cycle displacement scale, (n_cycles,); None = all 1
+    :type amp_scales: sequence of float or None
+    :param period_scales: per-cycle period scale, (n_cycles,); None = all 1
+    :type period_scales: sequence of float or None
+    :returns: trajectory starting and ending at rest at home; meta["n_move"], meta["n_dwell"] = nominal
+        samples per motion part and per dwell after joining (the lead-in dwell is n_dwell),
+        meta["n_move_k"], meta["n_dwell_k"] = the same per cycle
+    :rtype: Trajectory
+    :raises ValueError: a motion part shorter than 2 samples, or scales of the wrong length
+    """
+    A, B = np.asarray(A_m, float), np.asarray(B_m, float)
+    I, z = np.eye(3), np.zeros(3)
+    amp = np.ones(n_cycles) if amp_scales is None else np.asarray(amp_scales, float)       # (n_cycles,)
+    per = np.ones(n_cycles) if period_scales is None else np.asarray(period_scales, float)  # (n_cycles,)
+    if amp.shape != (n_cycles,) or per.shape != (n_cycles,):
+        raise ValueError(f"amp_scales and period_scales need {n_cycles} values")
+
+    def cycle(Tk: float, ak: float) -> tuple[Trajectory, Trajectory]:
+        n_move = int(round(Tk * (1.0 - dwell_frac) * rate_hz))
+        if n_move < 2:
+            raise ValueError(f"motion part {Tk * (1 - dwell_frac):.4f} s is under 2 samples at {rate_hz:g} Hz")
+        s = np.arange(n_move + 1) / n_move
+        phi = np.pi * (1.0 - np.cos(np.pi * s))
+        loop = (1.0 - np.cos(phi))[:, None] * A + np.sin(phi)[:, None] * B  # (n_move + 1, 3) m
+        loop[-1] = 0.0
+        loop = loop * ak
+        piece = Trajectory(loop, np.repeat(I[None], len(loop), 0), np.full(len(loop), MARK_MOVE, np.uint8), rate_hz,
+                           {"kind": "ellipse_loop_cycle"})
+        return piece, hold(z, I, Tk * dwell_frac, rate_hz)
+
+    nom_piece, dwell = cycle(period_s, 1.0)
+    tr, n_move_k, n_dwell_k = dwell, [], []
+    for k in range(n_cycles):
+        piece, dk = cycle(period_s * per[k], amp[k])
+        tr = tr.then(piece).then(dk)
+        n_move_k.append(len(piece) - 1)
+        n_dwell_k.append(len(dk) - 1)
+    tr.meta = {"kind": "ellipse_loop", "A_m": A.tolist(), "B_m": B.tolist(), "period_s": period_s,
+               "dwell_frac": dwell_frac, "n_cycles": n_cycles, "n_move": len(nom_piece) - 1,
+               "n_dwell": len(dwell) - 1, "n_move_k": n_move_k, "n_dwell_k": n_dwell_k,
+               "amp_scales": amp.tolist(), "period_scales": per.tolist()}
+    return tr
+
+
+def cone_frame(axis: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Cone axis and the azimuth reference of ``cone_pivot``: a = unit axis, e1 = A z orthogonalised
+    against a (A x when a is within 1e-6 rad of A z), e2 = a x e1.
+
+    :param axis: cone axis in A, (3,), any length > 0
+    :type axis: ndarray
+    :returns: (a, e1, e2), unit vectors (3,)
+    :rtype: tuple of ndarray
+    :raises ValueError: zero or non-finite axis
+    """
+    a = np.asarray(axis, float)
+    n = float(np.linalg.norm(a))
+    if not np.isfinite(n) or n == 0.0:
+        raise ValueError(f"cone axis must be a finite non-zero vector, got {axis!r}")
+    a = a / n
+    ref = np.array([0.0, 0.0, 1.0]) if np.linalg.norm(np.cross(a, [0.0, 0.0, 1.0])) > 1e-6 else np.array([1.0, 0.0, 0.0])
+    e1 = ref - np.dot(ref, a) * a
+    e1 /= np.linalg.norm(e1)
+    return a, e1, np.cross(a, e1)
+
+
+def cone_pivot(axis: np.ndarray, half_angle_rad: float, period_s: float, revs: int, ramp_s: float,
+               direction: int = 1, rate_hz: float = C.RTDE_RATE_HZ) -> Trajectory:
+    """Pivot about the phantom point so that the body axis ``axis`` sweeps a cone about its home direction.
+
+    R(t) = rotation by theta(t) about u(phi) = a x l(phi), l(phi) = cos(phi) e1 + sin(phi) e2 (cone_frame),
+    so R a = cos(theta) a + sin(theta) l: the axis leans by theta toward azimuth phi. u is perpendicular to
+    a, so there is no twist about a (swing only; rotvec . a = 0 exactly). p stays 0 (rotation about the
+    phantom point). phi advances at the constant rate direction 2 pi / period from the first motion sample
+    (phi = 0 there) to the last; theta = half_angle (s - sin(2 pi s) / (2 pi)) over the ramp out
+    (s = 0..1), half_angle for ``revs`` revolutions, then the mirror image (spiral in). theta' and theta''
+    are zero at both ends of each ramp, so angular velocity and acceleration are continuous and the path
+    starts and ends at rest (one repeated home sample at each end, as validate_trajectory requires).
+
+    Per sample: tilt = |rotvec| and lean = (rotvec / tilt) x a, azimuth = atan2(lean . e2, lean . e1); or
+    exactly from the meta alone with cone_angles (phi unwrapped, defined also where tilt = 0).
+
+    :param axis: cone axis in A (body axis at home), (3,)
+    :type axis: ndarray
+    :param half_angle_rad: cone half-angle (tilt at full lean), rad > 0
+    :type half_angle_rad: float
+    :param period_s: s per azimuth revolution (rounded to whole samples)
+    :type period_s: float
+    :param revs: revolutions at the full half-angle
+    :type revs: int >= 1
+    :param ramp_s: spiral-out time (and spiral-in time), s (rounded to whole samples)
+    :type ramp_s: float
+    :param direction: +1 or -1, sense of phi about a (right hand)
+    :type direction: int
+    :param rate_hz: sample rate, Hz
+    :type rate_hz: float
+    :returns: trajectory; meta: kind "cone_pivot", axis, e1, e2, half_angle_rad, period_s, revs, ramp_s,
+        direction, azimuth_rate_rad_s, n_ramp, n_rev, i_motion0, i_motion1, segments (ramp_out, rev_NN,
+        ramp_in with i0 / i1 / t0_s / t1_s), duration_s
+    :rtype: Trajectory
+    :raises ValueError: non-positive angle, period or ramp, revs < 1, direction not +-1, ramp or period
+        under 2 samples
+    """
+    a, e1, e2 = cone_frame(axis)
+    n_ramp, n_rev = int(round(ramp_s * rate_hz)), int(round(period_s * rate_hz))
+    if half_angle_rad <= 0 or revs < 1 or direction not in (1, -1) or n_ramp < 2 or n_rev < 2:
+        raise ValueError(f"cone needs half-angle > 0, revs >= 1, direction +-1, ramp and period >= 2 samples "
+                         f"(got {half_angle_rad}, {revs}, {direction}, {n_ramp}, {n_rev})")
+    n_mot = 2 * n_ramp + revs * n_rev
+    i = np.arange(n_mot + 1)                                                   # (n_mot + 1,) motion samples
+    s_out = np.clip(i / n_ramp, 0.0, 1.0)
+    s_in = np.clip((n_mot - i) / n_ramp, 0.0, 1.0)
+    prof = lambda x: x - np.sin(2 * np.pi * x) / (2 * np.pi)                   # noqa: E731
+    theta = half_angle_rad * np.minimum(prof(s_out), prof(s_in))               # (n_mot + 1,) rad
+    theta[[0, -1]] = 0.0
+    phi = direction * 2 * np.pi * i / n_rev                                    # (n_mot + 1,) rad
+    lean = np.cos(phi)[:, None] * e1 + np.sin(phi)[:, None] * e2              # (n_mot + 1, 3)
+    rv = theta[:, None] * np.cross(a, lean)                                    # (n_mot + 1, 3) rad
+    R = rotvec_to_R(rv)
+    R[[0, -1]] = np.eye(3)
+    motion = Trajectory(np.zeros((n_mot + 1, 3)), R, np.full(n_mot + 1, MARK_MOVE, np.uint8), rate_hz,
+                        {"kind": "cone_motion"})
+    tr = hold(np.zeros(3), np.eye(3), 0.0, rate_hz).then(motion)              # one repeated sample: starts at rest
+    tr = tr.then(hold(np.zeros(3), np.eye(3), 0.0, rate_hz))                  # ends at rest
+    i0 = 1                                                                     # first motion sample (phi = 0)
+    bounds = [("ramp_out", "ramp_out", None, 0, n_ramp)]
+    bounds += [(f"rev_{k:02d}", "rev", k, n_ramp + (k - 1) * n_rev, n_ramp + k * n_rev) for k in range(1, revs + 1)]
+    bounds.append(("ramp_in", "ramp_in", None, n_mot - n_ramp, n_mot))
+    segments = [{"label": lab, "kind": kind, "rev": k, "i0": i0 + j0, "i1": i0 + j1, "t0_s": (i0 + j0) / rate_hz,
+                 "t1_s": (i0 + j1) / rate_hz} for lab, kind, k, j0, j1 in bounds]
+    tr.meta = {"kind": "cone_pivot", "axis": a.tolist(), "e1": e1.tolist(), "e2": e2.tolist(),
+               "half_angle_rad": float(half_angle_rad), "period_s": n_rev / rate_hz, "revs": int(revs),
+               "ramp_s": n_ramp / rate_hz, "direction": int(direction),
+               "azimuth_rate_rad_s": direction * 2 * np.pi * rate_hz / n_rev, "n_ramp": n_ramp, "n_rev": n_rev,
+               "i_motion0": i0, "i_motion1": i0 + n_mot, "center_m": [0.0, 0.0, 0.0], "segments": segments,
+               "duration_s": tr.duration_s}
+    return tr
+
+
+def cone_angles(meta: dict, n_samples: int) -> tuple[np.ndarray, np.ndarray]:
+    """Commanded tilt and azimuth of every sample of a ``cone_pivot`` trajectory, from its meta alone.
+
+    :param meta: the trajectory's meta (trajectory_meta in the run file)
+    :type meta: dict
+    :param n_samples: samples in the trajectory
+    :type n_samples: int
+    :returns: (theta (n,) rad, phi (n,) rad, unwrapped; 0 on the rest samples before the motion and
+        held at its last value after it)
+    :rtype: tuple of ndarray
+    """
+    j = np.clip(np.arange(n_samples) - meta["i_motion0"], 0, meta["i_motion1"] - meta["i_motion0"])
+    n_mot, n_ramp = meta["i_motion1"] - meta["i_motion0"], meta["n_ramp"]
+    prof = lambda x: x - np.sin(2 * np.pi * x) / (2 * np.pi)                   # noqa: E731
+    theta = meta["half_angle_rad"] * np.minimum(prof(np.clip(j / n_ramp, 0, 1)), prof(np.clip((n_mot - j) / n_ramp, 0, 1)))
+    theta[(j == 0) | (j == n_mot)] = 0.0
+    return theta, meta["direction"] * 2 * np.pi * j / meta["n_rev"]
+
+
 def pivot(axes: tuple = ((1, 0, 0), (0, 1, 0)), angle_rad: float = C.PIVOT_MAX_RAD,
           w_max: float = C.PIVOT_SPEED_RAD_S, alpha_max: float = C.ROT_ACCEL_RAD_S2,
           hold_s: float = C.HOLD_S, rate_hz: float = C.RTDE_RATE_HZ) -> Trajectory:

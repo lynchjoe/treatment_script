@@ -60,6 +60,7 @@ PRF_FAST_HZ         = 100.0                                           # Hz
 MODE_LIVE           = "live"
 MODE_RAW            = "raw"
 MODES               = (MODE_RAW, MODE_LIVE)
+MODE_ARM_ONLY       = "armonly"                                       # arm motion only: no array, no supply, no waveforms (session.NullSource); not in MODES
 ROLE_DRIFT          = "drift"                                         # phase role: interrogation waveforms fetched at home at the end of a live run (session.PhaseSpec.kind)
 RAW_FAST_HZ         = 50.0                                            # Hz, raw-mode high rate; LOWER IT if the hardware cannot keep up
 LIVE_PRFS_HZ        = (100.0, 10.0)                                   # Hz, live-mode rates (the pig gate ran 100 Hz on liver)
