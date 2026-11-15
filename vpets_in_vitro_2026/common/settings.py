@@ -84,8 +84,8 @@ REGISTRY: dict = {
     "RECORD_SPECKLE_EVENTS": ("common.events", "RECORD_SPECKLE_EVENTS", "bool", None, "raw mode records the speckle events"),
     # ---- experiment-specific motion ----
     "EXP1_STAIR_MODE":     ("exp1_motion_regimes", "STAIR_MODE", "choice:from_home|cumulative|sweep", None, "sweep: staircases, servo only"),
-    "EXP1_STAIR_STEPS_M":  ("exp1_motion_regimes", "STAIR_STEPS_M", "floats", lambda v: all(0 < x <= _caps().HARD_MAX_EXCURSION_M for x in v), "m"),
-    "EXP1_STAIR_STEPS_RAD": ("exp1_motion_regimes", "STAIR_STEPS_RAD", "floats", lambda v: all(0 < x <= _caps().HARD_MAX_ROT_RAD for x in v), "rad"),
+    "EXP1_STAIR_STEPS_M":  ("exp1_motion_regimes", "STAIR_STEPS_M", "floats", lambda v: all(0 < abs(x) <= _caps().HARD_MAX_EXCURSION_M for x in v), "m"),   # signed: a negative step goes to the - side of home
+    "EXP1_STAIR_STEPS_RAD": ("exp1_motion_regimes", "STAIR_STEPS_RAD", "floats", lambda v: all(0 < abs(x) <= _caps().HARD_MAX_ROT_RAD for x in v), "rad"),
     "EXP1_STAIR_REPEATS":  ("exp1_motion_regimes", "STAIR_REPEATS", "int", lambda v: 1 <= v <= 20, ""),
     "EXP1_REF_STILL_S":    ("exp1_motion_regimes", "REF_STILL_S", "float", lambda v: 0 < v <= 60, "s, stationary reference set of the staircases"),
     "EXP1_DRIFT_STILL_S":  ("exp1_motion_regimes", "DRIFT_STILL_S", "float", lambda v: 0 < v <= 60, "s, drift set at home after a live staircase"),

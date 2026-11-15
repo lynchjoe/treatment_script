@@ -167,3 +167,24 @@ def test_settings_reach_a_child_and_the_run_file(tmp_path, monkeypatch, cal_path
                        out_path=str(tmp_path / "r.h5"))
     with runfile.RunFile(path) as rf:
         assert rf.params["settings"]["path"] == p and rf.params["settings"]["settings"]["RX_START_S"] == 140e-6
+
+
+def test_exp1_stair_steps_are_signed(tmp_path):
+    """A negative step is a hold on the - side of home; zero is refused."""
+    import exp1_motion_regimes as M
+    p = tmp_path / "s.json"
+    p.write_text(json.dumps({"schema": S.SCHEMA, "settings": {"EXP1_STAIR_STEPS_M": [-2e-4, 1e-4],
+                                                              "EXP1_STAIR_STEPS_RAD": [-0.002, 0.002]}}))
+    S.load(str(p))
+    for bad in ({"EXP1_STAIR_STEPS_M": [0.0, 1e-4]}, {"EXP1_STAIR_STEPS_RAD": [0.0]}):
+        p.write_text(json.dumps({"schema": S.SCHEMA, "settings": bad}))
+        with pytest.raises(S.SettingsError):
+            S.load(str(p))
+    for regime, levels, attr in (("stair_lateral_x", [-2e-4, 1e-4], "STAIR_STEPS_M"), ("stair_rotation", [-0.002, 0.002], "STAIR_STEPS_RAD")):
+        old = getattr(M, attr)
+        try:
+            setattr(M, attr, np.asarray(levels))
+            tr = M.staircase_trajectory(regime, mode="from_home", repeats=1)
+        finally:
+            setattr(M, attr, old)
+        assert sorted(np.asarray(tr.meta["order"]).tolist()) == sorted(levels)

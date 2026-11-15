@@ -1,0 +1,24 @@
+
+Binned-median crossing: |coordinate| where the median L2 over all passes (bins of 10 um / 0.01 deg) first stays above threshold; out / in
+1047 axial     0.2 mm/s | all k5: 0.066 / 0.069 | normal k5: 0.029 / 0.031 | normal k3: 0.022 / 0.025 | within 0.05: n 1058 L2 median 0.023 p10 0.011 p90 0.084 | fiducial |disp| std 148 max 558 um | arrival gaps > 25 ms: 4, lost 0.25 s, max 153 ms; arm-log max gap 42 ms
+0935 axial     1 mm/s | all k5: 0.080 / 0.080 | normal k5: 0.018 / 0.022 | normal k3: 0.007 / 0.014 | within 0.05: n 204 L2 median 0.027 p10 0.014 p90 0.095 | fiducial |disp| std 871 max 3122 um | arrival gaps > 25 ms: 4, lost 0.12 s, max 35 ms; arm-log max gap 33 ms
+0957 axial     1 mm/s | all k5: 0.075 / 0.075 | normal k5: 0.020 / 0.022 | normal k3: 0.016 / 0.017 | within 0.05: n 217 L2 median 0.032 p10 0.014 p90 0.083 | fiducial |disp| std 871 max 3032 um | arrival gaps > 25 ms: 10, lost 0.45 s, max 138 ms; arm-log max gap 114 ms
+0938 lateral x 1 mm/s | all k5: 0.122 / 0.308 | normal k5: 0.000 / 0.000 | normal k3: 0.000 / 0.000 | within 0.05: n 177 L2 median 0.046 p10 0.015 p90 0.144 | fiducial |disp| std 869 max 3063 um | arrival gaps > 25 ms: 3, lost 0.18 s, max 97 ms; arm-log max gap 46 ms
+1002 lateral x 1 mm/s | all k5: 0.119 / 0.205 | normal k5: 0.000 / 0.005 | normal k3: 0.000 / 0.000 | within 0.05: n 146 L2 median 0.044 p10 0.014 p90 0.274 | fiducial |disp| std 870 max 3050 um | arrival gaps > 25 ms: 36, lost 2.23 s, max 415 ms; arm-log max gap 334 ms
+1050 lateral x 0.2 mm/s | all k5: 0.346 / 0.364 | normal k5: 0.000 / 0.000 | normal k3: 0.000 / 0.000 | within 0.05: n 953 L2 median 0.028 p10 0.013 p90 0.093 | fiducial |disp| std 291 max 1103 um | arrival gaps > 25 ms: 36, lost 2.40 s, max 288 ms; arm-log max gap 412 ms
+1054 lateral y 0.2 mm/s | all k5: 0.400 / 0.430 | normal k5: 0.079 / 0.080 | normal k3: 0.000 / 0.020 | within 0.05: n 906 L2 median 0.024 p10 0.012 p90 0.079 | fiducial |disp| std 290 max 1060 um | arrival gaps > 25 ms: 3, lost 1.08 s, max 1005 ms; arm-log max gap 37 ms
+0940 lateral y 1 mm/s | all k5: 0.396 / 0.416 | normal k5: 0.052 / 0.109 | normal k3: 0.039 / 0.070 | within 0.05: n 206 L2 median 0.024 p10 0.012 p90 0.057 | fiducial |disp| std 868 max 2979 um | arrival gaps > 25 ms: 14, lost 0.73 s, max 218 ms; arm-log max gap 212 ms
+1008 lateral y 1 mm/s | all k5: 0.419 / 0.435 | normal k5: 0.070 / 0.093 | normal k3: 0.049 / 0.069 | within 0.05: n 194 L2 median 0.017 p10 0.011 p90 0.044 | fiducial |disp| std 872 max 2986 um | arrival gaps > 25 ms: 2, lost 0.11 s, max 73 ms; arm-log max gap 22 ms
+0943 rotation  2 deg/s | all k5: 0.151 / 0.062 | normal k5: 0.000 / 0.000 | normal k3: 0.000 / 0.000 | within 0.05: n 97 L2 median 0.107 p10 0.041 p90 0.324 | fiducial |disp| std 61 max 359 um | arrival gaps > 25 ms: 4, lost 0.21 s, max 84 ms; arm-log max gap 74 ms
+1059 rotation  0.2 deg/s | all k5: 0.165 / 0.285 | normal k5: 0.000 / 0.000 | normal k3: 0.000 / 0.000 | within 0.05: n 1016 L2 median 0.047 p10 0.016 p90 0.171 | fiducial |disp| std 41 max 274 um | arrival gaps > 25 ms: 2, lost 0.10 s, max 69 ms; arm-log max gap 59 ms
+1014 rotation  1 deg/s | all k5: 0.000 / 0.000 | normal k5: 0.000 / 0.000 | normal k3: 0.000 / 0.000 | within 0.05: n 204 L2 median 0.256 p10 0.039 p90 0.628 | fiducial |disp| std 53 max 387 um | arrival gaps > 25 ms: 2, lost 0.27 s, max 249 ms; arm-log max gap 28 ms
+
+Spectrum of log(L2) about its 1.01 s running median, pulses within 0.3 mm / 0.3 deg of home (slip pulses mostly removed by a 3-point median first)
+1002 lateral x stretches too short
+1050 lateral x 0.2 mm/s | residual rms 0.52 (log units) | power share 1-5 Hz 0.65, 5-15 Hz 0.20, 15-30 Hz 0.02, 30-50 Hz 0.01 | top peaks Hz [3.1 2.3 1.6] | n stretches 237
+1008 lateral y stretches too short
+1054 lateral y 0.2 mm/s | residual rms 0.34 (log units) | power share 1-5 Hz 0.56, 5-15 Hz 0.29, 15-30 Hz 0.07, 30-50 Hz 0.02 | top peaks Hz [3.1 2.3 1.6] | n stretches 84
+0957 axial stretches too short
+1047 axial     0.2 mm/s | residual rms 0.58 (log units) | power share 1-5 Hz 0.54, 5-15 Hz 0.20, 15-30 Hz 0.02, 30-50 Hz 0.01 | top peaks Hz [0.8 1.6 2.3] | n stretches 115
+1014 rotation stretches too short
+1059 rotation  0.2 deg/s | residual rms 0.51 (log units) | power share 1-5 Hz 0.43, 5-15 Hz 0.44, 15-30 Hz 0.04, 30-50 Hz 0.02 | top peaks Hz [5.5 6.2 4.7] | n stretches 51
