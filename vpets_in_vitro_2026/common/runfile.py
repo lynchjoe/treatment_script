@@ -14,7 +14,10 @@ Layout (all times s, lengths m, angles rad; waveforms int16 ADC counts)::
                                      events_json, event_names (JSON), program, n_iter_per_segment,
                                      n_segments, stream_result (JSON), trajectory_meta (JSON),
                                      mode ("raw" | "live"), trajectory_sha256 (geometry.trajectory_hash),
-                                     move_mode ("servo" | "move_pose"; absent in older files = "servo")
+                                     move_mode ("servo" | "move_pose"; absent in older files = "servo"),
+                                     settle (JSON: {} or {"settle_s", "t0", "t1"}, the still wait at
+                                     home before the phase started, host perf_counter; absent in
+                                     older files = none)
         wfs/<event>           (n_iter, n_ch, n_samples) int16, chunk = one pulse
         event_index           (n_pulses,) uint8   pulses in firing order (iteration-major)
         iteration             (n_pulses,) int64   iteration within the phase
@@ -335,7 +338,8 @@ class RunWriter:
 
     def begin_phase(self, name: str, role: str, events: list[EventSpec], prf_hz: float, program: str,
                     n_iter_per_segment: int, n_segments: int, trajectory=None, tcp: np.ndarray | None = None,
-                    reference_phase: str = "", mode: str = C.MODE_RAW, move_mode: str = "servo") -> None:
+                    reference_phase: str = "", mode: str = C.MODE_RAW, move_mode: str = "servo",
+                    settle: dict | None = None) -> None:
         """Create a phase group.
 
         :param name: phase name
@@ -362,6 +366,8 @@ class RunWriter:
         :type mode: str
         :param move_mode: how the arm moved: "servo" (stream) or "move_pose" (blocking moves)
         :type move_mode: str
+        :param settle: the still wait before this phase (session._settle_still), stored as attr "settle"
+        :type settle: dict or None, {"settle_s", "t0", "t1"} (s, host perf_counter); None = no wait
         """
         g = self.f["phases"].create_group(name)
         a = g.attrs
@@ -373,6 +379,7 @@ class RunWriter:
         a["trajectory_meta"] = json.dumps(trajectory.meta if trajectory is not None else {}, default=_json_default)
         a["mode"] = mode
         a["move_mode"] = move_mode
+        a["settle"] = json.dumps(settle or {}, default=_json_default)
         if trajectory is not None:
             from .geometry import trajectory_hash
             a["trajectory_sha256"] = trajectory_hash(trajectory)
@@ -664,6 +671,7 @@ class PhaseView:
         self.trajectory_meta = json.loads(a["trajectory_meta"])
         self.mode = str(a.get("mode", C.MODE_RAW))
         self.move_mode = str(a.get("move_mode", "servo"))
+        self.settle = json.loads(a.get("settle", "{}"))
         self.trajectory_hash = str(a.get("trajectory_sha256", ""))
 
     @property

@@ -313,6 +313,9 @@ def test_hw_checkout_combined_steps_dry_run(cal_path, tmp_path, monkeypatch):
     import glob
     import hw_checkout
     monkeypatch.setattr(hw_checkout, "LATENCY_REPEATS", 2)
+    monkeypatch.setattr(hw_checkout, "LATENCY_PRF_HZ", 20.0)          # smoke test: fewer synthetic pulses
+    monkeypatch.setattr(hw_checkout, "PIVOT_DEG", 0.5)
+    monkeypatch.setattr(hw_checkout, "PIVOT_PRF_HZ", 10.0)
     monkeypatch.setattr(runfile, "new_run_path", lambda exp, tag="", base=None: str(tmp_path / f"{exp}.h5"))
     assert hw_checkout.main(["--calibration", cal_path, "--dry-run", "--yes", "--steps", "latency,pivot_offset",
                              "--out-dir", str(tmp_path)]) == 0

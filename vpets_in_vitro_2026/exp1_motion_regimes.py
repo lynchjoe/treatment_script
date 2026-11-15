@@ -10,8 +10,15 @@ phase, then test phase; live staircases end with a drift phase). Regimes, in the
                                   ROT_EXCURSION_RAD (PLACEHOLDER amplitude and speed)
     stair_axial, stair_lateral_x, small steps (STAIR_STEPS_M / STAIR_STEPS_RAD) with holds;
     stair_lateral_y, stair_rotation  STAIR_MODE "from_home" (each step out from home and back,
-                                  STAIR_REPEATS times, order shuffled with STAIR_SEED + repeat - 1) or
-                                  "cumulative" (offsets visited in increasing order, then home)
+                                  STAIR_REPEATS times, order shuffled with STAIR_SEED + repeat - 1),
+                                  "cumulative" (offsets visited in increasing order, then home) or
+                                  "sweep" (servo only: home -> -SWEEP_EXTENT_M, then SWEEP_CYCLES x
+                                  (-extent -> +extent -> -extent) at SWEEP_SPEED_M_S with no holds, then
+                                  home; home is crossed at cruise speed 2 x SWEEP_CYCLES times;
+                                  stair_rotation pivots about ROT_AXIS_A through the phantom point by
+                                  +-SWEEP_EXTENT_RAD at SWEEP_ROT_SPEED_RAD_S instead. Labelled segments
+                                  in the test phase's trajectory_meta; motion id "<regime>-sweep-r<n>";
+                                  see sweep_trajectory)
 
 The reference phase is REF_CYCLES excursions of the same regime. For staircases (which measure
 resolution) it is, by STAIR_REF_MOTION:
@@ -25,7 +32,7 @@ resolution) it is, by STAIR_REF_MOTION:
 
 Staircase motion, by STAIR_MOVE_MODE (translation staircases; never run on hardware):
 
-    "move_pose"  (default) every step is one BLOCKING linear move (armctl move_pose, movel) to the
+    "move_pose"  every step is one BLOCKING linear move (armctl move_pose, movel) to the
                  target at STAIR_SPEED_M_S / EXCURSION_ACCEL_M_S2, then STAIR_HOLD_S timed from the
                  moment the move returns, with nothing sent during holds. The still reference and
                  drift phases send no motion command at all; the approach home is a blocking move.
@@ -39,7 +46,10 @@ Staircase motion, by STAIR_MOVE_MODE (translation staircases; never run on hardw
 
 Live staircases end with a "drift" phase (config.ROLE_DRIFT): DRIFT_STILL_S at home with the
 interrogation waveforms fetched (no board norms), scored against the stored reference in
-analysis to show whether the stationary noise floor held over the run. Each staircase visit is
+analysis to show whether the stationary noise floor held over the run. A still reference and the
+drift phase each start recording only after STILL_SETTLE_S with the arm still at home and nothing
+commanded (PhaseSpec.settle_s, stored as the phase attr "settle"): after a move the arm makes
+0.1-0.25 mm joint hops for up to ~2.5 s, which must not land in a still set. Each staircase visit is
 home -> step -> hold -> home -> hold, so returned-home holds are in the test phase itself. The
 threshold is not chosen here: every score is stored, and params["ref_motion"] tells
 exp1_analysis.py which rule applies (noise floor for "still", upper cluster otherwise).
@@ -108,7 +118,7 @@ ROT_ACCEL_RAD_S2    = C.ROT_ACCEL_RAD_S2                              # rad/s^2
 ROT_AXIS_A          = (0.0, 0.0, 1.0)                                 # acoustic axis
 
 # ---- staircase -----------------------------------------------------------------------
-STAIR_MODE          = "from_home"                                     # "from_home" | "cumulative"
+STAIR_MODE          = "from_home"                                     # "from_home" | "cumulative" | "sweep"
 STAIR_STEPS_M       = np.array([0.25, 0.5, 1.0, 2.0, 3.0]) * 1e-3        # m
 STAIR_STEPS_RAD     = np.deg2rad([0.1, 0.25, 0.5, 1.0, 2.0, 4.0])     # rad, PLACEHOLDER rotation analogue
 STAIR_REPEATS       = 10                                              # visits per step per run ("from_home"); a raw staircase then needs > 1 segment and is refused
@@ -120,6 +130,14 @@ STAIR_REF_MOTION    = "still"                                         # "still" 
 STAIR_MOVE_MODE     = "servo"                                         # "move_pose" (blocking movel per step) | "servo" (streamed)
 REF_STILL_S         = 10.0                                            # s, stationary reference set ("still")
 DRIFT_STILL_S       = 10.0                                            # s, drift set at home after the test phase (live staircases)
+STILL_SETTLE_S      = 5.0                                             # s, arm commanded still at home before a still reference / drift records
+
+# ---- sweep (STAIR_MODE "sweep", staircase regimes, servo only) -------------------------
+SWEEP_EXTENT_M      = 3e-3                                            # m, half-extent: the sweep spans -extent .. +extent about home
+SWEEP_SPEED_M_S     = 0.005                                           # m/s, cruise speed (home is crossed at this speed)
+SWEEP_CYCLES        = 10                                              # cycles of -extent -> +extent -> -extent
+SWEEP_EXTENT_RAD    = np.deg2rad(2.0)                                 # rad, stair_rotation half-angle about ROT_AXIS_A
+SWEEP_ROT_SPEED_RAD_S = np.deg2rad(2.0)                               # rad/s, stair_rotation cruise angular speed (ramps: ROT_ACCEL_RAD_S2)
 
 # ---- dry runs --------------------------------------------------------------------------
 DRY_ARM_NOISE_M     = 10e-6                                           # m, fake-arm pose noise (FakeURArm default is 1 um)
@@ -217,10 +235,102 @@ def staircase_trajectory(regime: str, mode: str | None = None, repeats: int | No
                 r = G.rotate(*tr.end(), info["axis"], lv - cur, z, STAIR_ROT_SPEED_RAD_S, ROT_ACCEL_RAD_S2)
                 tr, cur = tr.then(r).then(G.hold(*r.end(), STAIR_HOLD_S)), lv
             tr.R[-1] = I
+    elif mode == "sweep":
+        raise ValueError("STAIR_MODE 'sweep' is built by sweep_trajectory, not staircase_trajectory")
     else:
-        raise ValueError(f"STAIR_MODE {mode!r}: use 'from_home' or 'cumulative'")
+        raise ValueError(f"STAIR_MODE {mode!r}: use 'from_home', 'cumulative' or 'sweep'")
     tr.meta = {"kind": f"staircase_{mode}", "dof": info["dof"], "axis": list(info["axis"]),
                "levels": levels.tolist(), "order": [float(v) for v in order], "repeats": repeats, "seed": seed}
+    return tr
+
+
+def sweep_trajectory(regime: str, extent_m: float | None = None, speed_m_s: float | None = None,
+                     cycles: int | None = None, extent_rad: float | None = None,
+                     speed_rad_s: float | None = None) -> G.Trajectory:
+    """Continuous sweep through home along (or about) ``regime``'s axis (STAIR_MODE "sweep").
+
+    Home -> -extent (lead-in), ``cycles`` x (-extent -> +extent -> -extent), -extent -> home
+    (return). Translation: every piece is a rest-to-rest geometry.move_linear at the cruise speed
+    with EXCURSION_ACCEL_M_S2 ramps. stair_rotation: every piece is a geometry.rotate about
+    ROT_AXIS_A through the phantom point (p stays at home, a pivot) at the cruise angular speed with
+    ROT_ACCEL_RAD_S2 ramps, each piece starting from the exact rotation at its start angle so
+    round-off does not accumulate. No holds, so home is crossed at cruise speed 2 x ``cycles``
+    times; the only stops are the ramps at +-extent. One repeated home sample (1 / RTDE rate) at
+    each end, since geometry.validate_trajectory requires a path to start and end at rest.
+
+    meta["segments"] labels each piece: "lead_in", "c<NN>_plus" / "c<NN>_minus" (cycle NN from
+    1, toward +extent / toward -extent), "return_home"; i0 / i1 are inclusive sample indices and
+    t0_s / t1_s the times from the first sample (the first setpoint, stream_result t_first).
+    meta["home_crossings_s"] are the times (same origin) at which each pass crosses home (p = 0,
+    or angle = 0), interpolated between samples. Translation keys are in m (extent_m, speed_m_s,
+    accel_m_s2, from_m / to_m); rotation keys in rad (extent_rad, speed_rad_s, accel_rad_s2,
+    from_rad / to_rad, angle signed about meta["axis"]), never both.
+
+    :param regime: stair_axial, stair_lateral_x, stair_lateral_y or stair_rotation
+    :type regime: str
+    :param extent_m: SWEEP_EXTENT_M override, half-extent (translation only)
+    :type extent_m: float or None, m
+    :param speed_m_s: SWEEP_SPEED_M_S override, cruise speed (translation only)
+    :type speed_m_s: float or None, m/s
+    :param cycles: SWEEP_CYCLES override
+    :type cycles: int or None
+    :param extent_rad: SWEEP_EXTENT_RAD override, half-angle (stair_rotation only)
+    :type extent_rad: float or None, rad
+    :param speed_rad_s: SWEEP_ROT_SPEED_RAD_S override, cruise angular speed (stair_rotation only)
+    :type speed_rad_s: float or None, rad/s
+    :returns: trajectory starting and ending at home; MARK_MOVE except the rest samples at the ends
+    :rtype: G.Trajectory
+    :raises ValueError: not a staircase regime, an override of the other dof, or a non-positive parameter
+    """
+    info = regime_info(regime)
+    if not info["staircase"]:
+        raise ValueError(f"STAIR_MODE 'sweep' is built for the stair_* regimes, not {regime}")
+    rot = info["dof"] == "rotation"
+    if (rot and (extent_m is not None or speed_m_s is not None)) or \
+            (not rot and (extent_rad is not None or speed_rad_s is not None)):
+        raise ValueError(f"{regime} is a {info['dof']}: pass extent/speed in {'rad' if rot else 'm'}")
+    if rot:
+        extent = SWEEP_EXTENT_RAD if extent_rad is None else extent_rad
+        speed = SWEEP_ROT_SPEED_RAD_S if speed_rad_s is None else speed_rad_s
+        accel, unit = ROT_ACCEL_RAD_S2, "rad"
+    else:
+        extent = SWEEP_EXTENT_M if extent_m is None else extent_m
+        speed = SWEEP_SPEED_M_S if speed_m_s is None else speed_m_s
+        accel, unit = EXCURSION_ACCEL_M_S2, "m"
+    extent, speed, accel = float(extent), float(speed), float(accel)
+    cycles = SWEEP_CYCLES if cycles is None else int(cycles)
+    if extent <= 0 or speed <= 0 or cycles < 1:
+        raise ValueError(f"sweep needs extent > 0, speed > 0, cycles >= 1 (got {extent}, {speed}, {cycles})")
+    u, z, I = np.asarray(info["axis"], float), np.zeros(3), np.eye(3)
+
+    def piece(a: float, b: float) -> G.Trajectory:
+        if rot:
+            return G.rotate(z, G.axis_angle_R(u, a), u, b - a, z, speed, accel)
+        return G.move_linear(a * u, I, b * u, speed, accel)
+
+    legs = [("lead_in", 0.0, -extent, None)]
+    for c in range(1, cycles + 1):
+        legs += [(f"c{c:02d}_plus", -extent, extent, c), (f"c{c:02d}_minus", extent, -extent, c)]
+    legs.append(("return_home", -extent, 0.0, None))
+    tr, segments, crossings = G.hold(z, I, 0.0), [], []  # one repeated sample: starts at rest
+    for label, a, b, c in legs:
+        i0 = len(tr) - 1
+        tr = tr.then(piece(a, b))
+        i1 = len(tr) - 1
+        segments.append({"label": label, "kind": "pass" if c else label, "cycle": c, "direction": int(np.sign(b - a)),
+                         f"from_{unit}": a, f"to_{unit}": b, "i0": i0, "i1": i1, "t0_s": i0 / tr.rate_hz,
+                         "t1_s": i1 / tr.rate_hz})
+        if c:
+            s = (tr.rotvec[i0:i1 + 1] if rot else tr.p[i0:i1 + 1]) @ u  # (n,) rad about / m along the axis
+            k = int(np.flatnonzero(np.sign(s[:-1]) != np.sign(s[1:]))[0])
+            crossings.append(float((i0 + k + s[k] / (s[k] - s[k + 1])) / tr.rate_hz))
+    tr.p[-1], tr.R[-1] = 0.0, I  # remove round-off so the phase ends exactly at home
+    tr = tr.then(G.hold(z, I, 0.0))  # one repeated sample: ends at rest
+    tr.meta = {"kind": "sweep", "dof": info["dof"], "axis": list(info["axis"]), f"extent_{unit}": extent,
+               f"speed_{unit}_s": speed, f"accel_{unit}_s2": accel, "cycles": cycles,
+               "segments": segments, "home_crossings_s": crossings, "duration_s": tr.duration_s}
+    if rot:
+        tr.meta["center_m"] = [0.0, 0.0, 0.0]
     return tr
 
 
@@ -324,8 +434,18 @@ def build_phases(regime: str, prf_hz: float, events: list, mode: str = C.MODE_LI
     """
     info = regime_info(regime)
     seed = STAIR_SEED + repeat - 1
-    if info["staircase"]:
+    sweep = info["staircase"] and STAIR_MODE == "sweep"
+    if sweep:
+        if STAIR_MOVE_MODE != "servo":
+            raise ValueError(f"STAIR_MODE 'sweep' needs STAIR_MOVE_MODE 'servo' (got {STAIR_MOVE_MODE!r}): a continuous "
+                             "sweep is one streamed path, not blocking moves (EXP1_STAIR_MOVE_MODE)")
+        if STAIR_REF_MOTION == "staircase":
+            raise ValueError("STAIR_MODE 'sweep' with STAIR_REF_MOTION 'staircase' is not built; use 'still' or "
+                             "'excursion'")
+        test = sweep_trajectory(regime)
+    elif info["staircase"]:
         test = staircase_trajectory(regime, seed=seed)
+    if info["staircase"]:
         if STAIR_REF_MOTION == "still":
             ref = still_trajectory(REF_STILL_S, "reference_still")
         elif STAIR_REF_MOTION == "excursion":
@@ -342,13 +462,15 @@ def build_phases(regime: str, prf_hz: float, events: list, mode: str = C.MODE_LI
     if move_mode not in ("move_pose", "servo"):
         raise ValueError(f"STAIR_MOVE_MODE {move_mode!r}: use 'move_pose' or 'servo'")
     plans = move_plans(regime, test, ref, drift) if move_mode == "move_pose" else {}
+    ref_settle = STILL_SETTLE_S if ref.meta.get("kind") == "reference_still" else 0.0
     phases = [session.PhaseSpec("reference", "reference", ref, events, prf_hz, mode=mode,
-                                move_plan=plans.get("reference")),
+                                move_plan=plans.get("reference"), settle_s=ref_settle),
               session.PhaseSpec("test", "test", test, events, prf_hz, reference_phase="reference", mode=mode,
                                 move_plan=plans.get("test"))]
     if drift:
         phases.append(session.PhaseSpec("drift", C.ROLE_DRIFT, still_trajectory(DRIFT_STILL_S, "drift_still"), events,
-                                        prf_hz, reference_phase="reference", mode=mode, move_plan=plans.get("drift")))
+                                        prf_hz, reference_phase="reference", mode=mode, move_plan=plans.get("drift"),
+                                        settle_s=STILL_SETTLE_S))
     params = {"regime": regime, **info, "prf_hz": prf_hz, "mode": mode, "repeat": repeat,
               "excursion_m": EXCURSION_M, "excursion_speed_m_s": EXCURSION_SPEED_M_S,
               "excursion_accel_m_s2": EXCURSION_ACCEL_M_S2, "hold_s": HOLD_S, "n_excursions": N_EXCURSIONS,
@@ -360,7 +482,14 @@ def build_phases(regime: str, prf_hz: float, events: list, mode: str = C.MODE_LI
               "stair_ref_motion": STAIR_REF_MOTION, "ref_motion": ref_motion, "ref_still_s": REF_STILL_S,
               "drift_still_s": DRIFT_STILL_S, "drift_phase": drift, "events": [e.name for e in events],
               "stair_move_mode": move_mode, "stair_accel_m_s2": EXCURSION_ACCEL_M_S2,
-              "move_plans": {k: v.meta() for k, v in plans.items()}}
+              "move_plans": {k: v.meta() for k, v in plans.items()}, "still_settle_s": STILL_SETTLE_S,
+              "settle_s": {p.name: p.settle_s for p in phases}, "sweep": sweep}
+    if sweep and info["dof"] == "rotation":
+        params.update(sweep_dof="rotation", sweep_extent_rad=SWEEP_EXTENT_RAD, sweep_speed_rad_s=SWEEP_ROT_SPEED_RAD_S,
+                      sweep_cycles=SWEEP_CYCLES, sweep_accel_rad_s2=ROT_ACCEL_RAD_S2, sweep_axis=list(info["axis"]))
+    elif sweep:
+        params.update(sweep_dof="translation", sweep_extent_m=SWEEP_EXTENT_M, sweep_speed_m_s=SWEEP_SPEED_M_S,
+                      sweep_cycles=SWEEP_CYCLES, sweep_accel_m_s2=EXCURSION_ACCEL_M_S2, sweep_axis=list(info["axis"]))
     return phases, params
 
 
@@ -368,11 +497,13 @@ def motion_id(regime: str, repeat: int, phases: list[session.PhaseSpec]) -> str:
     """:returns: the paired-run motion id, runfile.motion_id("<regime>-r<repeat>", paths), e.g.
         "stair-lateral-x-r1-1a2b3c4d" (identical for the live and raw runs of these paths); with
         blocking moves "<regime>-movepose-r<repeat>-...", since its trajectories (the nominal servo
-        path) equal the servo run's and must not pair with it
+        path) equal the servo run's and must not pair with it; a continuous sweep (STAIR_MODE
+        "sweep") "<regime>-sweep-r<repeat>-...", so a sweep is told from a stepped run by name
     :rtype: str
     """
     mp = "-movepose" if any(p.move_plan is not None for p in phases) else ""
-    return runfile.motion_id(f"{regime.replace('_', '-')}{mp}-r{repeat}", [p.trajectory for p in phases])
+    sw = "-sweep" if any(p.trajectory.meta.get("kind") == "sweep" for p in phases) else ""
+    return runfile.motion_id(f"{regime.replace('_', '-')}{sw}{mp}-r{repeat}", [p.trajectory for p in phases])
 
 
 def check_plan(phases: list[session.PhaseSpec]) -> tuple[dict, list[str]]:
@@ -404,6 +535,7 @@ def print_plan(regime: str, mode: str, prf_hz: float, events: list, repeat: int)
     for ph in phases:
         p = pl[ph.name]
         warn = "  <- MORE THAN ONE SEGMENT" if p["kind"] == "raw" and p["n_seg"] > 1 else ""
+        warn += f"  (+ {ph.settle_s:g} s settle at home before recording)" if ph.settle_s else ""
         how = "" if ph.move_plan is None else (f"  move_pose: {len(ph.move_plan.steps)} moves, bound (nominal servo path "
                                                 f"{ph.trajectory.duration_s:.1f} s)" if ph.move_plan.steps else
                                                 "  move_pose: arm still")

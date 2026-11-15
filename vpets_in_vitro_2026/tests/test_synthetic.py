@@ -100,6 +100,7 @@ def test_arbitrary_event(model_small):
     assert w.shape == (1, 16, sub.n_samples) and np.abs(w).max() > 5 * C.SYN_NOISE_COUNTS
 
 
+@pytest.mark.clock_speedup(1)
 def test_render_speed_full_channels(element_table):
     """2000 pulses x 238 channels x 400 samples should render in about two minutes."""
     ch = A.load_channel_map()

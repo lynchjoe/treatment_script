@@ -131,6 +131,7 @@ def test_pose_provider_and_chooser_match_full_copy(recorded_log, frames, channel
         np.testing.assert_allclose(got["rotvec"], old["rotvec"], rtol=0, atol=1e-12)
 
 
+@pytest.mark.clock_speedup(1)
 def test_pose_provider_cost_does_not_grow_with_log(frames):
     """Per-call cost at 100k rows vs 5k rows (the full-copy version was ~20x: 8 vs 160 ms)."""
     def cost(n: int) -> float:

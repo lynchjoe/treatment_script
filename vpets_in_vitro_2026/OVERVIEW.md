@@ -75,12 +75,24 @@ Does VPETS call the phantom "home" only when it is home, and how far must it mov
   stationary set; its medoid goes to the boards). Test = the steps, live scores only. Live runs
   then add a 10 s "drift" set at home with full waveforms (`REF_STILL_S`, `DRIFT_STILL_S`). A
   10-visit raw staircase does not fit one 50 Hz segment and is refused (raw staircases deferred).
-- **Staircase moves (`EXP1_STAIR_MOVE_MODE`).** `"move_pose"` (default): each step is one blocking
+- **Staircase moves (`EXP1_STAIR_MOVE_MODE`).** `"move_pose"`: each step is one blocking
   move, then the hold, nothing sent while holding; reference and drift send no motion command.
   The array program is sized from an upper bound of the sequence (752 s for 100 moves, against
   ~4-8 min of real motion) and always runs to the end; the arm then sits at home. Commanded
   targets and move/hold times are in `phases/test/moves`. `stair_rotation` is refused in this
   mode (use `"servo"`). Run names carry `-movepose-`. Never run on hardware.
+- **Continuous sweep (`EXP1_STAIR_MODE = "sweep"`).** Instead of steps and holds (after a move the
+  arm hops 0.1-0.25 mm for up to ~2.5 s, so 2 s holds are not stable levels), the test phase goes
+  home -> -3 mm, then 10 cycles of -3 -> +3 -> -3 mm at 5 mm/s with no holds, then home (27 s);
+  the arm crosses home at cruise speed 20 times. `"servo"` only (`"move_pose"` is refused).
+  `stair_rotation` pivots about the acoustic axis through the phantom point instead, -2 -> +2 deg
+  at 2 deg/s (45.5 s; angles stored in rad keys). Settings `EXP1_SWEEP_EXTENT_M`,
+  `EXP1_SWEEP_SPEED_M_S`, `EXP1_SWEEP_CYCLES`, `EXP1_SWEEP_EXTENT_RAD`, `EXP1_SWEEP_ROT_SPEED_RAD_S`. Run names carry `-sweep-`; the extent, speed,
+  cycles, axis and labelled segments (lead-in, each pass and its direction, return home) are in the
+  run file. On the axial regime the sweep goes 3 mm toward the array: the clearance check applies.
+- **Settle before still sets (`EXP1_STILL_SETTLE_S`, 5 s).** Before the still reference and the
+  drift set record, the arm is left still at home with nothing commanded for this long (every
+  staircase mode). Adds wall time, not pulses.
 - **Threshold chosen in analysis, not at acquisition.** For a stationary reference:
   mean + k std of the set's distances to its medoid, k swept. Reported noise floors: ideal
   (reference set), practical (returned-home holds of the test), the drift set to its own medoid,

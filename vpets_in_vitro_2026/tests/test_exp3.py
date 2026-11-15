@@ -173,10 +173,10 @@ def dry_runs(tmp_path_factory):
     from common import calibration
     cal = d / "cal.json"
     cal.write_text(json.dumps(calibration.fake_calibration()))
-    common_args = ["--calibration", str(cal), "--channels", "16", "--angle-deg", "1", "--speed-deg-s", "2",
+    common_args = ["--calibration", str(cal), "--channels", "16", "--angle-deg", "1", "--speed-deg-s", "4",
                    "--hold-s", "0.3", "--repeats", "1", "--match-mm", "20", "--misset-mm", "3", "--save-dir", str(d)]
-    live = E.main(common_args + ["--mode", "live", "--prf", "20", "--conditions", "pivot_x", "misset_x", "match_x"])
-    raw = E.main(common_args + ["--mode", "raw", "--prf", "10", "--conditions", "pivot_x"])
+    live = E.main(common_args + ["--mode", "live", "--prf", "10", "--conditions", "pivot_x", "misset_x", "match_x"])
+    raw = E.main(common_args + ["--mode", "raw", "--prf", "5", "--conditions", "pivot_x"])
     assert len(live) == 3 and len(raw) == 1
     summaries = X.main(live + raw + ["--out", str(d / "fig")])
     by = {(sm["modes"][0], sm["phases"][0]["condition"]): sm for sm in summaries}
@@ -198,14 +198,14 @@ def test_live_analysis(dry_runs):
     assert 0 < ev["summary"]["full/rule"]["median"] <= np.deg2rad(1.0)
     assert {"full/refspec", "full/oracle_spec"} <= set(ev["summary"]) and "full/spec" not in ev["summary"]
     assert ev["specificity_rule"]["full"] > 0.9 and ev["reference_pose"]["rule"] == C.LIVE_REF_RULE
-    cmp = json.load(open(d / "fig" / "exp3_comparisons.json"))["comparisons"]["live_20hz"]["x"]
+    cmp = json.load(open(d / "fig" / "exp3_comparisons.json"))["comparisons"]["live_10hz"]["x"]
     assert np.isfinite(cmp["rule_effective_lever_arm_mm"]) and "oracle_spec_effective_lever_arm_mm" in cmp
     assert "full/rule" in cmp["pivot_vs_misset_first_detect_deg"]
     stem = os.path.splitext(os.path.basename(s["run"]))[0]
     for f in ("exp3_summary.json", "exp3_first_detection.csv", f"fig8_{ph['phase']}.png", "p_detect_vs_angle.png"):
         assert os.path.exists(d / "fig" / stem / f), f
     assert not os.path.exists(d / "fig" / stem / "gate_split_pivot_x_test.png")
-    assert os.path.exists(d / "fig" / "comparisons_live_20hz" / "match_x.png")
+    assert os.path.exists(d / "fig" / "comparisons_live_10hz" / "match_x.png")
 
 
 def test_raw_analysis_and_pair(dry_runs):

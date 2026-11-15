@@ -27,10 +27,10 @@ PS_CURRENT          = 5                                    # A, no default
 ALLOW_HIGH_CT       = False                                # True permits 2-3 us charge times (never >= 3 us)
 
 # ---- paths ----
-SAVE_ROOT           = "/Volumes/T7/VPETS_invitro/freefield_14Nov26"  # FREE-FIELD TEST: restore # expN/<day>/, calibration/, checkout/<day>/
-CALIBRATION_FILE    = "/Volumes/T7/VPETS_invitro/calibration/calibration_14Nov26_bench_provisional.json"   # None = <SAVE_ROOT>/calibration/calibration_<ddMonyy>.json (today's)
-CAL_MOUNT           = "PROVISIONAL: out of tank, no phantom, 17.5 cm rod on flange, nominal offset"   # description stored in the calibration
-CAL_OFFSET_MM       = (-88.9, 0.0, -45.7)                  # mm (x, y, z), installed TCP -> phantom point (tool frame). PROVISIONAL: flange (0, 0, 265) mm, pendant TCP (-88.9, 0, 219.3) mm, RY pi
+SAVE_ROOT           = "/Volumes/T7/VPETS_invitro"   # expN/<day>/, calibration/, checkout/<day>/
+CALIBRATION_FILE    = "/Volumes/T7/VPETS_invitro/calibration/calibration_15Nov26_phantom.json"   # None = <SAVE_ROOT>/calibration/calibration_<ddMonyy>.json (today's)
+CAL_MOUNT           = "phantom 17.5 x 19 x 6 cm on rod, fiducial 360 mm from flange on the rod axis, in tank, ~50 mm gap; tilt 0.92 deg not levelled"   # description stored in the calibration
+CAL_OFFSET_MM       = (-88.9, 0.0, -140.7)                  # mm (x, y, z), installed TCP -> phantom point (tool frame). flange (0, 0, 360) mm (fiducial), pendant TCP (-88.9, 0, 219.3) mm, RY pi
 CAL_AXES_BASE       = ("+y", "+x")                         # (array +z, array +x) as robot-base directions, e.g. ("+y", "-x"); None = teach by jogging
 
 # ---- acquisition (common/config.py) ----
@@ -80,13 +80,19 @@ ELLIPSE_PERIOD_S    = 4.0                                  # s
 ELLIPSE_DWELL_FRAC  = 0.4                                  # of the period at end-exhale
 PIVOT_MAX_RAD       = np.deg2rad(3.0)                      # rad, exp3 ramp amplitude
 PIVOT_SPEED_RAD_S   = np.deg2rad(1.0)                      # rad/s
-EXP1_STAIR_MODE     = "from_home"                          # "from_home" | "cumulative"
+EXP1_STAIR_MODE     = "sweep"                          # "from_home" | "cumulative" | "sweep" (continuous through home; translation, "servo" only)
 EXP1_STAIR_STEPS_M  = (0.25e-3, 0.5e-3, 1e-3, 2e-3, 3e-3)   # m
 EXP1_STAIR_STEPS_RAD = tuple(np.deg2rad([0.1, 0.25, 0.5, 1.0, 2.0, 4.0]))   # rad, PLACEHOLDER
 EXP1_STAIR_REPEATS  = 10                                   # visits per step per run
 EXP1_REF_STILL_S    = 10.0                                 # s, stationary reference set (staircases)
 EXP1_DRIFT_STILL_S  = 10.0                                 # s, drift set at home after a live staircase
 EXP1_STAIR_MOVE_MODE = "servo"                             # "move_pose" (blocking move per step, nothing sent in holds) | "servo"; stair_rotation needs "servo"
+EXP1_STILL_SETTLE_S = 5.0                                  # s, arm still at home before a still reference / drift records
+EXP1_SWEEP_EXTENT_M = 3e-3                                 # m, sweep half-extent (-extent .. +extent about home)
+EXP1_SWEEP_SPEED_M_S = 0.001                               # m/s, sweep cruise speed
+EXP1_SWEEP_CYCLES   = 10                                   # cycles of -extent -> +extent -> -extent
+EXP1_SWEEP_EXTENT_RAD = np.deg2rad(2.0)                    # rad, stair_rotation sweep half-angle about the acoustic axis
+EXP1_SWEEP_ROT_SPEED_RAD_S = np.deg2rad(2.0)               # rad/s, stair_rotation sweep cruise angular speed
 EXP2_TEST_CYCLES    = 18                                   # loop cycles per test phase
 EXP2_LOOP_TILT_RAD  = np.deg2rad(30.0)                     # rad
 EXP3_TEST_REPEATS   = 3                                    # ramp cycles per test phase

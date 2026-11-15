@@ -12,8 +12,8 @@ from common import arm_io, calibration, config as C, events, geometry as G, runf
 
 # shortened loop for the end-to-end tests: within the default envelope (speed 30 mm/s, accel 0.15 m/s^2)
 SHORT = {"LOOP_PERIOD_S": 2.5, "LOOP_A_M": 0.003, "LOOP_B_M": 0.001}
-PRF_RAW = 50.0
-PRF_LIVE = 100.0
+PRF_RAW = 25.0
+PRF_LIVE = 50.0
 
 
 def _loop(**kw) -> X.Loop:

@@ -279,6 +279,7 @@ def test_rotation_about_phantom_point(model, rim_channels, el):
 
 
 # ---- driver and analysis end to end ---------------------------------------------------
+@pytest.mark.clock_speedup(2)          # logged-path agreement < 20 um at 25 mm/s: tests/conftest.py docstring
 def test_stress_driver_and_paired_analysis(tmp_path, cal_path, el, monkeypatch):
     """Raw + live runs of one commanded path through session.run, the paired analysis, and the
     refusal of a pair whose commanded paths differ."""

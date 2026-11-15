@@ -321,7 +321,11 @@ at home) whose interrogation waveforms are fetched as a raw phase (`PhaseSpec.ki
 `exp1.ref_motion` ("still" | "excursion" | "staircase"), `ref_still_s`, `drift_still_s`,
 `drift_phase`; exp1_analysis picks the threshold rule from `ref_motion` (noise floor
 mean + k std for "still", upper cluster otherwise; absent = old file = upper cluster).
-view_data browses the drift phase and scores it against the live reference.
+view_data browses the drift phase and scores it against the live reference. A still reference
+and the drift phase carry the phase attr `settle` (JSON `{"settle_s", "t0", "t1"}`, host
+perf_counter): the arm was still at home with nothing commanded over that bracket, before the
+phase's recording started (`exp1.still_settle_s`, `exp1.settle_s` per phase). With `STAIR_MODE`
+"sweep" the test phase's trajectory_meta is kind `sweep` (section 19).
 
 ## 7. Calls this layer depends on that have NOT run on hardware
 
@@ -673,7 +677,7 @@ Differences between the pig code and this layer (all deliberate unless noted):
 - Optional keys `axes_source` ("taught" / "stated") and `axes_base`; files without them still load
   and the summary says "source not recorded". The guided axis check and `axes_confirmed` are unchanged.
 
-## 18. Blocking-move staircases (exp1 `STAIR_MOVE_MODE = "move_pose"`, default; NEVER RUN ON HARDWARE)
+## 18. Blocking-move staircases (exp1 `STAIR_MOVE_MODE = "move_pose"`; the default is `"servo"`. Run once on the arm with the synthetic array, 14 Nov 2026; never with the real array)
 
 Operator decision: exp1's stepped runs use blocking `move_pose` instead of servo streaming;
 `"servo"` stays selectable (`EXP1_STAIR_MOVE_MODE`) for the at-rest jitter comparison. Other
@@ -717,3 +721,51 @@ regimes and experiments stream as before.
   the stop-before-pickup race, the monitor's false-positive rate under the 100 Hz pump, controller
   behaviour of movel for a combined rotation, the T7's flush time.
 
+
+## 19. Continuous sweep through home and the still settle wait (exp1; added 2026-11-15)
+
+Bench finding (2026-11-14): after every move the arm makes small joint hops (0.1-0.25 mm at the
+tool) for up to ~2.5 s, so the 2 s staircase holds are not stable levels, and a still set
+recorded right after a move can contain them.
+
+- **Sweep (`STAIR_MODE = "sweep"`, `EXP1_STAIR_MODE`).** A third staircase mode, translation
+  regimes only (`stair_axial`, `stair_lateral_x`, `stair_lateral_y`). The test phase is
+  `exp1_motion_regimes.sweep_trajectory`: home -> -`SWEEP_EXTENT_M` (lead-in), `SWEEP_CYCLES` x
+  (-extent -> +extent -> -extent), -extent -> home, each piece one `geometry.move_linear` at
+  `SWEEP_SPEED_M_S` with `EXCURSION_ACCEL_M_S2` (= `MOVE_ACCEL_M_S2`) raised-cosine ramps and no
+  hold, plus one repeated home sample at each end (validate_trajectory needs rest at both ends).
+  Home is crossed at cruise speed 2 x cycles times. Defaults 3 mm, 5 mm/s, 10 cycles: 26.96 s.
+  `stair_rotation` (added later the same day): the same legs as `geometry.rotate` pivots about
+  `ROT_AXIS_A` (A z) through the phantom point, +-`SWEEP_EXTENT_RAD` (2 deg) at
+  `SWEEP_ROT_SPEED_RAD_S` (2 deg/s) with `ROT_ACCEL_RAD_S2` ramps: 45.54 s; p stays at home, the
+  envelope's rotation / angular speed / TCP-excursion checks see the full +-extent. Refused:
+  `STAIR_MOVE_MODE = "move_pose"` (a sweep is one streamed path), `STAIR_REF_MOTION = "staircase"`
+  (not built). Reference and
+  drift are unchanged (still sets). Raw: checked against one board segment like a raw staircase
+  (the 27 s default fits at 50 and 10 Hz). On the axial regime the sweep goes `extent` toward the
+  array, which the from_home staircase (all +z) never does; `validate_trajectory` and the
+  runtime fence see the whole path, so a clearance that leaves less than `extent` refuses the run
+  before any device is touched.
+- **Run file of a sweep.** Motion id `<regime>-sweep-r<n>-<hash>` (file name
+  `exp1_stair-axial-sweep-r1-..._live_100hz_HHMMSS.h5`). `params.exp1`: `sweep` (bool),
+  `sweep_dof`, `sweep_extent_m`, `sweep_speed_m_s`, `sweep_cycles`, `sweep_accel_m_s2`, `sweep_axis`;
+  a rotation sweep has `sweep_extent_rad`, `sweep_speed_rad_s`, `sweep_accel_rad_s2` instead of the
+  `_m` keys, and in trajectory_meta `dof` "rotation", `extent_rad`, `speed_rad_s`, `accel_rad_s2`,
+  `center_m`, segments `from_rad` / `to_rad` (signed angle about `axis`); crossings are angle = 0.
+  `phases/test` trajectory_meta: kind `sweep`, `axis`, `extent_m`, `speed_m_s`, `accel_m_s2`,
+  `cycles`, `duration_s`, `home_crossings_s`, and `segments`, one per piece: `label` ("lead_in",
+  "c<NN>_plus" / "c<NN>_minus" = cycle NN moving toward +extent / -extent, "return_home"), `kind`
+  ("lead_in" | "pass" | "return_home"), `cycle`, `direction` (+1 / -1 along `axis`), `from_m`,
+  `to_m`, inclusive sample indices `i0` / `i1` into `trajectory/`, `t0_s` / `t1_s` from the first
+  sample. Host time of trajectory sample i = `stream_result.t_first` + i / rate_hz (the first
+  setpoint); `arm_log` (p_m, commanded_tcp) gives logged and commanded displacement on the same
+  clock as `live/host_t`. A pass splits at its home crossing into inbound (toward home) and outbound.
+- **Settle wait (`STILL_SETTLE_S`, `EXP1_STILL_SETTLE_S`, 5 s).** `PhaseSpec.settle_s`: in
+  `session.run`, after the phase's prompts and before `begin_phase`, HV on and the arm worker,
+  `_settle_still` sleeps `settle_s` with no motion command (the previous stream or move has ended
+  and the arm holds at home) while the pose logger keeps logging; the bracket is stored as the
+  phase attr `settle`. exp1 sets it on the still reference (`STAIR_REF_MOTION = "still"`) and the
+  drift phase of every staircase mode (from_home, cumulative, sweep; servo and move_pose); other
+  phases and experiments keep 0. The wait is a full `settle_s` from the moment it starts, whatever
+  came before (the approach home, the test phase's return, or nothing); time spent at the
+  operator's "go" prompt only adds to it. It adds wall time, not pulses.

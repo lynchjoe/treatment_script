@@ -9,7 +9,8 @@ records every packet on its own thread.
 
 Per phase (normally a reference phase, then a test phase with the same motion; exp1 live
 staircases end with a ROLE_DRIFT hold whose waveforms are fetched like a raw phase): validate
-the trajectory against the envelope and the measured pose, start the arm stream, run the
+the trajectory against the envelope and the measured pose, wait ``PhaseSpec.settle_s`` with the
+arm still at home and nothing commanded (exp1 still reference / drift), start the arm stream, run the
 array segments back to back while it streams, write each segment as it arrives, wait for
 the stream to end. The array and the arm are not hardware-synchronised: the arm starts
 first and the array follows; both are timestamped and aligned offline (common/sync.py).
@@ -31,6 +32,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import dataclasses
 import logging
 import os
 import signal
@@ -172,6 +174,10 @@ class PhaseSpec:
     :ivar reference_phase: for a test or drift phase, the phase holding its reference set
     :ivar move_plan: blocking moves instead of streaming ``trajectory`` (which then is the
         servo-equivalent nominal path, validated and stored but never sent); [] steps = arm still
+    :ivar settle_s: s the arm is left still at home, no motion command and the supply off, right
+        before this phase's arm start and acquisition (after its prompts), so that post-move joint
+        hops of whatever brought the arm home do not land in the recording; 0 = none. The wait
+        is logged in arm_log and its bracket stored in the phase attr ``settle``
     :ivar mode: "raw" (every waveform of every event, streamed to disk) or "live" (interrogation
         event only; a live "reference" phase saves its waveforms and loads the chosen reference
         into the boards; a live "test" phase returns board norms only; a live ROLE_DRIFT phase
@@ -186,6 +192,7 @@ class PhaseSpec:
     reference_phase: str = ""
     mode: str = C.MODE_RAW
     move_plan: arm_io.MovePlan | None = None
+    settle_s: float = 0.0
 
     @property
     def move_mode(self) -> str:
@@ -613,9 +620,10 @@ def run(experiment: str, phases: list[PhaseSpec], devices: Devices, calibration_
                                      f"for this run's acquisitions.", C.ENABLE_WORD)
                         hv_confirmed = True
                     pl = plans[ph.name]
+                    settled = _settle_still(ph.settle_s, plog) if ph.settle_s > 0 else None
                     writer.begin_phase(ph.name, ph.role, ph.events, ph.prf_hz, pl["program"], pl["n_per"],
                                        pl["n_seg"], ph.trajectory, tcps[ph.name], ph.reference_phase, mode=ph.mode,
-                                       move_mode=ph.move_mode)
+                                       move_mode=ph.move_mode, settle=settled)
                     source.hv_on()                                    # arm at home, every check and prompt done
                     try:
                         if ph.move_plan is None:
@@ -703,6 +711,26 @@ def run(experiment: str, phases: list[PhaseSpec], devices: Devices, calibration_
     return out_path
 
 
+def _settle_still(settle_s: float, plog: arm_io.PoseLogger) -> dict:
+    """Leave the arm still at home for ``settle_s`` (no command is sent; the pose logger keeps
+    logging). A first Ctrl-C raises KeyboardInterrupt from the sleep (no Transducer program runs).
+
+    :param settle_s: wait
+    :type settle_s: float, s
+    :param plog: running pose logger
+    :type plog: arm_io.PoseLogger
+    :returns: {"settle_s", "t0", "t1"}; t0 / t1 host perf_counter, the clock of arm_log and live
+    :rtype: dict
+    :raises RuntimeError: the pose logger stopped during the wait
+    """
+    t0 = time.perf_counter()
+    while time.perf_counter() - t0 < settle_s:
+        if plog.error is not None:
+            raise RuntimeError(f"pose logger stopped during the settle wait: {plog.error!r}")
+        time.sleep(0.02)
+    return {"settle_s": float(settle_s), "t0": t0, "t1": time.perf_counter()}
+
+
 def _measured(plog: arm_io.PoseLogger) -> np.ndarray:
     row = plog.latest()
     return np.asarray(row[3:9], float)
@@ -710,6 +738,9 @@ def _measured(plog: arm_io.PoseLogger) -> np.ndarray:
 
 def _phase_prompt(ph: PhaseSpec) -> str:
     """The operator's "go" prompt text for one phase."""
+    if ph.settle_s > 0:
+        return (f"[{ph.settle_s:g} s settle at home, arm still, before recording] "
+                + _phase_prompt(dataclasses.replace(ph, settle_s=0.0)))
     mp = ph.move_plan
     if mp is None:
         return (f"Phase {ph.name} ({ph.mode}): {ph.trajectory.duration_s:.1f} s of motion "
