@@ -37,6 +37,12 @@ Pipeline:
 
 Choices of this module where SPEC leaves room are marked [D] in the constants. All
 waveform arithmetic is float64 (decisions: the int16 wraparound bug).
+
+Separate from all of the above, the last section of the file ("PAPER-FAITHFUL RE-CREATION",
+functions ``paper_*``) is a self-contained implementation of the estimator exactly as Pernot 2004,
+Marquet 2006 and Marquet 2011 describe it, with nothing added: waveforms in, 3-D motion out
+(``paper_track``). The ``faithful`` flag of ``Mode`` above predates it and is not the same thing
+(it uses this module's gates, a +-1.5 T0 search and the LookBank band-pass).
 """
 
 from __future__ import annotations
@@ -1312,3 +1318,378 @@ def look_readout_bytes(looks: list, channels, fs: float, gate_s: float = GATE_S,
     pairs = {(e, el) for lk in looks for e in lk.evs for el in lk.rx}
     beams = {(lk.evs, b) for lk in looks for b in {board.get(el, -1) for el in lk.rx}}
     return 2 * n_s * len(pairs), 4 * n_s * len(beams)
+
+
+# ======================================================================================
+# PAPER-FAITHFUL RE-CREATION (self-contained; uses nothing above except numpy and F0_HZ)
+#
+#   [P04] Pernot, Tanter, Fink 2004, "3-D real-time motion correction in high-intensity focused
+#         ultrasound therapy", Ultrasound Med. Biol. 30(9) 1239-1249.
+#   [M06] Marquet, Pernot, Aubry, Tanter, Montaldo, Fink 2006, "In-vivo non-invasive motion tracking
+#         and correction in High Intensity Focused Ultrasound therapy", Proc. 28th IEEE EMBS 688-691.
+#   [M11] Marquet, Aubry, Pernot, Fink, Tanter 2011, "Optimal transcostal high-intensity focused
+#         ultrasound with combined real-time 3D movement tracking and correction", Phys. Med. Biol.
+#         56 7061-7080.
+#
+# What the papers specify, and what is implemented here, step by step:
+#   1. N sub-apertures, each a compact cluster of neighbouring elements (one centre element and its
+#      neighbours, [P04] Fig. 4), placed so the angles between beam axes are maximised
+#      ([P04] "Motion tracking/HIFU transducer setup").                       -> paper_subapertures
+#   2. Sum-and-delay receive focus at the common point ([P04] "3-D motion estimation principle").
+#                                                                             -> paper_beamform
+#   3. 1-D cross-correlation of the beamformed RF of two SUCCESSIVE acquisitions gives one time
+#      shift per sub-aperture; the correlation coefficient is the confidence index ([P04] Fig. 2,
+#      Fig. 8; [M06] II.A; [M11] 2.3).                                        -> paper_time_shifts
+#   4. t = (2/c) A d inverted by the SVD pseudo-inverse, computed once ([P04] eqs. 1-3; [M11]
+#      eqs. 3-6 are the same least squares as normal equations).              -> paper_sensitivity
+#   5. Each step is added to the running position ([M06] II.C "added to the initial position").
+#                                                                             -> paper_track_rf
+# Nothing else is done: no filtering, no apodisation, no rejection on the correlation coefficient,
+# no weighting, no keyframes, no prediction, no cycle-hop logic. None of the three papers states a
+# correlation window, a lag search range or a peak interpolation; those are parameters here and
+# their defaults are this module's reading (analysis_15Nov26/speckle_recreation_notes.md).
+#
+# One generalisation that is physics, not a refinement: the papers transmit from the sub-aperture
+# itself, so row i of A is 2 a_i. paper_sensitivity takes the transmit direction separately, so a
+# record whose transmit came from other elements uses a_tx + a_i (tx_vec=None gives the papers' 2 a_i).
+# ======================================================================================
+PAPER_N_SUB      = 4                                # [P04] Fig. 4, [M06] Fig. 3, [M11] 2.3 (N = 4)
+PAPER_N_EL       = 7                                # [P04]/[M06]: centre + 6; [M11] uses 4; [M06] receives on the centre only (1)
+PAPER_GATE_S     = 8.0 / F0_HZ                      # s, correlation window; NOT in the papers ("a few wavelengths", [P04] Results)
+PAPER_MAX_LAG_S  = 2.0e-6                           # s, lag search half-range; NOT in the papers
+PAPER_INTERP     = "parabolic"                      # peak location; NOT in the papers ("none" = sample peak)
+PAPER_COMPACT    = 1.15                             # candidate centre: farthest cluster member within this x the median (paper_subapertures)
+
+
+@dataclass
+class PaperTrack:
+    """Output of the paper-faithful tracker.
+
+    :ivar d_m: accumulated displacement since the first pulse, (n_pls, 3) m, array frame
+    :ivar step_m: displacement between successive pulses, (n_pls, 3) m; row 0 is zero
+    :ivar tau_s: per-sub-aperture time shift between successive pulses, (n_pls, n_sub) s; row 0 is zero
+    :ivar rho: correlation coefficient at the chosen lag, (n_pls, n_sub); row 0 is one
+    :ivar A_s_m: sensitivity matrix, (n_sub, 3) s/m: tau = A d
+    :ivar pinv_m_s: its pseudo-inverse, (3, n_sub) m/s
+    :ivar gate: (first sample, n samples, max lag in samples) of the correlation window
+    """
+    d_m: np.ndarray
+    step_m: np.ndarray
+    tau_s: np.ndarray
+    rho: np.ndarray
+    A_s_m: np.ndarray
+    pinv_m_s: np.ndarray
+    gate: tuple
+
+
+def paper_subapertures(xyz_m: np.ndarray, n_sub: int, n_el: int, working: np.ndarray | None = None,
+                       focus_m: np.ndarray = np.zeros(3), allow_overlap: bool = False) -> list:
+    """Sub-apertures as in [P04] Fig. 4: each is one centre element plus its ``n_el - 1`` nearest
+    working neighbours; the ``n_sub`` clusters are spread to maximise the angles between their
+    beam axes.
+
+    The papers give the criterion ("the angles between the beam axis of each subaperture were
+    maximised", [P04]) but no algorithm. Rule used here, deterministic:
+    1. Candidate centres are the working elements whose cluster is compact: the farthest member
+       is within PAPER_COMPACT x the median of that distance over all working elements. This
+       keeps centres that are surrounded by their neighbours ("one central element surrounded by
+       six", [P04]) and drops rim elements, whose nearest neighbours all lie to one side.
+    2. Start from the pair of candidates with the largest angle between axes, then repeatedly
+       add the candidate whose smallest angle to the clusters already chosen is largest
+       (farthest-point selection). Clusters share no element unless ``allow_overlap``.
+    For n_sub = 4 on an elliptical cap this gives four clusters just inside the rim, as in
+    [P04] Fig. 4.
+
+    :param xyz_m: receive element positions, array frame
+    :type xyz_m: ndarray (n_ch, 3) m
+    :param n_sub: number of sub-apertures (>= 3 for a 3-D estimate)
+    :type n_sub: int
+    :param n_el: elements per sub-aperture (1 = single element)
+    :type n_el: int
+    :param working: channels that may be used; None = all
+    :type working: ndarray (n_ch,) bool or None
+    :param focus_m: common focus
+    :type focus_m: ndarray (3,) m
+    :param allow_overlap: let clusters share elements (needed when n_sub x n_el approaches the
+        number of working elements; not something the papers do)
+    :type allow_overlap: bool
+    :returns: n_sub arrays of channel indices (rows of ``xyz_m``), centre element first
+    :rtype: list of ndarray (n_el,) int
+    :raises ValueError: if n_sub disjoint clusters do not fit and overlap is not allowed
+    """
+    xyz = np.asarray(xyz_m, float)
+    ok = np.ones(len(xyz), bool) if working is None else np.asarray(working, bool)
+    idx = np.flatnonzero(ok)
+    if n_el < 1 or n_el > len(idx):
+        raise ValueError("n_el must be between 1 and the number of working channels")
+    dist = np.linalg.norm(xyz[idx, None, :] - xyz[None, idx, :], axis=2)        # (n_ok, n_ok) m
+    order = np.argsort(dist, axis=1, kind="stable")[:, :n_el]                    # (n_ok, n_el), centre first
+    reach = np.take_along_axis(dist, order, axis=1).max(axis=1)                  # (n_ok,) m, centre to farthest member
+    cand = np.flatnonzero(reach <= PAPER_COMPACT * np.median(reach) + 1e-12)
+    members = idx[order[cand]]                                                   # (n_cand, n_el)
+    u = np.asarray(focus_m, float) - xyz                                         # (n_ch, 3)
+    u /= np.linalg.norm(u, axis=1, keepdims=True)
+    axes = u[members].mean(axis=1)                                               # (n_cand, 3)
+    axes /= np.linalg.norm(axes, axis=1, keepdims=True)
+    ang = np.arccos(np.clip(axes @ axes.T, -1.0, 1.0))                           # (n_cand, n_cand) rad
+    if allow_overlap:
+        usable = ~np.eye(len(cand), dtype=bool)
+    else:
+        usable = ~(members[:, None, :, None] == members[None, :, None, :]).any(axis=(2, 3))   # (n_cand, n_cand)
+    first = np.unravel_index(np.argmax(np.where(usable, ang, -1.0)), ang.shape)
+    chosen = [int(first[0]), int(first[1])] if n_sub >= 2 else [int(first[0])]
+    while len(chosen) < n_sub:
+        free = usable[:, chosen].all(axis=1)
+        if not free.any():
+            raise ValueError(f"only {len(chosen)} disjoint sub-apertures of {n_el} elements fit")
+        chosen.append(int(np.argmax(np.where(free, ang[:, chosen].min(axis=1), -1.0))))
+    return [members[k].copy() for k in chosen[:n_sub]]
+
+
+def paper_tx_vector(tx_xyz_m: np.ndarray, focus_m: np.ndarray = np.zeros(3)) -> np.ndarray:
+    """Transmit direction at the focus for a transmit that did NOT come from the sub-aperture:
+    the mean, over the firing elements, of the unit vector from element to focus.
+
+    For a focused aperture the phase fronts in the focal zone advance along this mean direction
+    and the arrival time changes by (mean unit vector) . d / c for a small displacement d; its
+    length is below one (mean cosine of the aperture). Not in the papers, whose transmit is the
+    sub-aperture itself.
+
+    :param tx_xyz_m: positions of the elements that fired
+    :type tx_xyz_m: ndarray (n_tx, 3) m
+    :param focus_m: tracked point
+    :type focus_m: ndarray (3,) m
+    :returns: a_tx, not normalised
+    :rtype: ndarray (3,)
+    """
+    u = np.asarray(focus_m, float) - np.asarray(tx_xyz_m, float)
+    return (u / np.linalg.norm(u, axis=1, keepdims=True)).mean(axis=0)
+
+
+def paper_sensitivity(xyz_m: np.ndarray, subs: list, c_m_s: float, focus_m: np.ndarray = np.zeros(3),
+                      tx_vec: np.ndarray | None = None) -> tuple:
+    """Matrix A of tau = A d and its SVD pseudo-inverse ([P04] eqs. 2-3, computed once).
+
+    Row i is (a_tx + a_i) / c with a_i the unit beam axis of sub-aperture i (centroid direction
+    of its elements' unit vectors to the focus, normalised as in [P04]). With ``tx_vec`` None the
+    transmit is the sub-aperture itself and the row is the papers' 2 a_i / c ([P04] eq. 1).
+
+    :param xyz_m: receive element positions
+    :type xyz_m: ndarray (n_ch, 3) m
+    :param subs: channel indices per sub-aperture (paper_subapertures)
+    :type subs: list of ndarray
+    :param c_m_s: sound speed
+    :type c_m_s: float
+    :param focus_m: common focus
+    :type focus_m: ndarray (3,) m
+    :param tx_vec: transmit direction (paper_tx_vector); None = pulse-echo on the sub-aperture
+    :type tx_vec: ndarray (3,) or None
+    :returns: (A (n_sub, 3) s/m, pinv(A) (3, n_sub) m/s, beam axes (n_sub, 3))
+    :rtype: tuple
+    """
+    xyz = np.asarray(xyz_m, float)
+    axes = []
+    for s in subs:
+        u = np.asarray(focus_m, float) - xyz[np.asarray(s, int)]
+        a = (u / np.linalg.norm(u, axis=1, keepdims=True)).mean(axis=0)
+        axes.append(a / np.linalg.norm(a))
+    axes = np.array(axes)                                                        # (n_sub, 3)
+    A = (2.0 * axes if tx_vec is None else axes + np.asarray(tx_vec, float)[None, :]) / c_m_s
+    U, w, Vt = np.linalg.svd(A, full_matrices=False)                             # A = U diag(w) Vt
+    pinv = Vt.T @ np.diag(1.0 / w) @ U.T                                         # [P04] eq. 3
+    return A, pinv, axes
+
+
+def paper_beamform(wfs: np.ndarray, xyz_m: np.ndarray, subs: list, fs_hz: float, c_m_s: float,
+                   focus_m: np.ndarray = np.zeros(3)) -> np.ndarray:
+    """Classical sum-and-delay receive focus of every sub-aperture at the common point ([P04]).
+
+    Each channel is advanced by its extra path to the focus relative to the sub-aperture mean,
+    rounded to a whole sample, and the channels are summed with equal weights. For elements on
+    a sphere centred on the focus the delays are zero and this is a plain sum.
+
+    :param wfs: channel records
+    :type wfs: ndarray (n_pls, n_ch, n_sample), any real dtype (int16 is widened here)
+    :param xyz_m: receive element positions
+    :type xyz_m: ndarray (n_ch, 3) m
+    :param subs: channel indices per sub-aperture
+    :type subs: list of ndarray
+    :param fs_hz: sampling rate
+    :type fs_hz: float
+    :param c_m_s: sound speed
+    :type c_m_s: float
+    :param focus_m: receive focus
+    :type focus_m: ndarray (3,) m
+    :returns: beamformed RF
+    :rtype: ndarray (n_pls, n_sub, n_sample) float32
+    """
+    n_pls, _, n_s = wfs.shape
+    rf = np.zeros((n_pls, len(subs), n_s), np.float32)                           # (n_pls, n_sub, n_sample)
+    for i, s in enumerate(subs):
+        s = np.asarray(s, int)
+        r = np.linalg.norm(np.asarray(xyz_m, float)[s] - np.asarray(focus_m, float), axis=1)
+        shift = np.rint((r - r.mean()) / c_m_s * fs_hz).astype(int)              # (n_el,) samples to advance
+        if not shift.any():
+            rf[:, i] = wfs[:, s].sum(axis=1, dtype=np.float32)
+            continue
+        for ch, k in zip(s, shift):
+            if k >= 0:
+                rf[:, i, :n_s - k] += wfs[:, ch, k:]
+            else:
+                rf[:, i, -k:] += wfs[:, ch, :n_s + k]
+    return rf
+
+
+def paper_time_shifts(rf: np.ndarray, i0: int, n_win: int, max_lag: int, interp: str = PAPER_INTERP) -> tuple:
+    """Time shift of every pulse against the pulse before it, per sub-aperture, by 1-D
+    cross-correlation ([P04] Fig. 2).
+
+    Both pulses are gated to the same window [i0, i0 + n_win), the window means are removed,
+    and the cross-correlation r(m) = sum_i a[i] b[i + m] of the two gated segments (zero outside
+    the gate) is normalised by |a| |b|. The shift is the lag of the maximum within
+    [-max_lag, max_lag], the correlation coefficient is that maximum. A positive shift is a later
+    echo. With ``interp`` "parabolic" the maximum is refined by the parabola through it and its
+    two neighbours (not at the ends of the search range); "none" keeps the sample lag.
+
+    Why this form of "1-D cross-correlation" (the papers give no formula): it is the plain
+    cross-correlation of two recorded segments, it needs no samples outside the gate, and it is
+    exactly symmetric for identical inputs, so a still target gives exactly zero shift. The
+    alternative (a fixed reference window slid along the current record) is not symmetric when
+    the echo amplitude changes across the gate; with a strong reflector at the gate edge it
+    returned a constant non-zero interpolated shift at rest (1.5 mm/s of drift on the 15 Nov 2026
+    runs), which is an artefact of the estimator, not of the method.
+
+    Known properties, left as they are: the overlap shrinks with |m|, pulling the peak slightly
+    toward zero lag; a three-point parabola on a carrier sampled at fs/f0 points per period
+    underestimates sub-sample shifts by the factor w sin(w) / (2 (1 - cos w)), w = 2 pi f0 / fs
+    (0.925 at 750 kHz and 5 MHz).
+
+    :param rf: beamformed RF
+    :type rf: ndarray (n_pls, n_sub, n_sample)
+    :param i0: first sample of the correlation window
+    :type i0: int
+    :param n_win: window length, samples
+    :type n_win: int
+    :param max_lag: search half-range, samples (below n_win)
+    :type max_lag: int
+    :param interp: "parabolic" or "none"
+    :type interp: str
+    :returns: (shift (n_pls, n_sub) in samples, correlation coefficient (n_pls, n_sub)); row 0
+        is (0, 1)
+    :rtype: tuple
+    :raises ValueError: if the window does not fit in the record or max_lag >= n_win
+    """
+    n_pls, n_sub, n_s = rf.shape
+    if i0 < 0 or i0 + n_win > n_s or not 0 <= max_lag < n_win:
+        raise ValueError("correlation window does not fit in the record, or max_lag >= n_win")
+    if interp not in ("parabolic", "none"):
+        raise ValueError("interp must be 'parabolic' or 'none'")
+    shift = np.zeros((n_pls, n_sub))
+    rho = np.ones((n_pls, n_sub))
+    if n_pls < 2:
+        return shift, rho
+    g = rf[:, :, i0:i0 + n_win].astype(np.float64)                               # (n_pls, n_sub, n_win)
+    g -= g.mean(axis=2, keepdims=True)
+    g /= np.linalg.norm(g, axis=2, keepdims=True) + 1e-30
+    a, b = g[:-1], g[1:]                                                         # previous, current
+    cc = np.empty((n_pls - 1, n_sub, 2 * max_lag + 1))                           # (n_pls-1, n_sub, n_lag)
+    for j, m in enumerate(range(-max_lag, max_lag + 1)):
+        if m >= 0:
+            cc[:, :, j] = (a[:, :, :n_win - m] * b[:, :, m:]).sum(axis=2)
+        else:
+            cc[:, :, j] = (a[:, :, -m:] * b[:, :, :n_win + m]).sum(axis=2)
+    j = cc.argmax(axis=2)                                                        # (n_pls-1, n_sub)
+    peak = np.take_along_axis(cc, j[..., None], axis=2)[..., 0]
+    frac = np.zeros(j.shape)
+    if interp == "parabolic":
+        inner = (j > 0) & (j < 2 * max_lag)
+        jm, jp = np.clip(j - 1, 0, 2 * max_lag), np.clip(j + 1, 0, 2 * max_lag)
+        ym = np.take_along_axis(cc, jm[..., None], axis=2)[..., 0]
+        yp = np.take_along_axis(cc, jp[..., None], axis=2)[..., 0]
+        den = ym - 2.0 * peak + yp
+        good = inner & (den < 0)
+        frac[good] = 0.5 * (ym[good] - yp[good]) / den[good]
+    shift[1:] = j - max_lag + frac
+    rho[1:] = peak
+    return shift, rho
+
+
+def paper_track_rf(rf: np.ndarray, fs_hz: float, t_rx_start_s: float, A_s_m: np.ndarray, pinv_m_s: np.ndarray,
+                   gate_centre_s: float, gate_len_s: float = PAPER_GATE_S, max_lag_s: float = PAPER_MAX_LAG_S,
+                   interp: str = PAPER_INTERP) -> PaperTrack:
+    """Steps 3-5 of the papers on already beamformed RF: successive cross-correlation, one
+    matrix multiplication per pulse ([P04] eq. 3), running sum ([M06] II.C).
+
+    :param rf: beamformed RF (paper_beamform)
+    :type rf: ndarray (n_pls, n_sub, n_sample)
+    :param fs_hz: sampling rate
+    :type fs_hz: float
+    :param t_rx_start_s: time of sample 0 after the fire
+    :type t_rx_start_s: float
+    :param A_s_m: sensitivity matrix (paper_sensitivity)
+    :type A_s_m: ndarray (n_sub, 3) s/m
+    :param pinv_m_s: its pseudo-inverse
+    :type pinv_m_s: ndarray (3, n_sub) m/s
+    :param gate_centre_s: centre of the correlation window, after the fire
+    :type gate_centre_s: float
+    :param gate_len_s: window length
+    :type gate_len_s: float
+    :param max_lag_s: lag search half-range
+    :type max_lag_s: float
+    :param interp: "parabolic" or "none" (paper_time_shifts)
+    :type interp: str
+    :returns: track
+    :rtype: PaperTrack
+    """
+    n_win = int(round(gate_len_s * fs_hz))
+    max_lag = int(round(max_lag_s * fs_hz))
+    i0 = int(round((gate_centre_s - gate_len_s / 2 - t_rx_start_s) * fs_hz))
+    shift, rho = paper_time_shifts(rf, i0, n_win, max_lag, interp)
+    tau = shift / fs_hz                                                          # (n_pls, n_sub) s
+    step = tau @ np.asarray(pinv_m_s).T                                          # (n_pls, 3) m
+    return PaperTrack(np.cumsum(step, axis=0), step, tau, rho, np.asarray(A_s_m), np.asarray(pinv_m_s),
+                      (i0, n_win, max_lag))
+
+
+def paper_track(wfs: np.ndarray, xyz_m: np.ndarray, fs_hz: float, t_rx_start_s: float, c_m_s: float, subs: list,
+                gate_centre_s: float, gate_len_s: float = PAPER_GATE_S, max_lag_s: float = PAPER_MAX_LAG_S,
+                interp: str = PAPER_INTERP, focus_m: np.ndarray = np.zeros(3),
+                tx_vec: np.ndarray | None = None) -> PaperTrack:
+    """The whole estimator of [P04]/[M06]/[M11]: waveforms in, 3-D motion out.
+
+    paper_beamform -> paper_time_shifts between successive pulses -> pseudo-inverse -> running
+    sum. For records too large for memory, beamform in chunks with paper_beamform, concatenate
+    and call paper_track_rf (identical result).
+
+    :param wfs: channel records, one pulse per acquisition
+    :type wfs: ndarray (n_pls, n_ch, n_sample)
+    :param xyz_m: receive element positions, array frame
+    :type xyz_m: ndarray (n_ch, 3) m
+    :param fs_hz: sampling rate
+    :type fs_hz: float
+    :param t_rx_start_s: time of sample 0 after the fire
+    :type t_rx_start_s: float
+    :param c_m_s: sound speed
+    :type c_m_s: float
+    :param subs: sub-aperture specification: channel indices per sub-aperture (paper_subapertures)
+    :type subs: list of ndarray
+    :param gate_centre_s: centre of the correlation window, after the fire
+    :type gate_centre_s: float
+    :param gate_len_s: window length
+    :type gate_len_s: float
+    :param max_lag_s: lag search half-range
+    :type max_lag_s: float
+    :param interp: "parabolic" or "none"
+    :type interp: str
+    :param focus_m: common focus of the sub-apertures
+    :type focus_m: ndarray (3,) m
+    :param tx_vec: transmit direction if the transmit was not the sub-aperture's own
+        (paper_tx_vector); None = the papers' pulse-echo, rows 2 a_i / c
+    :type tx_vec: ndarray (3,) or None
+    :returns: per pulse: displacement (m, array frame), per-sub-aperture time shifts and
+        correlation coefficients
+    :rtype: PaperTrack
+    """
+    A, pinv, _ = paper_sensitivity(xyz_m, subs, c_m_s, focus_m, tx_vec)
+    rf = paper_beamform(wfs, xyz_m, subs, fs_hz, c_m_s, focus_m)
+    return paper_track_rf(rf, fs_hz, t_rx_start_s, A, pinv, gate_centre_s, gate_len_s, max_lag_s, interp)

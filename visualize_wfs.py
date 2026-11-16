@@ -83,7 +83,7 @@ from rcvproc.visualize.interactive import STYLE_CMAPS as CMAPS
 from rcvproc.visualize.interactive import launch as _rcv_launch
 from rcvproc.visualize.interactive import view as _rcv_view
 
-SAVE_DIR = Path("/Users/joel/research/treatment_script/liver_dose_2026/save_data")
+SAVE_DIR = Path("/Users/joel/research/treatment_script/muscle_dose_2026/save_data")
 
 TRACES = MODE_TRACES
 WAVEFIELD = MODE_WAVEFIELD
@@ -409,10 +409,10 @@ if __name__ == "__main__":
     # list_saves()
 
     main(
-        named("liver_dose_PPL_5_loc_01_0"),   # newest, oldest, or named("...")
+        named("muscle_S2_99_3_loc_2_0"),   # newest, oldest, or named("...")
         pulses                  = (0, 100),       # (start, stop), or None for all of them
         samp_freq_mhz           = None,           # MHz; None reads it out of the file
         mode                    = WAVEFIELD,      # TRACES or WAVEFIELD
         cmap                    = "viridis",      # wavefield colormap; see CMAPS
-        collapse_window_samples = None,           # samples, (start, stop) CF collapse search; None: no marker
+        collapse_window_samples = (625, 1750),           # samples, (start, stop) CF collapse search; None: no marker
     )

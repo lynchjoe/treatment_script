@@ -1,0 +1,121 @@
+video /Volumes/T7/VPETS_invitro/exp2/vpets/2026_NOV/15/Image18.wmv
+ruler: 0.23332 mm/px (4.286 px/mm), 0 cm tick at row 108.56 px
+ROI x 440-540 px (23.3 mm wide), rows 350-393 px at t0 (10.0 mm tall); T = 0.5; squared = False; depth resolution 14.6 um
+frames 3570 at 30 fps container (119.00 s); z_i(t0) = 62.49 mm; dz_i range -4.944 .. +0.496 mm
+tracking failures (no crossing in ROI): 0; II-D jumps |z_i(t)-z_i(t-dt)| >= 1.0 mm: 0; largest frame-to-frame step 0.627 mm
+true update rate: 13.55 Hz from the frame-difference spectrum, 12.92 Hz by counting 'new image' frames while moving; bit-identical consecutive frames in the ROI columns: 22
+
+arm log exp2_resp-r1-9700ca15_armonly_141834.h5: 17079 samples, -5.18 .. 131.56 s on the trajectory clock; 30 planned breaths, last ends 128.14 s
+
+video: 28 breath peaks, first at 2.70 s, last at 116.60 s; peak dz_i 3.94 .. 4.94 mm
+match against logged x peaks (30 found):
+   start at breath  1: spacing rms   101.9 ms, height corr -0.137, mean peak-time difference +0.210 s
+   start at breath  2: spacing rms    47.3 ms, height corr +0.995, mean peak-time difference +4.426 s
+   start at breath  3: spacing rms   102.3 ms, height corr -0.199, mean peak-time difference +8.652 s
+match against logged y peaks (30 found):
+   start at breath  1: spacing rms   103.2 ms, height corr -0.130, mean peak-time difference +0.170 s
+   start at breath  2: spacing rms    43.9 ms, height corr +0.998, mean peak-time difference +4.386 s
+   start at breath  3: spacing rms   104.5 ms, height corr -0.184, mean peak-time difference +8.610 s
+match against logged z peaks (30 found):
+   start at breath  1: spacing rms    90.2 ms, height corr -0.138, mean peak-time difference +0.335 s
+   start at breath  2: spacing rms    32.0 ms, height corr +0.997, mean peak-time difference +4.552 s
+   start at breath  3: spacing rms    98.5 ms, height corr -0.197, mean peak-time difference +8.777 s
+height pattern vs planned amp_scale, start breath 2: corr +0.998
+=> first video breath is logged breath 2; video holds breath peaks 2..29 of 30
+
+first frame of motion: quiet window 37 frames, std 0.0224 mm; |dz_i| > 5 sigma = 0.112 mm first at frame 49 (t_video = 1.633 s)
+offset step 0 (first-motion frame = planned inhale start of breath 2, 5.800 s): t_arm = t_video +4.167 s
+offset step 1: gain on z 0.6887; logged 0.689*z passes 0.112 mm at 6.184 s (384 ms after planned start) => t_arm = t_video +4.5504 s
+offset step 2: gain on z 1.0254; logged 1.025*z passes 0.112 mm at 6.064 s (264 ms after planned start) => t_arm = t_video +4.4303 s
+offset step 3: gain on z 1.0101; logged 1.010*z passes 0.112 mm at 6.064 s (264 ms after planned start) => t_arm = t_video +4.4303 s
+ALIGNMENT: t_arm = t_video +4.4303 s (video frame 0 is at 4.430 s on the trajectory clock, host_t 3527782.707); video spans 4.43 .. 123.40 s of a trajectory ending at 128.14 s
+breaths wholly inside the video: 27; cut off at the end: 1; lead-in rest seen before breath 2: 1.37 s
+
+regression of dz_i on the logged components (first-motion alignment):
+   x only : dz_i = -1.1611 x +0.0830 mm, R2 = 0.94931, rms residual 0.3386 mm
+   y only : dz_i = -0.3119 y +0.0767 mm, R2 = 0.94531, rms residual 0.3517 mm
+   z only : dz_i = +1.0101 z -0.0052 mm, R2 = 0.95744, rms residual 0.3102 mm
+   x-y path direction u = [0.2598, 0.9657] and z: dz_i = -0.1458 u +0.5633 z +0.0704 mm, R2 = 0.99163, rms residual 0.1376 mm
+   x, y, z (minimum norm; condition number of the logged x, y, z 124): dz_i = +0.5903 x -0.3039 y +0.5840 z +0.0676 mm, R2 = 0.99194, rms residual 0.1350 mm
+   RMS of dz_i - logged z (gain 1, no offset): 0.3109 mm over 3570 frames
+   same fits against a global time shift (timing error and x-y coupling are confounded,
+   because x-y leads z within each breath):
+      video assumed  -150 ms late: z-only gain 1.0146 rms 0.2771 mm | u,z coef +0.1302, +1.4134 rms 0.1228 mm | unit-gain z rms 0.2782 mm
+      video assumed  -100 ms late: z-only gain 1.0295 rms 0.1108 mm | u,z coef +0.0415, +1.1565 rms 0.0777 mm | unit-gain z rms 0.1197 mm
+      video assumed   -50 ms late: z-only gain 1.0279 rms 0.1376 mm | u,z coef -0.0515, +0.8702 rms 0.0964 mm | unit-gain z rms 0.1441 mm
+      video assumed    +0 ms late: z-only gain 1.0101 rms 0.3102 mm | u,z coef -0.1458, +0.5633 rms 0.1376 mm | unit-gain z rms 0.3109 mm
+      video assumed   +50 ms late: z-only gain 0.9763 rms 0.4883 mm | u,z coef -0.2394, +0.2429 rms 0.1727 mm | unit-gain z rms 0.4897 mm
+      video assumed  +100 ms late: z-only gain 0.9280 rms 0.6586 mm | u,z coef -0.3296, -0.0820 rms 0.1967 mm | unit-gain z rms 0.6670 mm
+      video assumed  +150 ms late: z-only gain 0.8664 rms 0.8174 mm | u,z coef -0.4137, -0.4012 rms 0.2121 mm | unit-gain z rms 0.8403 mm
+   the z-only fit is best with the video -80 ms late: gain 1.0309, R2 = 0.99724, rms 0.0790 mm; unit-gain rms 0.0919 mm; (u, z) there: +0.0046 u +1.0450 z, rms 0.0785 mm
+   'shape' alignment used as the alternative below: t_arm = t_video +4.5103 s
+
+residual lag per breath (shift of dz_i that best fits gain*logged z; + = video late):
+   -72 -70 -70 -72 -68 -68 -64 -64 -62 -82 -82 -84 -84 -80 -82 -78 -78 -74 -72 -98 -94 -96 -94 -92 -92 -90 -86 -86  ms
+   n=28 median=-81 mean=-79.8 std=10.4 min=-98 max=-62 ms
+   linear trend -236 ppm (-26.8 ms from the first to the last breath); scatter about the trend 6.6 ms
+   peak-time difference video - logged z: n=28 median=-121 mean=-122 std=27.2 min=-180 max=-77.2 ms
+
+rest noise: 936 frames in 29 rests (each trimmed 0.4 s / 0.2 s at start / end)
+   std of dz_i over all rest frames 0.0372 mm (mean +0.0014 mm); pooled within-rest std 0.0340 mm; rest means range -0.043 .. +0.033 mm; largest |dz_i| at rest 0.087 mm
+   error against the logged motion: rms(dz_i - logged z) = 0.3109 mm; rms residual of the z fit 0.3102 mm; of the (u, z) fit 0.1376 mm
+
+logged onset used: planned inhale start (trajectory_meta start_s). For reference the logged 3-D displacement first exceeds 0.05 mm n=30 median=42.8 mean=69.9 std=71.2 min=3.95 max=203 ms after it
+criterion |dz_i| > 0.112 mm (3 sigma):
+   delay after planned inhale start: n=28 median=256 mean=256 std=26.5 min=177 max=305 ms
+   logged 3-D displacement at detection: n=28 median=0.0966 mean=0.0956 std=0.0177 min=0.0418 max=0.131 mm
+   logged x, y, z at detection (median): -0.014, +0.012, +0.092 mm
+   already past the level at the frame before onset: 0 breaths; rest frames past the level: 0 of 936
+criterion |dz_i| > 0.186 mm (5 sigma):
+   delay after planned inhale start: n=28 median=402 mean=396 std=37.2 min=330 max=464 ms
+   logged 3-D displacement at detection: n=28 median=0.213 mean=0.216 std=0.0387 min=0.156 max=0.342 mm
+   logged x, y, z at detection (median): -0.104, +0.039, +0.157 mm
+   already past the level at the frame before onset: 0 breaths; rest frames past the level: 0 of 936
+criterion |dz_i| >= 1.000 mm (1 mm gate):
+   delay after planned inhale start: n=28 median=910 mean=911 std=34.4 min=842 max=966 ms
+   logged 3-D displacement at detection: n=28 median=6.61 mean=6.6 std=0.442 min=5.84 max=7.56 mm
+   logged x, y, z at detection (median): +1.690, +6.362, -0.588 mm
+   already past the level at the frame before onset: 0 breaths; rest frames past the level: 0 of 936
+per breath: index, amp_scale, then delay (ms) / 3-D displacement (mm) for 3 sigma, 5 sigma, 1 mm gate
+    2 1.069     264 /  0.12       330 /  0.16       864 /  6.91 
+    3 0.883     290 /  0.09       390 /  0.19       957 /  6.85 
+    4 1.068     242 /  0.11       342 /  0.16       909 /  6.79 
+    5 0.922     297 /  0.09       464 /  0.34       964 /  7.43 
+    6 0.947     257 /  0.11       357 /  0.18       957 /  6.83 
+    7 1.040     256 /  0.13       356 /  0.22       889 /  7.56 
+    8 0.944     206 /  0.11       406 /  0.22       940 /  7.15 
+    9 0.976     257 /  0.11       390 /  0.19       924 /  7.11 
+   10 0.856     273 /  0.11       406 /  0.22       873 /  5.88 
+   11 1.023     249 /  0.10       382 /  0.19       916 /  6.94 
+   12 0.974     260 /  0.08       426 /  0.21       926 /  6.42 
+   13 0.926     249 /  0.11       449 /  0.27       916 /  6.36 
+   14 1.031     242 /  0.09       409 /  0.24       876 /  6.69 
+   15 0.920     305 /  0.10       438 /  0.24       938 /  6.42 
+   16 0.954     302 /  0.10       436 /  0.24       902 /  6.45 
+   17 0.881     269 /  0.10       402 /  0.20       902 /  5.98 
+   18 0.943     269 /  0.12       402 /  0.22       936 /  6.65 
+   19 0.897     265 /  0.10       432 /  0.26       898 /  6.62 
+   20 0.910     276 /  0.10       409 /  0.22       942 /  6.44 
+   21 1.023     248 /  0.07       381 /  0.21       881 /  6.09 
+   22 0.914     242 /  0.08       409 /  0.20       909 /  5.84 
+   23 0.962     222 /  0.08       356 /  0.21       856 /  5.94 
+   24 1.076     242 /  0.09       342 /  0.20       909 /  6.84 
+   25 1.071     256 /  0.08       356 /  0.19       856 /  6.60 
+   26 1.017     242 /  0.08       376 /  0.22       842 /  6.22 
+   27 0.974     177 /  0.04       344 /  0.16       910 /  6.16 
+   28 0.914     266 /  0.08       433 /  0.21       966 /  7.02 
+   29 0.887     256 /  0.09       456 /  0.28       956 /  6.56 
+   (* = already past the level before onset, so the delay is not a detection)
+same criteria with the 'shape' alignment (t_arm = t_video +4.5103 s), i.e. if the -80 ms is an error of the first-motion alignment and not a property of the tracker:
+   3 sigma: delay n=28 median=336 mean=336 std=26.5 min=257 max=385 ms
+   3 sigma: logged 3-D displacement at detection n=28 median=0.152 mean=0.155 std=0.0243 min=0.11 max=0.204 mm; median x, y, z -0.087, +0.002, +0.118 mm
+   5 sigma: delay n=28 median=482 mean=476 std=37.2 min=410 max=544 ms
+   5 sigma: logged 3-D displacement at detection n=28 median=0.441 mean=0.468 std=0.168 min=0.232 max=0.813 mm; median x, y, z +0.047, +0.356, +0.246 mm
+   1 mm gate: delay n=28 median=990 mean=991 std=34.4 min=922 max=1.05e+03 ms
+   1 mm gate: logged 3-D displacement at detection n=28 median=8.63 mean=8.64 std=0.563 min=7.6 max=9.93 mm; median x, y, z +2.180, +8.264, -1.136 mm
+wrote /Users/joel/research/treatment_script/vpets_in_vitro_2026/analysis_15Nov26/figures/exp2/edge_roi_signal_image18.png
+wrote /Users/joel/research/treatment_script/vpets_in_vitro_2026/analysis_15Nov26/figures/exp2/edge_track_vs_arm_image18.png
+wrote /Users/joel/research/treatment_script/vpets_in_vitro_2026/analysis_15Nov26/figures/exp2/edge_track_scatter_image18.png
+wrote /Users/joel/research/treatment_script/vpets_in_vitro_2026/analysis_15Nov26/figures/exp2/edge_rest_noise_image18.png
+wrote /Users/joel/research/treatment_script/vpets_in_vitro_2026/analysis_15Nov26/edge_track_image18.csv
+wrote /Users/joel/research/treatment_script/vpets_in_vitro_2026/analysis_15Nov26/edge_track_image18_aligned.csv

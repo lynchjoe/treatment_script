@@ -2,14 +2,17 @@ import numpy as np
 import h5py
 import matplotlib.pyplot as plt
 import glob
+import io
 import itertools
+import sys
+from contextlib import redirect_stdout
 from pathlib import Path
 
 from histotripsy.server import Transducer
 from histotripsy.utils.geometry.steering import HCP
 from histotripsy.utils.plotting.dataFiles import TreatmentMetaData
 
-from damage_fit import characterize
+from damage_fit import characterize, free_path
 from dose_plan import ppl_for_target
 
 def steering_locs() -> np.ndarray:
@@ -41,7 +44,7 @@ ORIGIN      = np.zeros(3)                   # mm, center of that volume
 SEED        = 42                            # keeps the shuffle reproducible
 locs = steering_locs()
 N_LOC       = len(locs)
-PPL         = 30
+PPL         = 812
 
 # ========== Power Supply ========== 
 PS_VOLTAGE = 65         # V
@@ -64,13 +67,17 @@ ACQ_FREQ    = 5e6           # Hz
 ACQ_GAIN    = 2
 
 # ========== Characterization ==========
-N_CHAR          = 1000          # pulses per characterization point
+N_CHAR          = 2000          # pulses per characterization point
 CHAR_FILES      = [             # one bulk-save .h5 per characterization point
-    # SAVE_DIR / "<patient_id>_loc_<loc_name>_0.h5",
+    SAVE_DIR / "muscle_S2_99_6_loc_1_0.h5",
+    SAVE_DIR / "muscle_S2_99_6_loc_2_0.h5",
+    SAVE_DIR / "muscle_S2_99_6_loc_3_0.h5",
 ]
-NUC_SAMPLE      = None          # samples, fixed nucleation for every pulse
-COLLAPSE_WINDOW = None          # samples, (start, stop) of the CF collapse search
-TARGET_DAMAGE   = 0.9           # damage fraction a single location must reach
+NUC_SAMPLE      = 250           # samples, fixed nucleation for every pulse
+COLLAPSE_WINDOW = (625, 1750)   # samples, (start, stop) of the CF collapse search
+TARGET_DAMAGE   = 0.99           # damage fraction a single location must reach
+TARGET_SPRING   = 2             # 1: fast network, 2: slow network, None: combined
+FIT_PULSES      = (0, 2000)     # pulse indices, (start, stop) fitted; None for all
 FIT_SEED        = 0             # differential-evolution seed of the fits
 
 def transducer_startup(saveH5: bool, md: TreatmentMetaData) -> Transducer:
@@ -175,14 +182,14 @@ def volume_treatment(t: Transducer, locs: np.ndarray, ppl: int = PPL) -> None:
                     elements        = ELE_TREAT
                 )
                 # s2.at_usec(ACQ_DELAY)
-                s2.beginDataAcq(
-                    duration_usec       = ACQ_DUR,
-                    sampling_freq       = ACQ_FREQ,
-                    transfer_data       = "after_loop",
-                    start_wrt_nuc       = -50e-6,
-                    match_firing_phase  = 2,
-                    gain                = ACQ_GAIN
-                )
+                # s2.beginDataAcq(
+                #     duration_usec       = ACQ_DUR,
+                #     sampling_freq       = ACQ_FREQ,
+                #     transfer_data       = "after_loop",
+                #     start_wrt_nuc       = -50e-6,
+                #     match_firing_phase  = 2,
+                #     gain                = ACQ_GAIN
+                # )
                 # s2.at_sec(1.0 / PRF_TREAT)
                 s2.at_sec(max(0.0, 1.0 / PRF_TREAT - N_BURST/PRF_BURST ))
 
@@ -269,34 +276,67 @@ def test_dataAcq(t: Transducer, n_pulses: int = N_CHAR) -> None:
 
     t.executeCommand(name="ppl_loop", return_now=0)
 
-def plan_dose(patient_id: str) -> int:
+def plan_dose(patient_id: str) -> int | None:
     """Fit the characterization points and turn the result into a PPL.
 
-    Needs no hardware. Runs `damage_fit.characterize` on CHAR_FILES, then
-    `dose_plan.ppl_for_target` on the lattice of CLOUD and OVERLAP; the
-    parameter table is written next to the data, and the figures are left
-    for the caller to show.
+    Needs no hardware. Runs `damage_fit.characterize` on CHAR_FILES with the
+    target on TARGET_SPRING, then `dose_plan.ppl_for_target` on the lattice of
+    CLOUD and OVERLAP. Written to SAVE_DIR: the parameter table
+    (<patient_id>_2spring_params.csv), the per-point lifespan fits
+    (<patient_id>_ls.png), the damage curves (<patient_id>_dmgPred.png) and
+    the printed report (plan.txt). An existing file is never overwritten; a
+    `_<k>` suffix is added instead. The figures also stay open for the caller
+    to show, including when the target is never reached.
 
-    :param patient_id: names the parameter table, <patient_id>_2spring_params.csv
+    :param patient_id: prefix of the table and figure names
     :type patient_id: str
 
-    :returns: PPL to enter in the PPL constant
-    :rtype: int
+    :returns: PPL to enter in the PPL constant; None when the mean damage
+        never reaches TARGET_DAMAGE
+    :rtype: int | None
     """
     if NUC_SAMPLE is None or COLLAPSE_WINDOW is None or not CHAR_FILES:
         raise ValueError("set CHAR_FILES, NUC_SAMPLE and COLLAPSE_WINDOW first")
 
-    res = characterize(
-        paths                   = CHAR_FILES,
-        collapse_window_samples = COLLAPSE_WINDOW,
-        nuc_sample              = NUC_SAMPLE,
-        target_damage           = TARGET_DAMAGE,
-        csv_path                = SAVE_DIR / f"{patient_id}_2spring_params.csv",
-        seed                    = FIT_SEED,
-    )
-    if res.n_target < 0:
-        raise RuntimeError(f"mean damage never reaches {TARGET_DAMAGE}")
-    return ppl_for_target(res.n_target, CLOUD, OVERLAP)
+    report = io.StringIO()
+    with redirect_stdout(_Tee(sys.stdout, report)):
+        res = characterize(
+            paths                   = CHAR_FILES,
+            collapse_window_samples = COLLAPSE_WINDOW,
+            nuc_sample              = NUC_SAMPLE,
+            target_damage           = TARGET_DAMAGE,
+            csv_path                = SAVE_DIR / f"{patient_id}_2spring_params.csv",
+            spring                  = TARGET_SPRING,
+            pulses                  = FIT_PULSES,
+            seed                    = FIT_SEED,
+        )
+        if res.n_target < 0:
+            print(f"  no PPL: mean damage never reaches {TARGET_DAMAGE}")
+            ppl = None
+        else:
+            ppl = ppl_for_target(res.n_target, CLOUD, OVERLAP)
+
+    fig_ls, fig_dmg = res.figures
+    fig_ls.savefig(free_path(SAVE_DIR / f"{patient_id}_ls.png"), dpi=150)
+    fig_dmg.savefig(free_path(SAVE_DIR / f"{patient_id}_dmgPred.png"), dpi=150)
+    with open(free_path(SAVE_DIR / "plan.txt"), "x") as fh:
+        fh.write(report.getvalue())
+    return ppl
+
+class _Tee(io.TextIOBase):
+    """Text stream that writes to every stream it was given."""
+
+    def __init__(self, *streams: io.TextIOBase) -> None:
+        self.streams = streams
+
+    def write(self, s: str) -> int:
+        for stream in self.streams:
+            stream.write(s)
+        return len(s)
+
+    def flush(self) -> None:
+        for stream in self.streams:
+            stream.flush()
 
 def pre_flight_query(t: Transducer, locs: np.ndarray) -> None:
     """Charge time for the therapy and burst combos at the extremes of locs.
@@ -368,23 +408,24 @@ if __name__ == "__main__":
             os.remove(f)
 
     md = TreatmentMetaData(
-        patient_id="testing",
-        loc_name="24",
+        patient_id="muscle_S2_99_6",
+        loc_name="vol",
         project="dose_monitoring",
         technician_name="joseph",   
         treatment_type="ex_vivo",
-        species="cow",
-        target="liver",
+        species="pig",
+        target="muscle",
     )
 
     # hardware-free: fit CHAR_FILES and print the PPL, then stop
     # plan_dose(md.patient_id); plt.show(); raise SystemExit
 
-    t = transducer_startup(saveH5=False, md=md)
+    t = transducer_startup(saveH5=True, md=md)
 
     # plot_treatment_region(locs); plt.show()
     # LOC_FILE = SAVE_DIR / f"{md.patient_id}_loc{md.loc_id}.npy"
     # np.save(LOC_FILE, locs)
+    # volume_treatment(t, locs, PPL)
 
     # pre_flight_query(t, locs)
 
@@ -392,7 +433,6 @@ if __name__ == "__main__":
 
     # test_dataAcq(t)
 
-    # volume_treatment(t, locs, PPL)
 
     
 

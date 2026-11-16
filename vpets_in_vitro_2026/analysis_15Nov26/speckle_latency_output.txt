@@ -1,0 +1,33 @@
+ 3 x 1   beamform   25.2  xcorr   61.8  inversion  1.2  compute   88.2 (p95   92.6) us | events  3  acquisition   600 us |   2400 B  transfer@bulk   64.9 us | D 12.1 mm  width one-way 32.7  two-way 23.7 mm
+ 3 x 3   beamform   27.0  xcorr   61.8  inversion  1.2  compute   90.0 (p95   93.3) us | events  3  acquisition   600 us |   7200 B  transfer@bulk  194.6 us | D 36.2 mm  width one-way 10.9  two-way  7.9 mm
+ 3 x 7   beamform   30.1  xcorr   61.8  inversion  1.2  compute   93.1 (p95   97.5) us | events  3  acquisition   600 us |  16800 B  transfer@bulk  454.1 us | D 42.2 mm  width one-way  9.4  two-way  6.8 mm
+ 3 x 13  beamform   34.2  xcorr   62.1  inversion  1.2  compute   97.4 (p95  100.6) us | events  3  acquisition   600 us |  31200 B  transfer@bulk  843.2 us | D 62.8 mm  width one-way  6.3  two-way  4.6 mm
+ 3 x 19  beamform   37.5  xcorr   62.1  inversion  1.2  compute  100.8 (p95  104.5) us | events  3  acquisition   600 us |  45600 B  transfer@bulk 1232.4 us | D 83.9 mm  width one-way  4.7  two-way  3.4 mm
+ 4 x 1   beamform   31.8  xcorr   62.6  inversion  1.2  compute   95.6 (p95   98.1) us | events  4  acquisition   800 us |   3200 B  transfer@bulk   86.5 us | D 12.1 mm  width one-way 32.7  two-way 23.7 mm
+ 4 x 3   beamform   34.5  xcorr   62.7  inversion  1.2  compute   98.4 (p95  100.5) us | events  4  acquisition   800 us |   9600 B  transfer@bulk  259.5 us | D 36.2 mm  width one-way 10.9  two-way  7.9 mm
+ 4 x 7   beamform   38.2  xcorr   62.6  inversion  1.2  compute  102.0 (p95  103.1) us | events  4  acquisition   800 us |  22400 B  transfer@bulk  605.4 us | D 42.8 mm  width one-way  9.2  two-way  6.7 mm
+ 4 x 13  beamform   43.8  xcorr   62.8  inversion  1.2  compute  107.8 (p95  110.5) us | events  4  acquisition   800 us |  41600 B  transfer@bulk 1124.3 us | D 62.7 mm  width one-way  6.3  two-way  4.6 mm
+ 4 x 19  beamform   48.3  xcorr   63.0  inversion  1.2  compute  112.5 (p95  114.6) us | events  4  acquisition   800 us |  60800 B  transfer@bulk 1643.2 us | D 82.0 mm  width one-way  4.8  two-way  3.5 mm
+ 6 x 1   beamform   46.8  xcorr   64.9  inversion  1.2  compute  112.8 (p95  114.8) us | events  6  acquisition  1200 us |   4800 B  transfer@bulk  129.7 us | D 12.1 mm  width one-way 32.7  two-way 23.7 mm
+ 6 x 3   beamform   50.4  xcorr   65.0  inversion  1.2  compute  116.6 (p95  118.9) us | events  6  acquisition  1200 us |  14400 B  transfer@bulk  389.2 us | D 34.9 mm  width one-way 11.3  two-way  8.2 mm
+ 6 x 7   beamform   56.0  xcorr   65.0  inversion  1.2  compute  122.3 (p95  123.3) us | events  6  acquisition  1200 us |  33600 B  transfer@bulk  908.1 us | D 42.4 mm  width one-way  9.3  two-way  6.7 mm
+ 6 x 13  beamform   63.3  xcorr   65.3  inversion  1.2  compute  129.8 (p95  132.2) us | events  6  acquisition  1200 us |  62400 B  transfer@bulk 1686.5 us | D 63.0 mm  width one-way  6.3  two-way  4.5 mm
+ 6 x 19  beamform   70.0  xcorr   65.3  inversion  1.2  compute  136.6 (p95  137.8) us | events  6  acquisition  1200 us |  91200 B  transfer@bulk 2464.9 us | D 80.5 mm  width one-way  4.9  two-way  3.6 mm
+ 8 x 1   beamform   61.5  xcorr   67.2  inversion  1.2  compute  129.8 (p95  132.8) us | events  8  acquisition  1600 us |   6400 B  transfer@bulk  173.0 us | D 12.1 mm  width one-way 32.7  two-way 23.7 mm
+ 8 x 3   beamform   66.5  xcorr   67.2  inversion  1.2  compute  134.9 (p95  137.4) us | events  8  acquisition  1600 us |  19200 B  transfer@bulk  518.9 us | D 34.0 mm  width one-way 11.6  two-way  8.4 mm
+ 8 x 7   beamform   74.2  xcorr   67.0  inversion  1.2  compute  142.5 (p95  143.5) us | events  8  acquisition  1600 us |  44800 B  transfer@bulk 1210.8 us | D 43.3 mm  width one-way  9.1  two-way  6.6 mm
+ 8 x 13  beamform   83.2  xcorr   67.3  inversion  1.2  compute  151.9 (p95  154.3) us | events  8  acquisition  1600 us |  83200 B  transfer@bulk 2248.6 us | D 62.7 mm  width one-way  6.3  two-way  4.6 mm
+ 8 x 19  beamform   92.2  xcorr   67.4  inversion  1.2  compute  160.9 (p95  162.8) us | events  8  acquisition  1600 us | 121600 B  transfer@bulk 3286.5 us | D 80.0 mm  width one-way  4.9  two-way  3.6 mm
+12 x 1   beamform   91.1  xcorr   72.0  inversion  1.2  compute  164.4 (p95  167.7) us | events 12  acquisition  2400 us |   9600 B  transfer@bulk  259.5 us | D 12.1 mm  width one-way 32.7  two-way 23.7 mm
+12 x 3   beamform   98.1  xcorr   72.0  inversion  1.2  compute  171.3 (p95  176.0) us | events 12  acquisition  2400 us |  28800 B  transfer@bulk  778.4 us | D 34.6 mm  width one-way 11.4  two-way  8.3 mm
+12 x 7   beamform  110.0  xcorr   72.3  inversion  1.2  compute  183.5 (p95  185.0) us | events 12  acquisition  2400 us |  67200 B  transfer@bulk 1816.2 us | D 43.6 mm  width one-way  9.1  two-way  6.6 mm
+12 x 13  beamform  124.0  xcorr   72.4  inversion  1.2  compute  197.6 (p95  200.6) us | events 12  acquisition  2400 us | 124800 B  transfer@bulk 3373.0 us | D 62.6 mm  width one-way  6.3  two-way  4.6 mm  (clusters overlap)
+12 x 19  beamform  136.5  xcorr   72.7  inversion  1.2  compute  210.4 (p95  216.8) us | events 12  acquisition  2400 us | 182400 B  transfer@bulk 4929.7 us | D 79.3 mm  width one-way  5.0  two-way  3.6 mm  (clusters overlap)
+
+BULK_RATE_BYTES_S = 3.7e+07 B/s (common/config.py: after-loop bulk transfer on the liver bench; planning figure)
+round trip to the end of the receive window: 200 us per transmit event; wavelength 1.98 mm; focal distance 142 mm; element pitch 12.1 mm
+
+What the papers report about their own timing:
+  - Pernot 2004 (4 x 7 transmit, 7 receive): 'The whole process lasted about 5 ms, including the cross-correlations and the vector displacement estimation', so 'frame rates as high as 200 Hz'; 'the low band width of the connection between our electronics and the computer highly limited this frame rate'. Run at 20 Hz (phantom) and 10 Hz (liver, 90 ms sonication per 100 ms).
+  - Marquet 2006 (4 x 7 transmit, 1 centre element receive because 'the data transfer rate of our ISA bus limited the number of receive transducers'): transmit-receive 'approximately 200 us for each sub-aperture', 'ISA bus transmission duration (about 3 ms)', 'displacement estimation duration (less than 1 ms)', complete process 'less than 5 ms', up to 200 Hz; new phase delays 'approximately 3 ms'; Fig. 4: 8 ms tracking + steering, 42 ms HIFU.
+  - Marquet 2011 (4 x 4): 100 ms cycle; 'The 3D movement of the targeted organ was calculated during the first 20 ms', phase laws 10 ms, HIFU 70 ms (section 2.6, Fig. 5). No split into acquisition, transfer and computation.

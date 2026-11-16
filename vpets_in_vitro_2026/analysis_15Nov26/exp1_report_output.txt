@@ -1,0 +1,171 @@
+EXP 1 SWEEPS: 17 runs. Threshold = quiet mean + 3 std; crossing = first 2 consecutive pulses above.
+Per-pass rule (first 2 consecutive pulses above threshold) reads slightly low at very slow speeds: many pulses per micron give more chances for two noisy pulses in a row.
+
+092106  axial     100 Hz  5 mm/s  +-3 mm  step 50 um/pulse  off-axis rms 39 um  (exp1_stair-axial-sweep-r1-07721e32_live_100hz_092106.h5)
+  quiet floor all 0.0183 +- 0.0219 (n 999, 5.7 % above 0.06) | normal 0.0130 +- 0.0038 (n 942) | thr (a) 0.0838  (b) 0.0243
+  (b) + side:    26.88 [   21.39,     36.1] um | n 20, no crossing  0, never at floor 13 | outbound     27.9 (n 6)  inbound    12.76 (n 1)
+  (b) - side:    33.49 [    24.7,    43.33] um | n 20, no crossing  0, never at floor  7 | outbound    33.49 (n 9)  inbound    30.82 (n 4)
+  (a) + side:     49.5 [   35.35,    67.11] um | n 20, no crossing  0, never at floor  2 | outbound    63.25 (n 9)  inbound    43.09 (n 9)
+  (a) - side:    71.56 [   64.56,    80.31] um | n 20, no crossing  0, never at floor  2 | outbound    78.84 (n 9)  inbound    63.84 (n 9)
+
+093513  axial     100 Hz  1 mm/s  +-3 mm  step 10 um/pulse  off-axis rms 50 um  (exp1_stair-axial-sweep-r1-d67e72ad_live_100hz_093513.h5)
+  quiet floor all 0.0173 +- 0.0249 (n 999, 6.0 % above 0.06) | normal 0.0110 +- 0.0032 (n 939) | thr (a) 0.0921  (b) 0.0206
+  (b) + side:    24.03 [   11.75,    42.57] um | n 20, no crossing  0, never at floor  4 | outbound    22.09 (n 8)  inbound    37.23 (n 8)
+  (b) - side:    22.59 [   16.46,    30.81] um | n 20, no crossing  0, never at floor  3 | outbound    23.45 (n 8)  inbound    17.87 (n 9)
+  (a) + side:    55.47 [    49.5,    74.04] um | n 20, no crossing  0, never at floor  0 | outbound    59.86 (n 10)  inbound    54.85 (n 10)
+  (a) - side:    63.04 [   51.69,    71.77] um | n 20, no crossing  0, never at floor  0 | outbound    54.68 (n 10)  inbound    72.31 (n 10)
+
+095704  axial     100 Hz  1 mm/s  +-3 mm  step 10 um/pulse  off-axis rms 36 um  (exp1_stair-axial-sweep-r1-d67e72ad_live_100hz_095704.h5)
+  quiet floor all 0.0174 +- 0.0243 (n 999, 5.5 % above 0.06) | normal 0.0117 +- 0.0035 (n 944) | thr (a) 0.0902  (b) 0.0222
+  (b) + side:    12.48 [   9.027,    14.14] um | n 20, no crossing  0, never at floor  3 | outbound    10.87 (n 8)  inbound     12.7 (n 9)
+  (b) - side:    22.25 [   15.31,    31.93] um | n 20, no crossing  0, never at floor  4 | outbound    22.29 (n 9)  inbound    22.22 (n 7)
+  (a) + side:    64.89 [   51.47,    71.44] um | n 20, no crossing  0, never at floor  0 | outbound     68.9 (n 10)  inbound    62.45 (n 10)
+  (a) - side:    54.32 [    45.6,    68.81] um | n 20, no crossing  0, never at floor  0 | outbound     55.9 (n 10)  inbound    53.87 (n 10)
+
+095957  axial      10 Hz  1 mm/s  +-3 mm  step 100 um/pulse  off-axis rms 45 um  (exp1_stair-axial-sweep-r1-d67e72ad_live_10hz_095957.h5)
+  quiet floor all 0.0196 +- 0.0275 (n 99, 7.1 % above 0.06) | normal 0.0121 +- 0.0032 (n 92) | thr (a) 0.1020  (b) 0.0217
+  (b) + side:    11.68 [   10.83,    12.52] um | n 20, no crossing  0, never at floor 18 | outbound      nan (n 0)  inbound    11.68 (n 2)
+  (b) - side:    20.67 [   13.14,    33.97] um | n 20, no crossing  0, never at floor 16 | outbound    10.26 (n 2)  inbound    42.63 (n 2)
+  (a) + side:    50.36 [   48.17,    59.91] um | n 20, no crossing  0, never at floor  7 | outbound    50.16 (n 7)  inbound    57.41 (n 6)
+  (a) - side:    55.95 [   48.92,    67.05] um | n 20, no crossing  0, never at floor  7 | outbound    43.19 (n 5)  inbound    63.88 (n 8)
+
+104705  axial     100 Hz  0.2 mm/s  +-0.5 mm  step 2 um/pulse  off-axis rms 16 um  (exp1_stair-axial-sweep-r1-8942ea17_live_100hz_104705.h5)
+  quiet floor all 0.0178 +- 0.0229 (n 999, 5.2 % above 0.06) | normal 0.0125 +- 0.0037 (n 947) | thr (a) 0.0867  (b) 0.0235
+  (b) + side:    17.39 [   7.082,    30.84] um | n 20, no crossing  0, never at floor  2 | outbound    14.69 (n 9)  inbound    19.98 (n 9)
+  (b) - side:    9.527 [    5.73,    20.33] um | n 20, no crossing  0, never at floor  4 | outbound    8.974 (n 9)  inbound    10.08 (n 7)
+  (a) + side:    53.56 [   44.45,     69.3] um | n 20, no crossing  0, never at floor  0 | outbound    65.98 (n 10)  inbound    48.97 (n 10)
+  (a) - side:    57.98 [   33.46,    70.72] um | n 20, no crossing  0, never at floor  0 | outbound    66.56 (n 10)  inbound    42.85 (n 10)
+
+093805  lateral x 100 Hz  1 mm/s  +-3 mm  step 10 um/pulse  off-axis rms 37 um  (exp1_stair-lateral-x-sweep-r1-55f393e4_live_100hz_093805.h5)
+  quiet floor all 0.0176 +- 0.0207 (n 999, 6.2 % above 0.06) | normal 0.0124 +- 0.0034 (n 937) | thr (a) 0.0797  (b) 0.0225
+  (b) + side:    16.44 [   11.82,    54.93] um | n 20, no crossing  0, never at floor 13 | outbound    45.04 (n 2)  inbound    13.27 (n 5)
+  (b) - side:    45.67 [   11.26,    49.62] um | n 20, no crossing  0, never at floor 13 | outbound    45.67 (n 5)  inbound    35.29 (n 2)
+  (a) + side:    129.5 [   83.65,    154.4] um | n 20, no crossing  0, never at floor  5 | outbound    138.3 (n 6)  inbound    91.56 (n 9)
+  (a) - side:    105.5 [    68.1,    200.4] um | n 20, no crossing  0, never at floor  5 | outbound    72.76 (n 8)  inbound    153.6 (n 7)
+
+100244  lateral x 100 Hz  1 mm/s  +-3 mm  step 10 um/pulse  off-axis rms 41 um  (exp1_stair-lateral-x-sweep-r1-55f393e4_live_100hz_100244.h5)
+  quiet floor all 0.0162 +- 0.0227 (n 999, 4.9 % above 0.06) | normal 0.0111 +- 0.0033 (n 950) | thr (a) 0.0841  (b) 0.0210
+  (b) + side:    31.03 [   18.19,    40.62] um | n 20, no crossing  0, never at floor 10 | outbound    19.49 (n 7)  inbound    33.51 (n 3)
+  (b) - side:    37.06 [   27.22,    62.45] um | n 20, no crossing  0, never at floor  9 | outbound    43.29 (n 4)  inbound    37.06 (n 7)
+  (a) + side:    69.65 [   46.34,    124.1] um | n 20, no crossing  0, never at floor  5 | outbound    49.37 (n 10)  inbound    229.9 (n 5)
+  (a) - side:    109.3 [   62.35,    143.6] um | n 20, no crossing  0, never at floor  5 | outbound    148.6 (n 5)  inbound     67.7 (n 10)
+
+100538  lateral x  10 Hz  1 mm/s  +-3 mm  step 100 um/pulse  off-axis rms 49 um  (exp1_stair-lateral-x-sweep-r1-55f393e4_live_10hz_100538.h5)
+  quiet floor all 0.0184 +- 0.0264 (n 99, 5.1 % above 0.06) | normal 0.0124 +- 0.0041 (n 94) | thr (a) 0.0977  (b) 0.0248
+  (b) + side:    46.64 [   46.64,    46.64] um | n 20, no crossing  0, never at floor 19 | outbound      nan (n 0)  inbound    46.64 (n 1)
+  (b) - side:    89.16 [   70.01,    106.2] um | n 20, no crossing  0, never at floor 16 | outbound      nan (n 0)  inbound    89.16 (n 4)
+  (a) + side:    94.77 [   69.92,    135.9] um | n 20, no crossing  0, never at floor 11 | outbound     94.8 (n 6)  inbound    87.67 (n 3)
+  (a) - side:    201.9 [   165.8,    266.9] um | n 20, no crossing  0, never at floor  6 | outbound    209.1 (n 4)  inbound    194.5 (n 10)
+
+105001  lateral x 100 Hz  0.2 mm/s  +-1 mm  step 2 um/pulse  off-axis rms 43 um  (exp1_stair-lateral-x-sweep-r1-cfcd8145_live_100hz_105001.h5)
+  quiet floor all 0.0185 +- 0.0263 (n 999, 7.2 % above 0.06) | normal 0.0113 +- 0.0030 (n 927) | thr (a) 0.0976  (b) 0.0204
+  (b) + side:    16.21 [   7.435,    29.55] um | n 20, no crossing  0, never at floor 12 | outbound     14.5 (n 6)  inbound    29.17 (n 2)
+  (b) - side:     19.5 [   5.077,    28.83] um | n 20, no crossing  0, never at floor  8 | outbound    21.03 (n 5)  inbound    17.97 (n 7)
+  (a) + side:      116 [   41.66,    150.8] um | n 20, no crossing  0, never at floor  0 | outbound    147.2 (n 10)  inbound    91.82 (n 10)
+  (a) - side:     95.4 [   71.94,    116.8] um | n 20, no crossing  0, never at floor  0 | outbound    103.8 (n 10)  inbound    89.34 (n 10)
+
+094058  lateral y 100 Hz  1 mm/s  +-3 mm  step 10 um/pulse  off-axis rms 69 um  (exp1_stair-lateral-y-sweep-r1-7a63b1e6_live_100hz_094058.h5)
+  quiet floor all 0.0175 +- 0.0237 (n 999, 5.2 % above 0.06) | normal 0.0120 +- 0.0040 (n 947) | thr (a) 0.0885  (b) 0.0240
+  (b) + side:    64.92 [   41.56,    92.48] um | n 20, no crossing  0, never at floor  5 | outbound     66.1 (n 10)  inbound    19.59 (n 5)
+  (b) - side:    97.13 [   49.24,    108.1] um | n 20, no crossing  0, never at floor  9 | outbound    34.59 (n 1)  inbound    101.5 (n 10)
+  (a) + side:    278.5 [   170.3,    311.1] um | n 20, no crossing  0, never at floor  0 | outbound    311.5 (n 10)  inbound    166.8 (n 10)
+  (a) - side:    319.1 [   200.1,      328] um | n 20, no crossing  0, never at floor  0 | outbound    219.3 (n 10)  inbound    328.2 (n 10)
+
+100826  lateral y 100 Hz  1 mm/s  +-3 mm  step 10 um/pulse  off-axis rms 57 um  (exp1_stair-lateral-y-sweep-r1-7a63b1e6_live_100hz_100826.h5)
+  quiet floor all 0.0176 +- 0.0257 (n 999, 5.7 % above 0.06) | normal 0.0113 +- 0.0034 (n 942) | thr (a) 0.0946  (b) 0.0215
+  (b) + side:       62 [   49.42,    91.87] um | n 20, no crossing  0, never at floor  1 | outbound    63.08 (n 9)  inbound    60.51 (n 10)
+  (b) - side:    47.04 [   38.83,     72.4] um | n 20, no crossing  0, never at floor  2 | outbound    46.87 (n 9)  inbound     47.2 (n 9)
+  (a) + side:    318.5 [   295.4,    328.9] um | n 20, no crossing  0, never at floor  0 | outbound    320.1 (n 10)  inbound    302.6 (n 10)
+  (a) - side:    306.8 [   300.7,    321.1] um | n 20, no crossing  0, never at floor  0 | outbound    303.5 (n 10)  inbound    317.1 (n 10)
+
+101118  lateral y  10 Hz  1 mm/s  +-3 mm  step 100 um/pulse  off-axis rms 64 um  (exp1_stair-lateral-y-sweep-r1-7a63b1e6_live_10hz_101118.h5)
+  quiet floor all 0.0194 +- 0.0263 (n 99, 7.1 % above 0.06) | normal 0.0122 +- 0.0035 (n 92) | thr (a) 0.0984  (b) 0.0226
+  (b) + side:     82.5 [   69.38,    101.9] um | n 20, no crossing  0, never at floor  8 | outbound    72.01 (n 7)  inbound      107 (n 5)
+  (b) - side:    52.37 [   41.26,    64.36] um | n 20, no crossing  0, never at floor 12 | outbound    60.69 (n 5)  inbound    31.57 (n 3)
+  (a) + side:    265.6 [     245,    324.5] um | n 20, no crossing  0, never at floor  0 | outbound    247.9 (n 10)  inbound    325.3 (n 10)
+  (a) - side:    330.9 [   304.4,    342.5] um | n 20, no crossing  0, never at floor  0 | outbound    342.5 (n 10)  inbound    303.7 (n 10)
+
+105420  lateral y 100 Hz  0.2 mm/s  +-1 mm  step 2 um/pulse  off-axis rms 55 um  (exp1_stair-lateral-y-sweep-r1-1cf2c023_live_100hz_105420.h5)
+  quiet floor all 0.0177 +- 0.0261 (n 999, 6.5 % above 0.06) | normal 0.0109 +- 0.0030 (n 934) | thr (a) 0.0960  (b) 0.0200
+  (b) + side:    15.44 [   9.075,    25.36] um | n 20, no crossing  0, never at floor  9 | outbound    10.52 (n 4)  inbound    24.82 (n 7)
+  (b) - side:    10.67 [   1.688,    16.36] um | n 20, no crossing  0, never at floor  8 | outbound    12.57 (n 5)  inbound    1.766 (n 7)
+  (a) + side:    260.1 [   118.4,    310.4] um | n 20, no crossing  0, never at floor  0 | outbound    195.8 (n 10)  inbound    306.6 (n 10)
+  (a) - side:    269.9 [     183,    285.2] um | n 20, no crossing  0, never at floor  0 | outbound    259.5 (n 10)  inbound    269.9 (n 10)
+
+094352  rotation  100 Hz  2 deg/s  +-2 deg  step 0.02 deg/pulse  off-axis rms 149 um  (exp1_stair-rotation-sweep-r1-05e15c08_live_100hz_094352.h5)
+  quiet floor all 0.0170 +- 0.0258 (n 999, 5.3 % above 0.06) | normal 0.0109 +- 0.0033 (n 946) | thr (a) 0.0944  (b) 0.0207
+  (b) + side:  0.03801 [ 0.03801,  0.03801] deg | n 20, no crossing  0, never at floor 19 | outbound  0.03801 (n 1)  inbound      nan (n 0)
+  (b) - side:      nan [     nan,      nan] deg | n 20, no crossing  0, never at floor 20 | outbound      nan (n 0)  inbound      nan (n 0)
+  (a) + side:  0.06826 [  0.0506,  0.09028] deg | n 20, no crossing  0, never at floor  4 | outbound  0.07659 (n 8)  inbound  0.06131 (n 8)
+  (a) - side:   0.1505 [  0.1082,   0.1772] deg | n 20, no crossing  0, never at floor 11 | outbound    0.165 (n 7)  inbound  0.08186 (n 2)
+
+101406  rotation  100 Hz  1 deg/s  +-2 deg  step 0.01 deg/pulse  off-axis rms 113 um  (exp1_stair-rotation-sweep-r1-f84cad13_live_100hz_101406.h5)
+  quiet floor all 0.0168 +- 0.0226 (n 999, 4.9 % above 0.06) | normal 0.0117 +- 0.0034 (n 950) | thr (a) 0.0846  (b) 0.0219
+  (b) + side:      nan [     nan,      nan] deg | n 20, no crossing  0, never at floor 20 | outbound      nan (n 0)  inbound      nan (n 0)
+  (b) - side:      nan [     nan,      nan] deg | n 20, no crossing  0, never at floor 20 | outbound      nan (n 0)  inbound      nan (n 0)
+  (a) + side: 0.008875 [0.008875, 0.008875] deg | n 20, no crossing  0, never at floor 19 | outbound 0.008875 (n 1)  inbound      nan (n 0)
+  (a) - side:  0.03573 [ 0.02862,  0.04802] deg | n 20, no crossing  0, never at floor 14 | outbound      nan (n 0)  inbound  0.03573 (n 6)
+
+101619  rotation   10 Hz  1 deg/s  +-2 deg  step 0.1 deg/pulse  off-axis rms 111 um  (exp1_stair-rotation-sweep-r1-f84cad13_live_10hz_101619.h5)
+  quiet floor all 0.0226 +- 0.0290 (n 99, 10.1 % above 0.06) | normal 0.0130 +- 0.0042 (n 89) | thr (a) 0.1095  (b) 0.0258
+  (b) + side:      nan [     nan,      nan] deg | n 20, no crossing  0, never at floor 20 | outbound      nan (n 0)  inbound      nan (n 0)
+  (b) - side: 0.003753 [0.003753, 0.003753] deg | n 20, no crossing  0, never at floor 19 | outbound      nan (n 0)  inbound 0.003753 (n 1)
+  (a) + side:   0.1852 [  0.1584,   0.2022] deg | n 20, no crossing  0, never at floor 14 | outbound   0.1776 (n 1)  inbound   0.1929 (n 5)
+  (a) - side:   0.1349 [ 0.03484,    0.178] deg | n 20, no crossing  0, never at floor 11 | outbound    0.178 (n 5)  inbound  0.02932 (n 4)
+
+105901  rotation  100 Hz  0.2 deg/s  +-0.5 deg  step 0.002 deg/pulse  off-axis rms 86 um  (exp1_stair-rotation-sweep-r1-683e8ab2_live_100hz_105901.h5)
+  quiet floor all 0.0179 +- 0.0254 (n 999, 6.5 % above 0.06) | normal 0.0113 +- 0.0038 (n 934) | thr (a) 0.0942  (b) 0.0228
+  (b) + side:  0.00932 [0.005156,  0.01296] deg | n 20, no crossing  0, never at floor 16 | outbound 0.006058 (n 3)  inbound  0.01258 (n 1)
+  (b) - side:  0.01384 [0.008631,  0.01597] deg | n 20, no crossing  0, never at floor 15 | outbound 0.005254 (n 2)  inbound  0.01597 (n 3)
+  (a) + side:  0.03012 [  0.0119,  0.07537] deg | n 20, no crossing  0, never at floor  5 | outbound  0.03041 (n 8)  inbound  0.02494 (n 7)
+  (a) - side:  0.03104 [  0.0235,   0.1003] deg | n 20, no crossing  0, never at floor  2 | outbound  0.02764 (n 9)  inbound  0.09393 (n 9)
+
+EXP 1 STILL HOLDS (static check): hold L2 = median over the last part of each hold
+
+114739  lateral x  49 holds | quiet floor all 0.0179 +- 0.0255, normal 0.0116 +- 0.0033 | thr (a) 0.0944  (b) 0.0216
+  planned level | n holds | logged offset mean (um) | hold L2 median: min .. max | holds above (b) | above (a)
+   -0.40 mm |  3 |    -388.4 | 0.1391 .. 0.1441 |  3 |  3
+   -0.30 mm |  3 |    -331.3 | 0.1000 .. 0.1354 |  3 |  3
+   -0.20 mm |  3 |      -267 | 0.0808 .. 0.0918 |  3 |  0
+   -0.10 mm |  3 |    -116.6 | 0.0245 .. 0.0418 |  3 |  0
+   +0.00 mm | 25 |    +2.672 | 0.0122 .. 0.0883 | 13 |  0
+   +0.10 mm |  3 |    +98.52 | 0.0370 .. 0.0864 |  3 |  0
+   +0.20 mm |  3 |    +203.2 | 0.1087 .. 0.1388 |  3 |  3
+   +0.30 mm |  3 |    +309.3 | 0.1081 .. 0.1414 |  3 |  3
+   +0.40 mm |  3 |    +429.2 | 0.2116 .. 0.2935 |  3 |  3
+
+120058  rotation  37 holds | quiet floor all 0.0169 +- 0.0239, normal 0.0110 +- 0.0031 | thr (a) 0.0887  (b) 0.0202
+  planned level | n holds | logged offset mean (deg) | hold L2 median: min .. max | holds above (b) | above (a)
+   -0.30 deg |  3 |   -0.2962 | 0.1477 .. 0.1596 |  3 |  3
+   -0.20 deg |  3 |   -0.2023 | 0.0752 .. 0.7140 |  3 |  2
+   -0.10 deg |  3 |   -0.1038 | 0.0274 .. 0.0301 |  3 |  0
+   +0.00 deg | 19 | -0.0008938 | 0.0130 .. 0.0318 |  4 |  0
+   +0.10 deg |  3 |  +0.09958 | 0.0376 .. 0.0742 |  3 |  0
+   +0.20 deg |  3 |   +0.1983 | 0.1110 .. 0.1869 |  3 |  3
+   +0.30 deg |  3 |   +0.2952 | 0.3356 .. 0.3583 |  3 |  3
+
+| time | motion | rate (Hz) | speed | extent | floor all (mean +- std) | floor normal (mean +- std) | thr (a) | thr (b) | (b) + side | (b) - side | (a) + side | (a) - side | unit | n half-passes (+ / -) | no crossing (b +/-, a +/-) | never at floor (b +/-, a +/-) |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 092106 | axial | 100 | 5 mm/s | +-3 mm | 0.0183 +- 0.0219 | 0.0130 +- 0.0038 | 0.0838 | 0.0243 | 27 [21, 36] | 33 [25, 43] | 49 [35, 67] | 72 [65, 80] | um | 20 / 20 | 0/0, 0/0 | 13/7, 2/2 |
+| 093513 | axial | 100 | 1 mm/s | +-3 mm | 0.0173 +- 0.0249 | 0.0110 +- 0.0032 | 0.0921 | 0.0206 | 24 [12, 43] | 23 [16, 31] | 55 [50, 74] | 63 [52, 72] | um | 20 / 20 | 0/0, 0/0 | 4/3, 0/0 |
+| 095704 | axial | 100 | 1 mm/s | +-3 mm | 0.0174 +- 0.0243 | 0.0117 +- 0.0035 | 0.0902 | 0.0222 | 12 [9, 14] | 22 [15, 32] | 65 [51, 71] | 54 [46, 69] | um | 20 / 20 | 0/0, 0/0 | 3/4, 0/0 |
+| 095957 | axial | 10 | 1 mm/s | +-3 mm | 0.0196 +- 0.0275 | 0.0121 +- 0.0032 | 0.1020 | 0.0217 | 12 [11, 13] | 21 [13, 34] | 50 [48, 60] | 56 [49, 67] | um | 20 / 20 | 0/0, 0/0 | 18/16, 7/7 |
+| 104705 | axial | 100 | 0.2 mm/s | +-0.5 mm | 0.0178 +- 0.0229 | 0.0125 +- 0.0037 | 0.0867 | 0.0235 | 17 [7, 31] | 10 [6, 20] | 54 [44, 69] | 58 [33, 71] | um | 20 / 20 | 0/0, 0/0 | 2/4, 0/0 |
+| 093805 | lateral x | 100 | 1 mm/s | +-3 mm | 0.0176 +- 0.0207 | 0.0124 +- 0.0034 | 0.0797 | 0.0225 | 16 [12, 55] | 46 [11, 50] | 130 [84, 154] | 106 [68, 200] | um | 20 / 20 | 0/0, 0/0 | 13/13, 5/5 |
+| 100244 | lateral x | 100 | 1 mm/s | +-3 mm | 0.0162 +- 0.0227 | 0.0111 +- 0.0033 | 0.0841 | 0.0210 | 31 [18, 41] | 37 [27, 62] | 70 [46, 124] | 109 [62, 144] | um | 20 / 20 | 0/0, 0/0 | 10/9, 5/5 |
+| 100538 | lateral x | 10 | 1 mm/s | +-3 mm | 0.0184 +- 0.0264 | 0.0124 +- 0.0041 | 0.0977 | 0.0248 | 47 [47, 47] | 89 [70, 106] | 95 [70, 136] | 202 [166, 267] | um | 20 / 20 | 0/0, 0/0 | 19/16, 11/6 |
+| 105001 | lateral x | 100 | 0.2 mm/s | +-1 mm | 0.0185 +- 0.0263 | 0.0113 +- 0.0030 | 0.0976 | 0.0204 | 16 [7, 30] | 19 [5, 29] | 116 [42, 151] | 95 [72, 117] | um | 20 / 20 | 0/0, 0/0 | 12/8, 0/0 |
+| 094058 | lateral y | 100 | 1 mm/s | +-3 mm | 0.0175 +- 0.0237 | 0.0120 +- 0.0040 | 0.0885 | 0.0240 | 65 [42, 92] | 97 [49, 108] | 279 [170, 311] | 319 [200, 328] | um | 20 / 20 | 0/0, 0/0 | 5/9, 0/0 |
+| 100826 | lateral y | 100 | 1 mm/s | +-3 mm | 0.0176 +- 0.0257 | 0.0113 +- 0.0034 | 0.0946 | 0.0215 | 62 [49, 92] | 47 [39, 72] | 319 [295, 329] | 307 [301, 321] | um | 20 / 20 | 0/0, 0/0 | 1/2, 0/0 |
+| 101118 | lateral y | 10 | 1 mm/s | +-3 mm | 0.0194 +- 0.0263 | 0.0122 +- 0.0035 | 0.0984 | 0.0226 | 83 [69, 102] | 52 [41, 64] | 266 [245, 324] | 331 [304, 343] | um | 20 / 20 | 0/0, 0/0 | 8/12, 0/0 |
+| 105420 | lateral y | 100 | 0.2 mm/s | +-1 mm | 0.0177 +- 0.0261 | 0.0109 +- 0.0030 | 0.0960 | 0.0200 | 15 [9, 25] | 11 [2, 16] | 260 [118, 310] | 270 [183, 285] | um | 20 / 20 | 0/0, 0/0 | 9/8, 0/0 |
+| 094352 | rotation | 100 | 2 deg/s | +-2 deg | 0.0170 +- 0.0258 | 0.0109 +- 0.0033 | 0.0944 | 0.0207 | 0.038 [0.038, 0.038] | none | 0.068 [0.051, 0.090] | 0.151 [0.108, 0.177] | deg | 20 / 20 | 0/0, 0/0 | 19/20, 4/11 |
+| 101406 | rotation | 100 | 1 deg/s | +-2 deg | 0.0168 +- 0.0226 | 0.0117 +- 0.0034 | 0.0846 | 0.0219 | none | none | 0.009 [0.009, 0.009] | 0.036 [0.029, 0.048] | deg | 20 / 20 | 0/0, 0/0 | 20/20, 19/14 |
+| 101619 | rotation | 10 | 1 deg/s | +-2 deg | 0.0226 +- 0.0290 | 0.0130 +- 0.0042 | 0.1095 | 0.0258 | none | 0.004 [0.004, 0.004] | 0.185 [0.158, 0.202] | 0.135 [0.035, 0.178] | deg | 20 / 20 | 0/0, 0/0 | 20/19, 14/11 |
+| 105901 | rotation | 100 | 0.2 deg/s | +-0.5 deg | 0.0179 +- 0.0254 | 0.0113 +- 0.0038 | 0.0942 | 0.0228 | 0.009 [0.005, 0.013] | 0.014 [0.009, 0.016] | 0.030 [0.012, 0.075] | 0.031 [0.023, 0.100] | deg | 20 / 20 | 0/0, 0/0 | 16/15, 5/2 |
+
+- L2 is divided by the reference energy. Floors and thresholds come from the quiet reference phase of the same run: (a) mean + 3 std over all quiet pulses, (b) the same over quiet pulses below 0.06 ("normal pulses").
+- Crossing: logged displacement (um) or logged rotation angle (deg) from home at which L2 first stays above the threshold for 2 consecutive pulses, walking each half-pass from the logged zero crossing outward, linearly interpolated. Entries are median [25th, 75th percentile] over the half-passes on that side of home (outbound and inbound halves pooled).
+- "no crossing": half-passes that never went above the threshold within the search range. "never at floor": half-passes whose pulse nearest home was already above the threshold (crossing = 0); both are left out of the median.
+- Per-pass rule (first 2 consecutive pulses above threshold) reads slightly low at very slow speeds: many pulses per micron give more chances for two noisy pulses in a row.
+

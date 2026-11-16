@@ -1,0 +1,126 @@
+logged loop: x = 0.267 y on both breath axes, so logged x and y are one direction h = [0.258 0.966 0.   ]; z is separate (30 degrees out of phase)
+
+1. Bright reflector located from per-channel arrival times (exp2_142820, first 2400 motion pulses, 223 working channels)
+   fit 'free k': located on 1361 of 2400 pulses (>= 60 channels above rho 0.8 and residual < 0.30 mm)
+     furthest logged displacement still located: |d| 2.10 mm (x 0.51, y 2.00, z 0.38 mm at that pulse); median channels used 223
+     logged |d| 0.0-0.5  mm (1257 pulses, residual rms 0.042 mm): slope located/logged x -0.01 y -0.40 z +1.95 | located lateral = -0.27 x logged lateral -0.07 x logged z (R2 0.51) | located z = -0.23 x lateral +2.07 x z (R2 0.71)
+     logged |d| 0.5-1.5  mm (  83 pulses, residual rms 0.132 mm): slope located/logged x +0.33 y -0.23 z +0.90 | located lateral = -0.16 x logged lateral -0.05 x logged z (R2 0.98) | located z = -0.13 x lateral +1.25 x z (R2 0.91)
+     logged |d| 1.5-4.0  mm (  21 pulses, residual rms 0.217 mm): slope located/logged x +0.41 y -0.24 z +0.95 | located lateral = -0.21 x logged lateral +0.08 x logged z (R2 0.99) | located z = +0.12 x lateral +0.41 x z (R2 0.82)
+     logged |d| 4.0-20.0 mm: 0 pulses located
+     common term k (the transmit leg, plus anything common): k = -0.01 x logged lateral +0.75 x logged z (R2 0.80, 126 pulses beyond 0.3 mm); transmit model predicts +0.01, +0.81
+   fit 'k = a_tx . p': located on 1360 of 2400 pulses (>= 60 channels above rho 0.8 and residual < 0.30 mm)
+     furthest logged displacement still located: |d| 1.98 mm (x 0.50, y 1.88, z 0.38 mm at that pulse); median channels used 223
+     logged |d| 0.0-0.5  mm (1257 pulses, residual rms 0.043 mm): slope located/logged x -0.02 y -0.40 z +1.15 | located lateral = -0.26 x logged lateral -0.07 x logged z (R2 0.51) | located z = +0.03 x lateral +1.14 x z (R2 0.79)
+     logged |d| 0.5-1.5  mm (  83 pulses, residual rms 0.132 mm): slope located/logged x +0.33 y -0.22 z +0.97 | located lateral = -0.16 x logged lateral -0.05 x logged z (R2 0.98) | located z = -0.06 x lateral +1.14 x z (R2 1.00)
+     logged |d| 1.5-4.0  mm (  20 pulses, residual rms 0.213 mm): slope located/logged x +0.42 y -0.24 z +0.83 | located lateral = -0.20 x logged lateral +0.05 x logged z (R2 0.99) | located z = +0.01 x lateral +0.77 x z (R2 0.99)
+     logged |d| 4.0-20.0 mm: 0 pulses located
+   template correlation: median over channels at logged |d| 0-0.2 / 0.5-1 / 1-2 / 2-4 / > 4 mm: [0.98 0.92 0.85 0.84 0.83]
+   logged position (x, y, z mm) at which fewer than 60 channels remain, each breath: (0.53, 1.89, 0.36); (0.56, 2.14, 0.38); (0.49, 1.78, 0.33); (0.47, 1.64, 0.40); (0.51, 1.82, 0.34); (0.50, 1.86, 0.36)
+
+2. Leak check, exp2_142820, 4x7 default gate: estimated step = a x logged y step + b x logged z step (steps, no intercept)
+   est y, no lag           : a(y) -0.336  b(z) +0.218  R2 0.430 | y alone: -0.397 (R2 0.423) | z alone: +0.929 (R2 0.307)
+   est y, best lag -5 ms   : a(y) -0.343  b(z) +0.200  R2 0.433 | y alone: -0.399 (R2 0.427) | z alone: +0.923 (R2 0.304)
+   est x, no lag           : a(y) -0.061  b(z) -0.094  R2 0.001 | y alone: -0.034 (R2 0.001) | z alone: +0.035 (R2 0.000)
+   est x, best lag -85 ms  : a(y) -0.081  b(z) -0.187  R2 0.002 | y alone: -0.029 (R2 0.001) | z alone: -0.015 (R2 0.000)
+   est z, no lag           : a(y) -0.142  b(z) +0.482  R2 0.499 | y alone: -0.278 (R2 0.430) | z alone: +0.783 (R2 0.454)
+   est z, best lag -90 ms  : a(y) -0.248  b(z) +0.210  R2 0.540 | y alone: -0.307 (R2 0.526) | z alone: +0.735 (R2 0.400)
+
+3. Per-sub-aperture time shift against logged steps, exp2_142820, 4x7, default gate; units ns per mm; h = lateral direction of the loop (0.26, 0.97, 0)
+   all steps > 20 um sub 0 (centre x -109 y   -0 mm): fitted [h  -143, z  +405] (R2 0.61) | model a_tx+a_i [h  +138, z  +977] | receive only a_i [h  +134, z  +431]
+   all steps > 20 um sub 1 (centre x +106 y   -0 mm): fitted [h   -85, z  +441] (R2 0.53) | model a_tx+a_i [h  -126, z  +990] | receive only a_i [h  -130, z  +445]
+   all steps > 20 um sub 2 (centre x   -3 y  +67 mm): fitted [h   -32, z  +475] (R2 0.49) | model a_tx+a_i [h  -303, z +1139] | receive only a_i [h  -307, z  +593]
+   all steps > 20 um sub 3 (centre x   -7 y  -69 mm): fitted [h  -254, z  +636] (R2 0.74) | model a_tx+a_i [h  +330, z +1135] | receive only a_i [h  +325, z  +589]
+   all steps > 20 um difference (+y sub) - (-y sub): fitted h  +223, z  -161 | model h  -633, z    +4
+   all steps > 20 um difference (+x sub) - (-x sub): fitted h   +59, z   +36 | model h  -264, z   +13
+   steps > 150 um    sub 0 (centre x -109 y   -0 mm): fitted [h  -129, z  +428] (R2 0.73) | model a_tx+a_i [h  +138, z  +977] | receive only a_i [h  +134, z  +431]
+   steps > 150 um    sub 1 (centre x +106 y   -0 mm): fitted [h   -83, z  +459] (R2 0.72) | model a_tx+a_i [h  -126, z  +990] | receive only a_i [h  -130, z  +445]
+   steps > 150 um    sub 2 (centre x   -3 y  +67 mm): fitted [h   -16, z  +520] (R2 0.64) | model a_tx+a_i [h  -303, z +1139] | receive only a_i [h  -307, z  +593]
+   steps > 150 um    sub 3 (centre x   -7 y  -69 mm): fitted [h  -226, z  +799] (R2 0.87) | model a_tx+a_i [h  +330, z +1135] | receive only a_i [h  +325, z  +589]
+   steps > 150 um    difference (+y sub) - (-y sub): fitted h  +210, z  -279 | model h  -633, z    +4
+   steps > 150 um    difference (+x sub) - (-x sub): fitted h   +46, z   +31 | model h  -264, z   +13
+
+3. Per-sub-aperture time shift against logged steps, exp2_142820, 4x7, gate ending 197.0 us; units ns per mm; h = lateral direction of the loop (0.26, 0.97, 0)
+   all steps > 20 um sub 0 (centre x -109 y   -0 mm): fitted [h  -221, z  +360] (R2 0.75) | model a_tx+a_i [h  +138, z  +977] | receive only a_i [h  +134, z  +431]
+   all steps > 20 um sub 1 (centre x +106 y   -0 mm): fitted [h   -93, z  +471] (R2 0.62) | model a_tx+a_i [h  -126, z  +990] | receive only a_i [h  -130, z  +445]
+   all steps > 20 um sub 2 (centre x   -3 y  +67 mm): fitted [h    -9, z  +479] (R2 0.49) | model a_tx+a_i [h  -303, z +1139] | receive only a_i [h  -307, z  +593]
+   all steps > 20 um sub 3 (centre x   -7 y  -69 mm): fitted [h  -352, z  +629] (R2 0.80) | model a_tx+a_i [h  +330, z +1135] | receive only a_i [h  +325, z  +589]
+   all steps > 20 um difference (+y sub) - (-y sub): fitted h  +343, z  -150 | model h  -633, z    +4
+   all steps > 20 um difference (+x sub) - (-x sub): fitted h  +128, z  +111 | model h  -264, z   +13
+   steps > 150 um    sub 0 (centre x -109 y   -0 mm): fitted [h  -214, z  +357] (R2 0.78) | model a_tx+a_i [h  +138, z  +977] | receive only a_i [h  +134, z  +431]
+   steps > 150 um    sub 1 (centre x +106 y   -0 mm): fitted [h   -82, z  +515] (R2 0.75) | model a_tx+a_i [h  -126, z  +990] | receive only a_i [h  -130, z  +445]
+   steps > 150 um    sub 2 (centre x   -3 y  +67 mm): fitted [h   +19, z  +564] (R2 0.63) | model a_tx+a_i [h  -303, z +1139] | receive only a_i [h  -307, z  +593]
+   steps > 150 um    sub 3 (centre x   -7 y  -69 mm): fitted [h  -331, z  +766] (R2 0.87) | model a_tx+a_i [h  +330, z +1135] | receive only a_i [h  +325, z  +589]
+   steps > 150 um    difference (+y sub) - (-y sub): fitted h  +349, z  -201 | model h  -633, z    +4
+   steps > 150 um    difference (+x sub) - (-x sub): fitted h  +132, z  +157 | model h  -264, z   +13
+
+4. 4x7 on speckle in front of the bright echo, exp2_142820 (default-gate result first for reference)
+   default gate (record end)          slope est/logged step x -0.07 y -0.40 z +0.78 | est y = -0.34 y +0.22 z (R2 0.43) | rms error x y z [ 5.46 11.37  1.03] mm, first breath [1.76 6.4  0.29] mm | mean rho 0.959
+       against logged y negated:       rms error x y z [5.46 5.17 1.03] mm, first breath [1.76 3.13 0.29] mm | home-to-far-end excursion, estimate / logged, median over 15 breaths: x -0.12 y +0.40 z +0.95; rms excursion error x y z [4.4  8.57 0.22] mm
+       against logged x and y negated: rms error x y z [6.6  5.17 1.03] mm, first breath [2.41 3.13 0.29] mm | home-to-far-end excursion, estimate / logged, median over 15 breaths: x +0.12 y +0.40 z +0.95; rms excursion error x y z [3.46 8.57 0.22] mm
+   gate ending 197.0 us               slope est/logged step x -0.24 y -0.56 z +0.83 | est y = -0.53 y +0.10 z (R2 0.55) | rms error x y z [17.76 31.79  8.43] mm, first breath [2.58 7.93 0.63] mm | mean rho 0.965
+       against logged y negated:       rms error x y z [17.76 25.91  8.43] mm, first breath [2.58 2.75 0.63] mm | home-to-far-end excursion, estimate / logged, median over 15 breaths: x -0.69 y +0.64 z +1.14; rms excursion error x y z [6.62 5.1  0.62] mm
+       against logged x and y negated: rms error x y z [16.29 25.91  8.43] mm, first breath [1.11 2.75 0.63] mm | home-to-far-end excursion, estimate / logged, median over 15 breaths: x +0.69 y +0.64 z +1.14; rms excursion error x y z [1.22 5.1  0.62] mm
+   (a) 10 mm in front, own axis       slope est/logged step x -0.32 y -0.88 z +0.92 | est y = -0.82 y +0.24 z (R2 0.40) | rms error x y z [11.7  14.17  1.93] mm, first breath [ 1.96 10.21  0.29] mm | mean rho 0.964
+       against logged y negated:       rms error x y z [11.7   6.63  1.93] mm, first breath [1.96 2.99 0.29] mm | home-to-far-end excursion, estimate / logged, median over 15 breaths: x -0.33 y +0.86 z +1.25; rms excursion error x y z [5.33 2.3  1.06] mm
+       against logged x and y negated: rms error x y z [12.96  6.63  1.93] mm, first breath [1.31 2.99 0.29] mm | home-to-far-end excursion, estimate / logged, median over 15 breaths: x +0.33 y +0.86 z +1.25; rms excursion error x y z [2.55 2.3  1.06] mm
+       gates (us after the fire) per sub-aperture: 182.2-192.8, 181.8-192.4, 180.8-191.4, 180.8-191.4
+   (a) 20 mm in front, own axis       slope est/logged step x +0.07 y -0.76 z +0.58 | est y = -0.76 y -0.00 z (R2 0.52) | rms error x y z [2.36 8.35 3.45] mm, first breath [1.34 7.82 0.53] mm | mean rho 0.967
+       against logged y negated:       rms error x y z [2.36 4.88 3.45] mm, first breath [1.34 1.81 0.53] mm | home-to-far-end excursion, estimate / logged, median over 15 breaths: x +0.02 y +0.70 z +0.65; rms excursion error x y z [3.83 4.11 1.49] mm
+       against logged x and y negated: rms error x y z [1.45 4.88 3.45] mm, first breath [1.25 1.81 0.53] mm | home-to-far-end excursion, estimate / logged, median over 15 breaths: x -0.02 y +0.70 z +0.65; rms excursion error x y z [3.99 4.11 1.49] mm
+       gates (us after the fire) per sub-aperture: 172.0-182.6, 171.4-182.0, 169.2-179.8, 169.2-179.8
+   (b) 10 mm in front, common point   slope est/logged step x -0.31 y -0.80 z +0.90 | est y = -0.81 y -0.01 z (R2 0.44) | rms error x y z [9.14 9.26 2.88] mm, first breath [2.14 7.85 0.35] mm | mean rho 0.967
+       against logged y negated:       rms error x y z [9.14 8.98 2.88] mm, first breath [2.14 2.37 0.35] mm | home-to-far-end excursion, estimate / logged, median over 15 breaths: x -0.64 y +0.72 z +1.18; rms excursion error x y z [6.64 3.99 0.86] mm
+       against logged x and y negated: rms error x y z [7.56 8.98 2.88] mm, first breath [0.51 2.37 0.35] mm | home-to-far-end excursion, estimate / logged, median over 15 breaths: x +0.64 y +0.72 z +1.18; rms excursion error x y z [1.39 3.99 0.86] mm
+       gates (us after the fire) per sub-aperture: 182.6-193.2, 182.6-193.2, 181.0-191.6, 181.0-191.6
+   (b) 20 mm in front, common point   slope est/logged step x -0.19 y -0.71 z +0.68 | est y = -0.72 y -0.01 z (R2 0.66) | rms error x y z [1.72 8.36 2.63] mm, first breath [1.59 7.71 0.41] mm | mean rho 0.966
+       against logged y negated:       rms error x y z [1.72 7.11 2.63] mm, first breath [1.59 1.91 0.41] mm | home-to-far-end excursion, estimate / logged, median over 15 breaths: x -0.31 y +0.67 z +0.76; rms excursion error x y z [5.11 4.63 1.03] mm
+       against logged x and y negated: rms error x y z [1.48 7.11 2.63] mm, first breath [1.   1.91 0.41] mm | home-to-far-end excursion, estimate / logged, median over 15 breaths: x +0.31 y +0.67 z +0.76; rms excursion error x y z [2.71 4.63 1.03] mm
+       gates (us after the fire) per sub-aperture: 173.4-184.0, 173.0-183.6, 169.8-180.4, 169.8-180.4
+
+---- second run, items 2-4 ----
+
+2. Leak check, exp2_143404, 4x7 default gate: estimated step = a x logged y step + b x logged z step (steps, no intercept)
+   est y, no lag           : a(y) -0.344  b(z) +0.179  R2 0.305 | y alone: -0.394 (R2 0.302) | z alone: +0.900 (R2 0.210)
+   est y, best lag -5 ms   : a(y) -0.344  b(z) +0.183  R2 0.307 | y alone: -0.395 (R2 0.303) | z alone: +0.905 (R2 0.212)
+   est x, no lag           : a(y) -0.038  b(z) -0.030  R2 0.001 | y alone: -0.030 (R2 0.001) | z alone: +0.050 (R2 0.000)
+   est x, best lag +5 ms   : a(y) -0.067  b(z) -0.124  R2 0.001 | y alone: -0.033 (R2 0.001) | z alone: +0.017 (R2 0.000)
+   est z, no lag           : a(y) -0.137  b(z) +0.486  R2 0.445 | y alone: -0.272 (R2 0.379) | z alone: +0.772 (R2 0.406)
+   est z, best lag -95 ms  : a(y) -0.246  b(z) +0.207  R2 0.485 | y alone: -0.304 (R2 0.473) | z alone: +0.725 (R2 0.357)
+
+3. Per-sub-aperture time shift against logged steps, exp2_143404, 4x7, default gate; units ns per mm; h = lateral direction of the loop (0.26, 0.97, 0)
+   all steps > 20 um sub 0 (centre x -109 y   -0 mm): fitted [h  -142, z  +401] (R2 0.59) | model a_tx+a_i [h  +138, z  +977] | receive only a_i [h  +134, z  +431]
+   all steps > 20 um sub 1 (centre x +106 y   -0 mm): fitted [h   -85, z  +446] (R2 0.50) | model a_tx+a_i [h  -126, z  +990] | receive only a_i [h  -130, z  +445]
+   all steps > 20 um sub 2 (centre x   -3 y  +67 mm): fitted [h   -28, z  +503] (R2 0.48) | model a_tx+a_i [h  -303, z +1139] | receive only a_i [h  -307, z  +593]
+   all steps > 20 um sub 3 (centre x   -7 y  -69 mm): fitted [h  -241, z  +644] (R2 0.70) | model a_tx+a_i [h  +330, z +1135] | receive only a_i [h  +325, z  +589]
+   all steps > 20 um difference (+y sub) - (-y sub): fitted h  +214, z  -141 | model h  -633, z    +4
+   all steps > 20 um difference (+x sub) - (-x sub): fitted h   +57, z   +45 | model h  -264, z   +13
+   steps > 150 um    sub 0 (centre x -109 y   -0 mm): fitted [h  -129, z  +410] (R2 0.72) | model a_tx+a_i [h  +138, z  +977] | receive only a_i [h  +134, z  +431]
+   steps > 150 um    sub 1 (centre x +106 y   -0 mm): fitted [h   -93, z  +430] (R2 0.70) | model a_tx+a_i [h  -126, z  +990] | receive only a_i [h  -130, z  +445]
+   steps > 150 um    sub 2 (centre x   -3 y  +67 mm): fitted [h   -16, z  +527] (R2 0.62) | model a_tx+a_i [h  -303, z +1139] | receive only a_i [h  -307, z  +593]
+   steps > 150 um    sub 3 (centre x   -7 y  -69 mm): fitted [h  -225, z  +760] (R2 0.84) | model a_tx+a_i [h  +330, z +1135] | receive only a_i [h  +325, z  +589]
+   steps > 150 um    difference (+y sub) - (-y sub): fitted h  +209, z  -233 | model h  -633, z    +4
+   steps > 150 um    difference (+x sub) - (-x sub): fitted h   +37, z   +20 | model h  -264, z   +13
+
+4. 4x7 on speckle in front of the bright echo, exp2_143404 (default-gate result first for reference)
+   default gate (record end)          slope est/logged step x -0.07 y -0.39 z +0.77 | est y = -0.34 y +0.18 z (R2 0.31) | rms error x y z [ 5.02 10.84  0.72] mm, first breath [3.34 6.03 0.82] mm | mean rho 0.961
+       against logged y negated:       rms error x y z [5.02 4.76 0.72] mm, first breath [3.34 2.96 0.82] mm | home-to-far-end excursion, estimate / logged, median over 15 breaths: x -0.11 y +0.38 z +0.95; rms excursion error x y z [4.23 8.56 0.28] mm
+       against logged x and y negated: rms error x y z [6.4  4.76 0.72] mm, first breath [4.34 2.96 0.82] mm | home-to-far-end excursion, estimate / logged, median over 15 breaths: x +0.11 y +0.38 z +0.95; rms excursion error x y z [3.38 8.56 0.28] mm
+   gate ending 197.0 us               slope est/logged step x -0.26 y -0.56 z +0.83 | est y = -0.54 y +0.08 z (R2 0.46) | rms error x y z [16.67 25.56  7.2 ] mm, first breath [2.48 7.08 0.54] mm | mean rho 0.966
+       against logged y negated:       rms error x y z [16.67 19.56  7.2 ] mm, first breath [2.48 2.49 0.54] mm | home-to-far-end excursion, estimate / logged, median over 15 breaths: x -0.69 y +0.62 z +1.14; rms excursion error x y z [6.4  5.12 0.61] mm
+       against logged x and y negated: rms error x y z [15.23 19.56  7.2 ] mm, first breath [1.11 2.49 0.54] mm | home-to-far-end excursion, estimate / logged, median over 15 breaths: x +0.69 y +0.62 z +1.14; rms excursion error x y z [1.21 5.12 0.61] mm
+   (a) 10 mm in front, own axis       slope est/logged step x -0.30 y -0.82 z +0.94 | est y = -0.78 y +0.14 z (R2 0.58) | rms error x y z [ 8.67 12.34  4.5 ] mm, first breath [1.87 7.77 0.5 ] mm | mean rho 0.965
+       against logged y negated:       rms error x y z [8.67 4.09 4.5 ] mm, first breath [1.87 1.38 0.5 ] mm | home-to-far-end excursion, estimate / logged, median over 15 breaths: x -0.32 y +0.84 z +1.29; rms excursion error x y z [5.26 2.62 1.23] mm
+       against logged x and y negated: rms error x y z [9.67 4.09 4.5 ] mm, first breath [1.01 1.38 0.5 ] mm | home-to-far-end excursion, estimate / logged, median over 15 breaths: x +0.32 y +0.84 z +1.29; rms excursion error x y z [2.52 2.62 1.23] mm
+       gates (us after the fire) per sub-aperture: 182.2-192.8, 181.8-192.4, 180.8-191.4, 180.8-191.4
+   (a) 20 mm in front, own axis       slope est/logged step x +0.05 y -0.73 z +0.58 | est y = -0.71 y +0.09 z (R2 0.55) | rms error x y z [2.8  9.03 2.89] mm, first breath [1.25 7.33 0.5 ] mm | mean rho 0.969
+       against logged y negated:       rms error x y z [2.8  2.49 2.89] mm, first breath [1.25 1.69 0.5 ] mm | home-to-far-end excursion, estimate / logged, median over 15 breaths: x +0.04 y +0.70 z +0.65; rms excursion error x y z [3.81 4.03 1.44] mm
+       against logged x and y negated: rms error x y z [1.66 2.49 2.89] mm, first breath [1.16 1.69 0.5 ] mm | home-to-far-end excursion, estimate / logged, median over 15 breaths: x -0.04 y +0.70 z +0.65; rms excursion error x y z [3.83 4.03 1.44] mm
+       gates (us after the fire) per sub-aperture: 172.0-182.6, 171.4-182.0, 169.2-179.8, 169.2-179.8
+   (b) 10 mm in front, common point   slope est/logged step x -0.29 y -0.78 z +0.89 | est y = -0.81 y -0.10 z (R2 0.51) | rms error x y z [9.01 8.92 3.19] mm, first breath [2.11 7.25 0.32] mm | mean rho 0.968
+       against logged y negated:       rms error x y z [9.01 9.63 3.19] mm, first breath [2.11 1.8  0.32] mm | home-to-far-end excursion, estimate / logged, median over 15 breaths: x -0.62 y +0.71 z +1.18; rms excursion error x y z [6.22 4.02 0.79] mm
+       against logged x and y negated: rms error x y z [7.45 9.63 3.19] mm, first breath [0.61 1.8  0.32] mm | home-to-far-end excursion, estimate / logged, median over 15 breaths: x +0.62 y +0.71 z +1.18; rms excursion error x y z [1.5  4.02 0.79] mm
+       gates (us after the fire) per sub-aperture: 182.6-193.2, 182.6-193.2, 181.0-191.6, 181.0-191.6
+   (b) 20 mm in front, common point   slope est/logged step x -0.17 y -0.70 z +0.68 | est y = -0.72 y -0.06 z (R2 0.68) | rms error x y z [1.64 8.07 2.49] mm, first breath [1.45 7.18 0.39] mm | mean rho 0.967
+       against logged y negated:       rms error x y z [1.64 6.89 2.49] mm, first breath [1.45 1.89 0.39] mm | home-to-far-end excursion, estimate / logged, median over 15 breaths: x -0.28 y +0.67 z +0.76; rms excursion error x y z [4.87 4.63 0.98] mm
+       against logged x and y negated: rms error x y z [1.8  6.89 2.49] mm, first breath [0.96 1.89 0.39] mm | home-to-far-end excursion, estimate / logged, median over 15 breaths: x +0.28 y +0.67 z +0.76; rms excursion error x y z [2.77 4.63 0.98] mm
+       gates (us after the fire) per sub-aperture: 173.4-184.0, 173.0-183.6, 169.8-180.4, 169.8-180.4

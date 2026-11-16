@@ -1,0 +1,90 @@
+
+home reference from run A (pulse 1969, logged [0.032 0.016 0.005] mm from home), floor 0.0322 +- 0.0275; test run B, 15 breaths
+   k   thr    at-home pulses under   rests >half under   rests any   away pulses under   farthest under (mm)
+   3  0.115        0.840               0.94 (of 16)        1.00         0.00000            0.40
+   5  0.170        0.918               0.94 (of 16)        1.00         0.00000            0.46
+  10  0.307        0.974               1.00 (of 16)        1.00         0.00036            0.50
+  20  0.582        0.994               1.00 (of 16)        1.00         0.00036            0.50
+  50  1.408        0.998               1.00 (of 16)        1.00         0.00688            0.73
+  regions: N, k -> positions found on >90 %% of breaths / on any breath | worst false-match fraction | median distance of the pass from the reference (mm)
+   N  1 k  3:  1 /  1 of  1 | false 0.0000 | pass distance 0.09 | found/passes 16/16
+   N  1 k  5:  1 /  1 of  1 | false 0.0000 | pass distance 0.09 | found/passes 16/16
+   N  1 k 10:  1 /  1 of  1 | false 0.0004 | pass distance 0.09 | found/passes 16/16
+   N  1 k 20:  1 /  1 of  1 | false 0.0004 | pass distance 0.09 | found/passes 16/16
+   N  1 k 50:  1 /  1 of  1 | false 0.0069 | pass distance 0.09 | found/passes 16/16
+   N  2 k  3:  1 /  2 of  2 | false 0.0000 | pass distance 0.42 | found/passes 18/31
+   N  2 k  5:  1 /  2 of  2 | false 0.0000 | pass distance 0.42 | found/passes 18/31
+   N  2 k 10:  1 /  2 of  2 | false 0.0004 | pass distance 0.42 | found/passes 19/31
+   N  2 k 20:  1 /  2 of  2 | false 0.0004 | pass distance 0.42 | found/passes 22/31
+   N  2 k 50:  1 /  2 of  2 | false 0.7268 | pass distance 0.42 | found/passes 27/31
+   N  4 k  3:  1 /  4 of  4 | false 0.0000 | pass distance 0.23 | found/passes 29/61
+   N  4 k  5:  1 /  4 of  4 | false 0.0000 | pass distance 0.23 | found/passes 33/61
+   N  4 k 10:  2 /  4 of  4 | false 0.0004 | pass distance 0.23 | found/passes 41/61
+   N  4 k 20:  2 /  4 of  4 | false 0.0009 | pass distance 0.23 | found/passes 48/61
+   N  4 k 50:  3 /  4 of  4 | false 0.7268 | pass distance 0.23 | found/passes 56/61
+   N  8 k  3:  2 /  8 of  8 | false 0.0000 | pass distance 0.23 | found/passes 61/121
+   N  8 k  5:  2 /  8 of  8 | false 0.0000 | pass distance 0.23 | found/passes 69/121
+   N  8 k 10:  4 /  8 of  8 | false 0.0004 | pass distance 0.23 | found/passes 82/121
+   N  8 k 20:  4 /  8 of  8 | false 0.0009 | pass distance 0.23 | found/passes 99/121
+   N  8 k 50:  6 /  8 of  8 | false 0.7268 | pass distance 0.23 | found/passes 112/121
+   N 16 k  3:  4 / 16 of 16 | false 0.0002 | pass distance 0.23 | found/passes 125/241
+   N 16 k  5:  5 / 16 of 16 | false 0.0003 | pass distance 0.23 | found/passes 141/241
+   N 16 k 10:  7 / 16 of 16 | false 0.0013 | pass distance 0.23 | found/passes 168/241
+   N 16 k 20:  8 / 16 of 16 | false 0.0024 | pass distance 0.23 | found/passes 193/241
+   N 16 k 50: 12 / 16 of 16 | false 0.7268 | pass distance 0.23 | found/passes 225/241
+   N 32 k  3:  7 / 32 of 32 | false 0.0002 | pass distance 0.21 | found/passes 249/481
+   N 32 k  5:  9 / 32 of 32 | false 0.0003 | pass distance 0.21 | found/passes 282/481
+   N 32 k 10: 12 / 32 of 32 | false 0.0013 | pass distance 0.21 | found/passes 331/481
+   N 32 k 20: 16 / 32 of 32 | false 0.0024 | pass distance 0.21 | found/passes 388/481
+   N 32 k 50: 24 / 32 of 32 | false 0.7268 | pass distance 0.21 | found/passes 449/481
+  best match among all moving reference pulses: distance bin (mm), n, best L2 median / 95th, position error median / 95th (mm)
+    0.0- 0.3   3534  0.009 / 0.017   0.085 / 0.171
+    0.3- 2.0    758  0.015 / 0.037   0.100 / 0.191
+    2.0- 5.0    545  0.017 / 0.102   0.108 / 0.246
+    5.0-10.0    642  0.024 / 0.103   0.115 / 0.253
+   10.0-20.0   1001  0.034 / 0.145   0.119 / 0.253
+
+home reference from run B (pulse 1524, logged [-0.069 -0.012 -0.032] mm from home), floor 0.0338 +- 0.0273; test run A, 15 breaths
+   k   thr    at-home pulses under   rests >half under   rests any   away pulses under   farthest under (mm)
+   3  0.116        0.783               0.94 (of 16)        1.00         0.00000            0.27
+   5  0.170        0.884               1.00 (of 16)        1.00         0.00000            0.30
+  10  0.307        0.974               1.00 (of 16)        1.00         0.00000            0.32
+  20  0.580        0.996               1.00 (of 16)        1.00         0.00000            0.36
+  50  1.399        1.000               1.00 (of 16)        1.00         0.00073            0.58
+  regions: N, k -> positions found on >90 %% of breaths / on any breath | worst false-match fraction | median distance of the pass from the reference (mm)
+   N  1 k  3:  1 /  1 of  1 | false 0.0000 | pass distance 0.10 | found/passes 16/16
+   N  1 k  5:  1 /  1 of  1 | false 0.0000 | pass distance 0.10 | found/passes 16/16
+   N  1 k 10:  1 /  1 of  1 | false 0.0000 | pass distance 0.10 | found/passes 16/16
+   N  1 k 20:  1 /  1 of  1 | false 0.0000 | pass distance 0.10 | found/passes 16/16
+   N  1 k 50:  1 /  1 of  1 | false 0.0007 | pass distance 0.10 | found/passes 16/16
+   N  2 k  3:  1 /  2 of  2 | false 0.0000 | pass distance 0.47 | found/passes 18/31
+   N  2 k  5:  1 /  2 of  2 | false 0.0000 | pass distance 0.47 | found/passes 19/31
+   N  2 k 10:  1 /  2 of  2 | false 0.0000 | pass distance 0.47 | found/passes 19/31
+   N  2 k 20:  1 /  2 of  2 | false 0.0000 | pass distance 0.47 | found/passes 22/31
+   N  2 k 50:  1 /  2 of  2 | false 0.7242 | pass distance 0.47 | found/passes 26/31
+   N  4 k  3:  1 /  4 of  4 | false 0.0002 | pass distance 0.21 | found/passes 31/61
+   N  4 k  5:  1 /  4 of  4 | false 0.0003 | pass distance 0.21 | found/passes 36/61
+   N  4 k 10:  2 /  4 of  4 | false 0.0009 | pass distance 0.21 | found/passes 41/61
+   N  4 k 20:  2 /  4 of  4 | false 0.0020 | pass distance 0.21 | found/passes 46/61
+   N  4 k 50:  2 /  4 of  4 | false 0.7242 | pass distance 0.21 | found/passes 51/61
+   N  8 k  3:  2 /  8 of  8 | false 0.0002 | pass distance 0.20 | found/passes 66/121
+   N  8 k  5:  2 /  8 of  8 | false 0.0003 | pass distance 0.20 | found/passes 75/121
+   N  8 k 10:  4 /  8 of  8 | false 0.0009 | pass distance 0.20 | found/passes 83/121
+   N  8 k 20:  4 /  8 of  8 | false 0.0020 | pass distance 0.20 | found/passes 92/121
+   N  8 k 50:  5 /  8 of  8 | false 0.7242 | pass distance 0.20 | found/passes 106/121
+   N 16 k  3:  4 / 16 of 16 | false 0.0002 | pass distance 0.20 | found/passes 137/241
+   N 16 k  5:  4 / 16 of 16 | false 0.0003 | pass distance 0.20 | found/passes 152/241
+   N 16 k 10:  7 / 16 of 16 | false 0.0009 | pass distance 0.20 | found/passes 168/241
+   N 16 k 20:  7 / 16 of 16 | false 0.0020 | pass distance 0.20 | found/passes 185/241
+   N 16 k 50:  9 / 16 of 16 | false 0.7242 | pass distance 0.20 | found/passes 210/241
+   N 32 k  3:  7 / 32 of 32 | false 0.0002 | pass distance 0.21 | found/passes 273/481
+   N 32 k  5:  9 / 32 of 32 | false 0.0003 | pass distance 0.21 | found/passes 306/481
+   N 32 k 10: 13 / 32 of 32 | false 0.0009 | pass distance 0.21 | found/passes 334/481
+   N 32 k 20: 14 / 32 of 32 | false 0.0020 | pass distance 0.21 | found/passes 369/481
+   N 32 k 50: 18 / 32 of 32 | false 0.7242 | pass distance 0.21 | found/passes 417/481
+  best match among all moving reference pulses: distance bin (mm), n, best L2 median / 95th, position error median / 95th (mm)
+    0.0- 0.3   3548  0.009 / 0.016   0.086 / 0.161
+    0.3- 2.0    753  0.015 / 0.041   0.101 / 0.187
+    2.0- 5.0    534  0.017 / 0.046   0.105 / 0.177
+    5.0-10.0    612  0.023 / 0.090   0.116 / 0.210
+   10.0-20.0   1017  0.032 / 0.380   0.113 / 0.353
