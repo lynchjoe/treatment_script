@@ -53,6 +53,14 @@ index is the displayed pulse's, whatever `pulses` slices out of the file. A
 file recorded as sweeps is refused, because the viewer drops the overlay the
 moment its sweep chooser reloads.
 
+The same window is also handed to the viewer as `cf_window_samples`, which is
+where its "CF collapse" box (key k) searches: checked, it marks the displayed
+pulse's CF pick with a solid line, found on demand, and with "minus previous"
+also checked it is found on the pulse minus the one before it. With
+`collapse_window_samples=None` the box searches the whole record, or the
+window given as `cf_window_samples=`; that route needs no pre-computed markers,
+so it also works on a sweeps file.
+
 The interpreter has to be one carrying PyQt5: the framework python3.12 or
 /usr/local/bin/python3.12, never /opt/homebrew/bin/python3.
 
@@ -83,7 +91,7 @@ from rcvproc.visualize.interactive import STYLE_CMAPS as CMAPS
 from rcvproc.visualize.interactive import launch as _rcv_launch
 from rcvproc.visualize.interactive import view as _rcv_view
 
-SAVE_DIR = Path("/Users/joel/research/treatment_script/muscle_dose_2026/save_data")
+SAVE_DIR = Path("/Users/joel/research/treatment_script/liver_dose_2026/save_data")
 
 TRACES = MODE_TRACES
 WAVEFIELD = MODE_WAVEFIELD
@@ -91,7 +99,7 @@ WAVEFIELD = MODE_WAVEFIELD
 LAUNCH_CHECK_SECONDS = 3.0      # s, how long `launch` watches a marked child for an immediate exit
 
 # viewer kwargs that describe what to show rather than how to read the file
-_VIEW_ONLY_KWARGS = ("sweep", "n_pulse", "bubbles")
+_VIEW_ONLY_KWARGS = ("sweep", "n_pulse", "bubbles", "cf_window_samples")
 
 
 # ── picking a save ────────────────────────────────────────────────────────────
@@ -298,15 +306,16 @@ def main(source: Any = newest, pulses: tuple[int | None, int | None] | None = No
     :type cmap: str | None
 
     :param collapse_window_samples: (start, stop) sample window in which to
-        mark each pulse's CF collapse peak; see `collapse_markers`. None
-        draws no marker. Refused for a sweeps file
+        mark each pulse's CF collapse peak; see `collapse_markers`. Also
+        where the viewer's "CF collapse" box searches. None draws no marker
+        and leaves that box searching the whole record. Refused for a sweeps file
     :type collapse_window_samples: tuple[int, int] | None
 
     :param save_dir: directory a bare selector should search
     :type save_dir: str | Path
 
     :param kwargs: forwarded to `rcvproc`'s viewer -- `array_id`, `sweep`,
-        `n_pulse`, `bubbles`
+        `n_pulse`, `bubbles`, `cf_window_samples`
     :type kwargs: Any
 
     :returns: whatever rcvproc's `view` returns when the window closes
@@ -316,6 +325,8 @@ def main(source: Any = newest, pulses: tuple[int | None, int | None] | None = No
     if collapse_window_samples is not None:
         target, kwargs["bubbles"] = _load_marked(
             target, pulses, samp_freq_mhz, collapse_window_samples, kwargs)
+        # the viewer's CF collapse box searches the window the markers came from
+        kwargs.setdefault("cf_window_samples", collapse_window_samples)
     return _rcv_view(target, pulses=pulses, samp_freq_mhz=samp_freq_mhz,
                      mode=mode, cmap=cmap, **kwargs)
 
@@ -409,10 +420,10 @@ if __name__ == "__main__":
     # list_saves()
 
     main(
-        named("muscle_S2_99_3_loc_2_0"),   # newest, oldest, or named("...")
-        pulses                  = (0, 100),       # (start, stop), or None for all of them
+        named("testing_loc_01_0.h5"),   # newest, oldest, or named("...")
+        pulses                  = None,       # (start, stop), or None for all of them
         samp_freq_mhz           = None,           # MHz; None reads it out of the file
         mode                    = WAVEFIELD,      # TRACES or WAVEFIELD
         cmap                    = "viridis",      # wavefield colormap; see CMAPS
-        collapse_window_samples = (625, 1750),           # samples, (start, stop) CF collapse search; None: no marker
+        collapse_window_samples = None,           # samples, (start, stop) CF collapse search; None: no marker
     )

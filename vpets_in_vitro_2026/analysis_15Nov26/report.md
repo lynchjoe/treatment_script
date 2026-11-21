@@ -255,8 +255,8 @@ detect at 0.09–0.10 mm and +40 ms at 3 noise units, and 0.16–0.18 mm and +12
 
 | Threshold | VPETS found | VPETS false, worst region | Edge found | Edge false, median / worst | Speckle 4 x 7 found | Speckle false, median / worst |
 |---|---|---|---|---|---|---|
-| 3 std | 6 | 0.02 % | 7–8 | 1 % / 39–47 % | – | – |
-| 5 std | 8–9 | 0.03 % | 10–12 | 2 % / 52 % | 4 | 0.0 % / 0.2 % |
+| 3 std | 7 | 0.02 % | 7–8 | 1 % / 39–47 % | – | – |
+| 5 std | 9 | 0.03 % | 10–12 | 2 % / 52 % | 4 | 0.0 % / 0.2 % |
 | 10 std | 12–13 | 0.1 % | 20–22 | 4 % / 63 % | 7 | 0.0 % / 11 % |
 | 20 std | 14–16 | 0.2 % | 32 | 10 % / 70 % | 8–9 | 0.4 % / 32 % |
 

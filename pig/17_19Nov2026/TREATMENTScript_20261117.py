@@ -96,7 +96,7 @@ if __name__ == "__main__":
   view_ace_data(ace)
   # corr = treatFuncs.ellen_doSVDACEAC()   # writes current_correction.npy from the last ellen_rcvCol
   # view_correction(*corr)
-  # treatFuncs.ellen_measThresh()         # needs the current_correction.npy written above
+  # treatFuncs.ellen_measThresh()   2      # needs the current_correction.npy written above
     # treatFuncs.ellen_measThresh_noAC()    # same sweep, no aberration correction, no file needed
   # treatFuncs.ellen_resp_cycle()
   # wfs = treatFuncs.ellen_pulse_echo()

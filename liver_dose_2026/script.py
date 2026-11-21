@@ -38,7 +38,7 @@ ORIGIN      = np.zeros(3)                   # mm, center of that volume
 SEED        = 42                            # keeps the shuffle reproducible
 locs = steering_locs()
 N_LOC       = len(locs)
-PPL         = 30
+PPL         = 1
 
 # ========== Power Supply ========== 
 PS_VOLTAGE = 65         # V
@@ -206,7 +206,7 @@ def test_pressure(t: Transducer) -> None:
     t.executeCommand(name="ppl_loop", return_now=0)
 
 def test_dataAcq(t: Transducer) -> None:
-    PPL = 100
+    PPL = 500
     a = [(0.0, 0.0, 0.0)] * PPL
     locs = np.array(a)
     t.uploadSteeringLocs(locs)
@@ -303,7 +303,7 @@ if __name__ == "__main__":
 
     md = TreatmentMetaData(
         patient_id="testing",
-        loc_name="24",
+        loc_name="02",
         project="dose_monitoring",
         technician_name="joseph",   
         treatment_type="ex_vivo",
@@ -312,7 +312,7 @@ if __name__ == "__main__":
     )
 
 
-    t = transducer_startup(saveH5=False, md=md)
+    t = transducer_startup(saveH5=True, md=md)
 
     # plot_treatment_region(locs); plt.show()
     # LOC_FILE = SAVE_DIR / f"{md.patient_id}_loc{md.loc_id}.npy"
@@ -320,9 +320,9 @@ if __name__ == "__main__":
 
     # pre_flight_query(t, locs)
 
-    test_pressure(t)
+    # test_pressure(t)
 
-    # test_dataAcq(t)
+    test_dataAcq(t)
 
     # volume_treatment(t, locs)
 
