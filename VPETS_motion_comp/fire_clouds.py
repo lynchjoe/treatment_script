@@ -343,6 +343,9 @@ def main(argv: list[str] | None = None, ask: Callable[[str], str] = input, src=N
         else:
             src = DrySource()
     validate_params(ps)
+    err = session.out_dir_error(args.out_dir)
+    if err:
+        ap.error(err)
     out = _out_path(args.out_dir or runfile.day_dir(C.SAVE_DIR))
     print(f"[out] {os.path.dirname(os.path.abspath(out))}", flush=True)
     rec = {"script": "fire_clouds.py", "params": args.params,

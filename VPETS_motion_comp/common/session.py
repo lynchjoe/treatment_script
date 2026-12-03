@@ -106,6 +106,24 @@ def require_word(ask: Callable[[str], str], prompt: str, word: str = C.GO_WORD) 
         raise KeyboardInterrupt(f"not confirmed: {prompt}")
 
 
+def out_dir_error(out_dir: str | None) -> str | None:
+    """Why a run that writes must not start, or None. Without VPETS_SETTINGS (the master sets
+    it) the in-file SAVE_DIR is VPETS_motion_comp/save_data, inside the code tree: a child run
+    started by hand there would scatter data, so it needs an explicit absolute --out-dir.
+
+    :param out_dir: the run's --out-dir (None: not given)
+    :type out_dir: str or None
+    :returns: error message, or None to proceed
+    :rtype: str or None
+    """
+    if os.environ.get(settings.ENV_VAR):
+        return None
+    if out_dir is None or not os.path.isabs(out_dir):
+        return (f"{settings.ENV_VAR} is not set (run_motion_comp.py sets it): refusing to write under the in-file "
+                f"SAVE_DIR {C.SAVE_DIR}; give --out-dir as an absolute path")
+    return None
+
+
 def confirm_supply_off(ask: Callable[[str], str]) -> None:
     """The operator's typed statement that the HV supply output is off, for a real-array run
     without --power-supply. The supply is not connected to check: any supply call needs

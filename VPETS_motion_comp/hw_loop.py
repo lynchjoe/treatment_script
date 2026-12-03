@@ -21,13 +21,9 @@ meaningful; it needs no chosen parameters (CLAUDE.md 2.2: the array cannot trans
 supply (treatment_script CLAUDE.md 2.1: ask first, every run) the selection is, and NOCAV_CHOSEN
 must be True.
 
-Required checkout step, not automated: confirm the BOARDS run a client with the one-shot FIRE
-(``beginSyncCmd(clear_user_flag_after=)``). mref.one_shot_supported() checks only the host's
-sukesChip; an older client takes the same build message and ignores the field (it travels in
-BEGINSyncCmdMsg_t.u32[0], SC client/control_struct_generators.h:840), and sukesChip has no client
-version query or user-flag read-back (setUserFlag / unsetUserFlag only). Until the deployed
-client is checked against the partition branch, ``analyse`` reports one_shot.boards_confirmed =
-None, and a cavitating treat.py run rests on the host check alone.
+The boards' one-shot FIRE (``clear_user_flag_after``) is confirmed by hw_oneshot.py, not
+here: mref.one_shot_supported() checks only the host, and an older client ignores the field.
+``analyse`` reports one_shot.boards_confirmed = None for that reason.
 
     ~/.venvs/vpets_in_vitro/bin/python hw_loop.py --calibration /tmp/cal_dry.json --fake-refs 4 --variant partition
     ~/.venvs/vpets_in_vitro/bin/python hw_loop.py --calibration cal.json --refs I3.npz --variant offset \\
@@ -116,7 +112,8 @@ def build_phases(refs: dict, variant: str, expected_boards: np.ndarray) -> tuple
     ps = dict(treat.PARAM_SETS[PARAMS], pulses_per_loc=PULSES_PER_LOC)
     phases, params, _ = treat.build_phases(refs, "comp", variant, ps, expected_boards, breaths=1)
     lay = steering.layout(variant, refs["target_A_m"], refs["target_A_m"][0])
-    ctrl = treat.Controller("comp", lay, refs["threshold"], PULSES_PER_LOC, expected_boards)
+    stamp = mref.stamp_supported()
+    ctrl = treat.Controller("comp", lay, refs["threshold"], PULSES_PER_LOC, expected_boards, stamp=stamp)
     poses = BR.excursion_pose(np.asarray(refs["phase"], float)[1:])                     # (K-1, 3) m
     path = staircase_path(poses)
     fb = treat.frame_budget(ps)
@@ -126,7 +123,7 @@ def build_phases(refs: dict, variant: str, expected_boards: np.ndarray) -> tuple
                              poll=treat.make_poll(ctrl, path, stop_arm_at_dose=False),
                              meta={"arm": "comp", "variant": variant, "hw_loop": True},
                              locs_per_partition=lay.n_locs if variant == "partition" else None,
-                             one_shot=mref.one_shot_supported())
+                             one_shot=mref.one_shot_supported(), stamp=stamp)
     loop = session.PhaseSpec("loop", "test", path, [array_io.interrogation_event()], ps["frame_prf_hz"],
                              reference_phase="capture", mode=C.MODE_MREF, settle_s=treat.SETTLE_S, program=prog)
     params.update(hw_loop={"holds": path.meta["holds"], "hold_tol_m": HOLD_TOL_M, "pulses_per_loc": PULSES_PER_LOC})
@@ -149,8 +146,7 @@ def analyse(path: str) -> dict:
     n = len(fr.get("frame", []))
     out: dict = {"path": path, "frames": n, "variant": params["variant"],
                  "one_shot": {"host_built": bool(params.get("flags", {}).get("one_shot_fire", False)),
-                              "boards_confirmed": None, "note": "no cold read-back; check the deployed client "
-                                                                "(module docstring)"}}
+                              "boards_confirmed": None, "note": "see hw_oneshot.py"}}
     if not n or not arm:
         return out
     ht = fr["host_t"]
@@ -228,6 +224,9 @@ def main(argv: list[str] | None = None) -> str:
                                                      seed=devices.seed, scale_event=array_io.interrogation_event())
         refs = treat.fake_references(devices.synthetic_model, channels, a.fake_refs, seed=devices.seed)
     phases, params, ctrl = build_phases(refs, a.variant, np.unique(channels.board))
+    err = session.out_dir_error(os.path.dirname(a.out) if a.out else a.out_dir)
+    if err:
+        ap.error(err)
     if a.out:
         out = a.out
     else:

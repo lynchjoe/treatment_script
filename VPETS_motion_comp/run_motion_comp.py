@@ -125,6 +125,7 @@ def RUNS():
         # hw_ge(),                                      # GE alone
         # hw_refs(4),                                   # array; the supply only with USE_POWER_SUPPLY
         # hw_loop("offset", "site1", fake_k=4),         # dry only: K synthetic references
+        # hw_oneshot(),                                 # array, cold: boards clear FIRE? treat refuses cavitate without it (today)
         # partitions: /Users/joel/research/sukesChip-partitions/tools/diagnostics/steering_partition_check.py
         #   (worktree branch vpets-motion-partitions, not on sukesChip main), run by hand from that worktree
         # ---- S1 registration (once per session; arm at CLOUD_POSITION, typed confirmation, arm still) ----
@@ -265,6 +266,11 @@ def hw_ge() -> Entry:
 def hw_refs(k: int = 4) -> Entry:
     """K slots on the boards and K distances back (hw_refs.py), no arm; never the supply (DESIGN.md 6)."""
     return Entry(f"hw_refs K={k}", "hw_refs", "hw_refs.py", ["--k", str(int(k))], "checkout", array=True)
+
+
+def hw_oneshot() -> Entry:
+    """Cold probe that the boards honour clear_user_flag_after (hw_oneshot.py); never the supply."""
+    return Entry("hw_oneshot", "hw_oneshot", "hw_oneshot.py", [], "checkout", array=True)
 
 
 def hw_loop(variant: str, site: str, fake_k: int | None = None) -> Entry:
@@ -513,6 +519,8 @@ def command(e: Entry, root: str) -> list:
     if k == "hw_ge":
         return [PY, script, *_ge_flags(), "--out-dir",
                 os.path.join(out_dir(root, e), "hw_ge_" + datetime.datetime.now().strftime("%H%M%S"))]
+    if k == "hw_oneshot":
+        return [PY, script, *(["--array"] if REAL_ARRAY else []), "--out-dir", out_dir(root, e)]
     if k == "hw_refs":
         return [PY, script, *e.args, *_array_flags(high_ct=False, supply=False), *_dry_channels(),
                 "--out-dir", out_dir(root, e)]

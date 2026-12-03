@@ -838,18 +838,28 @@ def _make_recorder_class():
             self.pages.append(meta)
 
         def onDataProcRes(self) -> bool:
-            """RGH:299-313: one result per pulse; record and let the boards go (True = no waveforms)."""
+            """RGH:299-313: one result per pulse; record and let the boards go (True = no waveforms).
+            A controller with ``on_result`` also gets each board's header host_data_ops (-1 = no
+            header): the tag of the sync that produced the result (hw_oneshot.py)."""
             now = time.perf_counter()
             dp = self.dataProc
             vals = np.full((len(dp.cliProcHeaders), N_DPROC_F), np.nan, np.float32)
+            ops = np.full(len(dp.cliProcHeaders), -1, np.int64)
+            sidx, scnt = ops.copy(), ops.copy()
             for b, h in enumerate(dp.cliProcHeaders):
                 if h is not None and h.header_subcase != 0:
                     vals[b] = np.frombuffer(bytes(h.f), np.float32, N_DPROC_F)
+                    ops[b] = int(h.host_data_ops)
+                    sidx[b] = int(getattr(h, "stamp_loop_idx", -1))                  # 68-byte header only
+                    scnt[b] = int(getattr(h, "stamp_count", -1))
             self.results.append((now, int(dp.plsN), vals))
             if self.controller is not None:
                 from .mref import STOP_STAMP
                 try:
-                    stamp = self.controller.on_frame(now, int(dp.plsN), vals)
+                    if hasattr(self.controller, "on_result"):
+                        stamp = self.controller.on_result(now, int(dp.plsN), vals, ops)
+                    else:
+                        stamp = self.controller.on_frame(now, int(dp.plsN), vals, (sidx, scnt))
                 except Exception as exc:                  # never fire on a failed decision; end the loop
                     self.controller_errors.append(repr(exc))
                     stamp = STOP_STAMP

@@ -348,8 +348,9 @@ class StubFeedback(RecordingFeedback):
 
 
 class StubHeader:
-    def __init__(self, f):
+    def __init__(self, f, op=C.MREF_HOST_OP_FRAME):
         self.header_subcase = 1
+        self.host_data_ops = op
         self.f = np.asarray(f, np.float32)
 
 
@@ -696,3 +697,92 @@ def test_resume_refused_from_a_never_closed_run(tmp_path, channels_small):
     w.close(True, "Ctrl-C")
     with runfile.RunFile(q) as rf:
         assert rf.attrs["closed_utc"] and rf.attrs["abort_reason"] == "Ctrl-C"
+
+
+# ---- board stamps (stamp_loop) ----------------------------------------------------------------
+def _st(f, n=4, lag=(), cnt_off=None):
+    """Stamps of host frame f on every board; boards in ``lag`` report frame f-1's."""
+    idx, cnt = np.full(N_BOARDS, -1, np.int64), np.full(N_BOARDS, -1, np.int64)
+    for b in EXPECTED:
+        g = f - 1 if b in lag else f
+        idx[b], cnt[b] = g % n, g + 1 + (cnt_off or {}).get(b, 0)
+    return idx, cnt
+
+
+def test_stamps_checked_every_frame():
+    c = ctrl("none", ppl=100, stamp=True)
+    for f in range(3):
+        assert c.on_frame(0.01 * f, f, board_vals([1, 1, 1]), _st(f)).flag == C.MREF_FIRE_FLAG
+    st = c.on_frame(0.03, 3, board_vals([1, 1, 1]), _st(3, lag=(2,)))                # board 2 one frame behind
+    assert st == mref.STOP_STAMP and "board 2: idx 2 count 3" in c.summary()["stop_reason"]
+    tb = c.table()
+    assert list(tb["fault"]) == [False, False, False, True] and list(tb["suspect"]) == [False, False, True, True]
+    assert (tb["stamp_idx_min"][3], tb["stamp_idx_max"][3], tb["stamp_count_min"][3], tb["stamp_count_max"][3]) == \
+        (2, 3, 3, 4)
+    d = ctrl("none", ppl=100, stamp=True)
+    d.on_frame(0.0, 0, board_vals([1, 1, 1]), _st(0))
+    assert d.on_frame(0.01, 1, board_vals([1, 1, 1]), _st(1, cnt_off={1: -1})) == mref.STOP_STAMP   # stale counter
+    e = ctrl("none", ppl=100, stamp=True)
+    assert e.on_frame(0.0, 0, board_vals([1, 1, 1]), (np.zeros(N_BOARDS), np.zeros(N_BOARDS))) == mref.STOP_STAMP
+    u = ctrl("none", ppl=100)                                                         # unstamped: f mod N, no check
+    u.on_frame(0.0, 0, board_vals([1, 1, 1]), _st(0, lag=(1, 2)))
+    assert not u.faults and u.summary()["location_source"].startswith("host frame index")
+
+
+def test_stamp_built_and_refused_where_unsupported(monkeypatch):
+    t = fire_clouds.DryTransducer()
+    prog = program("partition")
+    prog.stamp = True
+    mref.build_treat_program(t, "tp", prog, 10)
+    syncs = {k["name"]: k for _, n, _, k in t.calls if n == "beginSyncCmd"}
+    assert syncs["tp__interrogation"]["stamp_loop"] == "s_loop" and "stamp_loop" not in syncs["tp__treat"]
+    t2 = fire_clouds.DryTransducer()
+    t2.is_dry = False
+    monkeypatch.setattr(mref, "stamp_supported", lambda: False)
+    with pytest.raises(ValueError, match="stamp"):
+        mref.build_treat_program(t2, "tp", prog, 10)
+
+
+def test_recorder_passes_stamps():
+    r = recorder()
+    seen = []
+
+    class Grab:
+        def on_frame(self, *a):
+            seen.append(a)
+            return mref.Stamp(C.MREF_FIRE_FLAG, 0)
+    r.reset(np.arange(4), controller=Grab())
+    hs = _headers([1.0])
+    hs[1].stamp_loop_idx, hs[1].stamp_count = 3, 7
+    r.dataProc = StubDataProc(hs)
+    r.onDataProcRes()
+    idx, cnt = seen[0][3]
+    assert (idx[1], cnt[1], idx[0], cnt[0]) == (3, 7, -1, -1)
+
+
+@pytest.mark.parametrize("fault,first", [({"stamp_lag": {8: 8}}, 8), ({"stamp_stale": {13: 8}}, 8),
+                                         ({"duplicate": [8]}, 9)])
+def test_synthetic_stamp_faults_caught_on_the_first_frame(small_run, monkeypatch, cal_path, tmp_path, fault, first):
+    """A board lagging one frame or a stale counter (boards 8 / 13 store channels with --channels 16):
+    fault on that very frame; a duplicated result: on the row it lands as (count f + 1 again)."""
+    monkeypatch.setitem(treat.PARAM_SETS, "no_cavitate", dict(treat.PARAM_SETS["no_cavitate"], pulses_per_loc=5))
+    _with_faults(monkeypatch, fault, True)
+    path = treat.main(["--calibration", cal_path, "--fake-refs", "3", "--arm", "none", "--variant", "partition",
+                       "--params", "no_cavitate", "--channels", "16", "--breaths", "4", "--out-dir", str(tmp_path)])
+    fr, bf = _fires(path)
+    assert np.array_equal(np.flatnonzero(fr["fault"]), [first])
+    assert fr["flag"][first] == C.MREF_RUN_FLAG and not fr["fire"][first:].any()
+    assert np.array_equal(np.flatnonzero(fr["fire"]), np.arange(first))
+    assert np.array_equal(np.bincount(bf["loc"], minlength=6), np.bincount(fr["loc"][fr["fire"]], minlength=6))
+    with runfile.RunFile(path) as rf:
+        p = treat.json.loads(rf.attrs["params"])[treat.EXPERIMENT]
+    assert p["flags"]["stamp"] is True and p["flags"]["location_source"] == "board stamp"
+
+
+def test_no_sync_is_ever_modified():
+    """modifySyncCmd(clear_all=...) would drop stamp_loop and clear_user_flag_after (sukesChip)."""
+    import glob
+    import os
+    here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    for p in glob.glob(os.path.join(here, "*.py")) + glob.glob(os.path.join(here, "common", "*.py")):
+        assert ".modifySyncCmd(" not in open(p).read(), p

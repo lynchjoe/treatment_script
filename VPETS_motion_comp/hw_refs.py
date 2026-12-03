@@ -172,6 +172,9 @@ def main(argv: list[str] | None = None, ask=input) -> str:
         src = array_io.SyntheticSource(channels, pose_at=lambda t: (np.zeros((len(t), 3)),
                                                                      np.repeat(np.eye(3)[None], len(t), 0)),
                                        seed=a.seed)
+    err = session.out_dir_error(a.out_dir)
+    if err:
+        ap.error(err)
     js, npz = _paths(a.out_dir or runfile.day_dir(C.SAVE_DIR))
     print(f"[out] {os.path.dirname(os.path.abspath(js))}", flush=True)
     loaded: dict = {}

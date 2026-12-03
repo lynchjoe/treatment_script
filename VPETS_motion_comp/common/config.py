@@ -83,6 +83,11 @@ MREF_MAX_REFS       = 10                                              # f[] hold
 MREF_HOST_OP_LOAD   = 4                                               # host_data_ops tag of the capture's load pulse (the host loads the K slots)
 MREF_HOST_OP_FRAME  = 5                                               # host_data_ops tag of each treatment-frame interrogation
 MREF_HOST_OP_CHECK  = 6                                               # host_data_ops tag of a check pulse (K distances and waveforms, hw_refs.py)
+PROBE_HOST_OP_ARM   = 7                                               # hw_oneshot.py: the result whose resume sets FIRE
+PROBE_HOST_OP_CTRL_SET = 8                                            # hw_oneshot.py: control branch, FIRE read set (before the clear)
+PROBE_HOST_OP_CTRL_UNSET = 9                                          # hw_oneshot.py: control branch, FIRE read clear (set never landed)
+PROBE_HOST_OP_SET   = 10                                              # hw_oneshot.py: probe branch, FIRE still set after the clearing sync
+PROBE_HOST_OP_CLEARED = 11                                            # hw_oneshot.py: probe branch, FIRE cleared by clear_user_flag_after
 # Demo user flags are raw USER_FLAG_DEMO_BASE (200) + n. Raw 200-202 are NOT free: the client reads
 # cond_vals[200] (mute rule: 1 = silence elements of pulses steered at x <= 0), [201] (percentage of
 # those elements that still fire) and [202] (per-pulse percentage) on EVERY pulse

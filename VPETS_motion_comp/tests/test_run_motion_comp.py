@@ -17,6 +17,7 @@ import fire_clouds
 import ge_capture
 import hw_ge
 import hw_loop
+import hw_oneshot
 import hw_refs
 import motion_runs
 import readout
@@ -27,7 +28,7 @@ import targets
 import treat
 
 MAINS = {"motion_runs.py": motion_runs.main, "treat.py": treat.main, "hw_loop.py": hw_loop.main,
-         "hw_refs.py": hw_refs.main, "hw_ge.py": hw_ge.main, "fire_clouds.py": fire_clouds.main,
+         "hw_refs.py": hw_refs.main, "hw_oneshot.py": hw_oneshot.main, "hw_ge.py": hw_ge.main, "fire_clouds.py": fire_clouds.main,
          "ge_capture.py": ge_capture.main, "registration.py": registration.main, "targets.py": targets.main,
          "references.py": references.main, "readout.py": readout.main}
 
@@ -84,7 +85,7 @@ def bench(monkeypatch):
 
 
 def entries():
-    return [RM.hw_ge(), RM.hw_refs(4), RM.hw_loop("offset", "s1"), RM.fire_clouds("cavitate"),
+    return [RM.hw_ge(), RM.hw_refs(4), RM.hw_oneshot(), RM.hw_loop("offset", "s1"), RM.fire_clouds("cavitate"),
             RM.ge_stills("clouds", "c0", "xp", position="clouds", second_terminal=True), RM.registration(), RM.ge_clips("s1"),
             *RM.s2_arm("s1"), RM.targets("s1"), RM.s3_run("s1"), RM.references("s1"), RM.treat("s1"),
             RM.treat("s2", variant="partition"), RM.ge_stills("s1-post", position="s1"), RM.readout_bmode("s1"),
@@ -111,6 +112,8 @@ def test_every_entry_parses_with_bench_flags(root, bench, monkeypatch):
         assert ns.array and ns.power_supply and ns.out_dir == day and ns.refs.endswith(".npz") and ns.fake_refs is None
     (_, _, ns), = seen["hw_refs"]
     assert ns.array and not ns.power_supply and ns.channels is None          # never --power-supply
+    (_, _, ns), = seen["hw_oneshot"]
+    assert ns.array and ns.out_dir == os.path.join(root, "checkout", os.path.basename(day))   # where treat looks
     (_, _, ns), = seen["hw_loop"]
     assert ns.refs and ns.robot_host == RM.ROBOT_HOST and ns.array
     (_, _, ns), = seen["fire_clouds"]

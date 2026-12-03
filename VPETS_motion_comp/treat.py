@@ -53,6 +53,7 @@ False is refused on the real array.
 from __future__ import annotations
 
 import argparse
+import datetime
 import hashlib
 import json
 import math
@@ -62,6 +63,7 @@ import sys
 import numpy as np
 
 import breathing as BR
+import hw_oneshot
 import references
 import steering
 from common import array_io, calibration, config as C, mref, runfile, session
@@ -297,7 +299,7 @@ def make_match(refs: dict, sub_max_sep_frac: float = SUB_MAX_SEP_FRAC):
 # ---- the host's decision ----------------------------------------------------------------------------
 FRAME_KEYS = ("host_t", "decide_t", "pls_n", "frame", "pass_idx", "loc", "dist", "valid", "nearest", "selected",
               "want", "fire", "slot", "partition", "offset_mm", "flag", "flag_value", "count", "board_vals", "suspect",
-              "fault")
+              "fault", "stamp_idx_min", "stamp_idx_max", "stamp_count_min", "stamp_count_max")
 
 
 class Controller:
@@ -321,7 +323,9 @@ class Controller:
     wish before the dose cap), fire (stamped FIRE=1), slot (steering slot, -1 none), partition (-1 =
     not stamped), offset_mm (3,) (NaN = not stamped), flag / flag_value (the one user flag
     written), count (fires at loc after this frame), board_vals (n_boards, 10) float32, suspect
-    (bool: next to a detected gap or duplicate), fault (bool: this row detected it).
+    (bool: next to a detected gap or duplicate), fault (bool: this row detected it), stamp_idx_min /
+    _max and stamp_count_min / _max (the expected boards' stamp_loop_idx and stamp_count; -1 = none,
+    i.e. unstamped). With ``stamp``, loc is the boards' stamp_loop_idx.
 
     :param arm: "none", "gated" or "comp"
     :type arm: str
@@ -340,11 +344,14 @@ class Controller:
     :type max_gap_s: float
     :param initial_counts: fires per location already given (--resume-from), (N,); None = zeros
     :type initial_counts: ndarray or None
+    :param stamp: the interrogation is board-stamped (mref.TreatProgram.stamp): check every frame's
+        stamps (check_stamps) and log the board-reported location; else f mod n_locs and the gap stop
+    :type stamp: bool
     """
 
     def __init__(self, arm: str, lay: steering.Layout, threshold: np.ndarray, pulses_per_loc: int,
                  expected_boards: np.ndarray, rule: str = DECISION_RULE, max_gap_s: float = MAX_FRAME_GAP_S,
-                 initial_counts: np.ndarray | None = None) -> None:
+                 initial_counts: np.ndarray | None = None, stamp: bool = False) -> None:
         if arm not in ARMS:
             raise ValueError(f"arm {arm!r} not in {ARMS}")
         if rule not in DECISION_RULES:
@@ -355,6 +362,8 @@ class Controller:
         if self.K != lay.K:
             raise ValueError(f"{self.K} thresholds for a layout of {lay.K} references")
         self.expected = np.asarray(expected_boards, int)
+        self.stamp = bool(stamp)
+        self.n_stamp_mismatch = 0
         self.max_gap_s = float(max_gap_s)
         self.max_gap_seen_s = 0.0
         self.counts = np.zeros(self.n_locs, np.int64)                                     # (N,)
@@ -416,7 +425,36 @@ class Controller:
             return selected == 0, 0 if selected == 0 else -1, nearest, selected
         return selected >= 0, selected, nearest, selected
 
-    def on_frame(self, host_t: float, pls_n: int, board_vals: np.ndarray) -> mref.Stamp:
+    def check_stamps(self, f: int, idx: np.ndarray, cnt: np.ndarray) -> tuple[int | None, str]:
+        """Frame f's board stamps against the host's count. Every answering expected board must
+        report stamp_count f + 1 (its stamped results since executeCommand) and stamp_loop_idx
+        f mod n_locs (SC utils/domain/commands.py beginSyncCmd stamp_loop); a board that lags,
+        repeats or skips a frame, or a lost or duplicated result, fails on the first such frame.
+
+        :param f: host frame index
+        :type f: int
+        :param idx: per board stamp_loop_idx, (n_boards,), -1 = no header
+        :type idx: ndarray
+        :param cnt: per board stamp_count, (n_boards,), -1 = no header
+        :type cnt: ndarray
+        :returns: (board-reported location or None if the boards disagree, "" or the fault reason)
+        :rtype: tuple
+        """
+        e = self.expected[(self.expected < len(cnt))]
+        e = e[np.asarray(cnt)[e] >= 0]
+        if e.size == 0:
+            return None, f"frame {f}: no expected board returned a stamp"
+        ci, ii = np.asarray(cnt)[e], np.asarray(idx)[e]
+        bad = e[(ci != f + 1) | (ii != f % self.n_locs)]
+        loc = int(ii[0]) if np.all(ii == ii[0]) else None
+        if not bad.size:
+            return loc, ""
+        vals = ", ".join(f"board {b}: idx {int(idx[b])} count {int(cnt[b])}" for b in bad[:6])
+        return loc, (f"frame {f}: board stamps disagree with the host (want idx {f % self.n_locs} count {f + 1}; "
+                     f"{vals}{' ...' if bad.size > 6 else ''}): frame/location sync broken")
+
+    def on_frame(self, host_t: float, pls_n: int, board_vals: np.ndarray,
+                 stamps: tuple[np.ndarray, np.ndarray] | None = None) -> mref.Stamp:
         """One interrogation's result -> the stamp for its resume (and one log row).
 
         :param host_t: arrival, perf_counter s
@@ -425,6 +463,9 @@ class Controller:
         :type pls_n: int
         :param board_vals: per-board f[], (n_boards, 10) float32
         :type board_vals: ndarray
+        :param stamps: per board (stamp_loop_idx, stamp_count), each (n_boards,), -1 = no header;
+            None = not available (checked only when ``self.stamp``, and then None is a fault)
+        :type stamps: tuple or None
         :returns: stamp
         :rtype: mref.Stamp
         """
@@ -432,6 +473,17 @@ class Controller:
         f = self.n_rows
         loc = f % self.n_locs
         bv = np.asarray(board_vals, np.float32)
+        nb = len(bv)
+        idx, cnt = (np.full(nb, -1, np.int64), np.full(nb, -1, np.int64)) if stamps is None else \
+            (np.asarray(stamps[0], np.int64), np.asarray(stamps[1], np.int64))
+        if self.stamp:
+            board_loc, why = self.check_stamps(f, idx, cnt)
+            if board_loc is not None:
+                loc = board_loc % self.n_locs                                             # the boards' location
+            if why:
+                self.n_stamp_mismatch += 1
+                if not self.faults:                                                       # after the first, the run is stopping
+                    self._fault(why)
         if f == 0:
             self.t_first = host_t
         else:
@@ -443,6 +495,10 @@ class Controller:
             elif np.array_equal(bv, self._rows["board_vals"][-1], equal_nan=True):
                 self._fault(f"frame {f} repeats frame {f - 1}'s board values: duplicated result, frame/location "
                             "sync not trusted")
+        e = self.expected[self.expected < nb]
+        got = e[cnt[e] >= 0] if e.size else e
+        smm = (int(idx[got].min()), int(idx[got].max()), int(cnt[got].min()), int(cnt[got].max())) if got.size \
+            else (-1, -1, -1, -1)
         suspect, fault = self.n_suspect_left > 0, self._fault_now
         self.n_suspect_left = max(0, self.n_suspect_left - 1)
         self._fault_now = False
@@ -470,7 +526,9 @@ class Controller:
                          ("partition", -1 if stamp.partition is None else stamp.partition),
                          ("offset_mm", (np.nan,) * 3 if stamp.offset_mm is None else stamp.offset_mm),
                          ("flag", stamp.flag), ("flag_value", stamp.value), ("count", int(self.counts[loc])),
-                         ("board_vals", bv), ("suspect", suspect), ("fault", fault)):
+                         ("board_vals", bv), ("suspect", suspect), ("fault", fault),
+                         ("stamp_idx_min", smm[0]), ("stamp_idx_max", smm[1]), ("stamp_count_min", smm[2]),
+                         ("stamp_count_max", smm[3])):
             r[key].append(val)
         return stamp
 
@@ -542,7 +600,9 @@ class Controller:
                 "pulses_per_loc": self.ppl, "n_locs": self.n_locs, "max_gap_seen_s": float(self.max_gap_seen_s),
                 "count_min": int(self.counts.min()), "count_max": int(self.counts.max()),
                 "seed_fires": int(self.seed_counts.sum()), "faults": list(self.faults),
-                "suspect_frames": int(sum(self._rows["suspect"]))}
+                "suspect_frames": int(sum(self._rows["suspect"])),
+                "stamp_mismatch_frames": int(self.n_stamp_mismatch),
+                "location_source": "board stamp" if self.stamp else "host frame index (f mod N) + gap stop"}
 
 
 def make_poll(ctrl: Controller, trajectory, stop_arm_at_dose: bool = STOP_ARM_AT_DOSE):
@@ -623,7 +683,8 @@ def treat_breaths(arm: str, ps: dict, n_locs: int, period_s: float = BR.RESP_PER
 
 def build_phases(refs: dict, arm: str, variant: str, ps: dict, expected_boards: np.ndarray,
                  breaths: int | None = None, cube_m: np.ndarray | None = None, rule: str = DECISION_RULE,
-                 initial_counts: np.ndarray | None = None, one_shot: bool | None = None
+                 initial_counts: np.ndarray | None = None, one_shot: bool | None = None,
+                 boards_confirmed: bool = False, stamp: bool | None = None
                  ) -> tuple[list[session.PhaseSpec], dict, Controller]:
     """The capture and treatment phases for one arm, plus params for the run file.
 
@@ -647,6 +708,11 @@ def build_phases(refs: dict, arm: str, variant: str, ps: dict, expected_boards: 
     :type initial_counts: ndarray or None
     :param one_shot: board-side one-shot FIRE (common/mref.py; None: mref.one_shot_supported())
     :type one_shot: bool or None
+    :param boards_confirmed: a hw_oneshot.py record vouches that these boards clear FIRE
+    :type boards_confirmed: bool
+    :param stamp: board-stamped interrogation (None: mref.stamp_supported(); an old client then
+        refuses at the build, sukesChip CLIENT_FEATURE_DPROC_STAMP)
+    :type stamp: bool or None
     :returns: (phases, params, controller)
     :rtype: tuple
     """
@@ -655,8 +721,9 @@ def build_phases(refs: dict, arm: str, variant: str, ps: dict, expected_boards: 
     lay = steering.layout(variant, refs["target_A_m"], home, cube_m)
     if variant == "partition" and len(lay.locs_m) != lay.K * lay.n_locs:
         raise ValueError(f"partition table has {len(lay.locs_m)} rows, not K x N = {lay.K} x {lay.n_locs}")
+    stamp = mref.stamp_supported() if stamp is None else bool(stamp)
     ctrl = Controller(arm, lay, refs["threshold"], ps["pulses_per_loc"], expected_boards, rule,
-                      initial_counts=initial_counts)
+                      initial_counts=initial_counts, stamp=stamp)
     if ctrl.counts.min() >= ctrl.ppl:
         raise ValueError("every location already has its dose (initial counts)")
     left = float((ctrl.ppl - ctrl.counts).clip(0).sum()) / (lay.n_locs * ctrl.ppl)
@@ -669,7 +736,8 @@ def build_phases(refs: dict, arm: str, variant: str, ps: dict, expected_boards: 
                              upload=lambda t: steering.upload(t, lay) if t is not None else None,
                              poll=make_poll(ctrl, tr), meta={"arm": arm, "variant": variant},
                              locs_per_partition=lay.n_locs if variant == "partition" else None,
-                             one_shot=mref.one_shot_supported() if one_shot is None else bool(one_shot))
+                             one_shot=mref.one_shot_supported() if one_shot is None else bool(one_shot),
+                             stamp=stamp)
     phases = [session.PhaseSpec("capture", "reference", cap_tr, [ev], CAPTURE_PRF_HZ, mode=C.MODE_MREF,
                                 settle_s=SETTLE_S, program=mref.CaptureProgram(refs["K"], make_match(refs))),
               session.PhaseSpec("treat", "test", tr, [ev], ps["frame_prf_hz"], reference_phase="capture",
@@ -686,7 +754,8 @@ def build_phases(refs: dict, arm: str, variant: str, ps: dict, expected_boards: 
               "sub_max_sep_frac": SUB_MAX_SEP_FRAC, "duty_guess": DUTY_GUESS, "time_margin": TIME_MARGIN,
               "stop_arm_at_dose": STOP_ARM_AT_DOSE, "expected_boards": np.asarray(expected_boards).tolist(),
               "flags": {"run": C.MREF_RUN_FLAG, "fire": C.MREF_FIRE_FLAG, "demo": True, "one_shot_fire": prog.one_shot,
-                        "one_shot_boards_confirmed": False},                                # no cold confirmation yet (hw_loop.py)
+                        "one_shot_boards_confirmed": bool(boards_confirmed),                # hw_oneshot.probe_status
+                        "stamp": stamp, "location_source": ctrl.summary()["location_source"]},
               "resp": {k: tr.meta[k] for k in ("extent_m", "sign", "lag_rad", "period_s", "dwell_frac",
                                                "amp_scale_range", "period_scale_range")}}
     return phases, params, ctrl
@@ -700,7 +769,9 @@ def fault_margin(fr: dict, n_locs: int, one_shot: bool) -> np.ndarray:
     upper bound per location: +1 at every fault row's location (late resume: the delayed stamp
     fires there; lost result: the replay fires there), and without the one-shot also +1 at the
     previous row's location when that row logged no fire (late resume on main: the replay fires
-    the decision before it there). Over-counts a duplicate, which fires nothing extra.
+    the decision before it there). With board stamps a lost result's frame is not logged at all
+    (the next row carries the boards' location), so every location the log skips between the
+    previous row and the fault row also gets +1. Over-counts a duplicate, which fires nothing extra.
 
     :param fr: frame log (Controller.table() or the run file's frames); no "fault" = none
     :type fr: dict
@@ -717,6 +788,11 @@ def fault_margin(fr: dict, n_locs: int, one_shot: bool) -> np.ndarray:
     fire = np.asarray(fr.get("fire", np.zeros(len(loc), bool)), bool)
     rows = np.flatnonzero(fault)
     extra = np.bincount(loc[rows], minlength=n_locs).astype(np.int64)
+    for i in rows[rows > 0]:
+        k = (loc[i - 1] + 1) % n_locs
+        while k != loc[i] and k != loc[i - 1]:                                            # locations the log skipped
+            extra[k] += 1
+            k = (k + 1) % n_locs
     if not one_shot:
         prev = rows[rows > 0] - 1
         prev = prev[~fire[prev]]
@@ -873,6 +949,8 @@ def main(argv: list[str] | None = None) -> str | None:
     ap.add_argument("--breaths", type=int, default=None, help="treatment path breaths (default: treat_breaths)")
     ap.add_argument("--out-dir", default=None, help="directory for the run file (default save_data/<day>)")
     ap.add_argument("--plan", action="store_true", help="print the plan, run nothing")
+    ap.add_argument("--oneshot-probe", default=None, metavar="JSON",
+                    help="hw_oneshot.py record to use (default: newest in SAVE_DIR/checkout/<day> or SAVE_DIR/<day>)")
     ap.add_argument("--resume-from", default=None, metavar="RUN",
                     help="continue a stopped run: seed the per-location counts from its fire log (resume_counts)")
     args = ap.parse_args(argv)
@@ -893,6 +971,14 @@ def main(argv: list[str] | None = None) -> str | None:
                      "at stale steering (common/mref.py). Use the partition branch.")
         print("WARNING: no one-shot FIRE in the imported sukesChip; a timeout replay can fire one uncounted "
               "no_cavitate pulse at the previous frame's steering (common/mref.py)", flush=True)
+    probe = {"confirmed": False, "path": None, "reason": "synthetic array"}
+    if devices.real_array:
+        day = datetime.datetime.now().strftime("%d%b%y")
+        probe = hw_oneshot.probe_status([os.path.join(C.SAVE_DIR, "checkout", day), os.path.join(C.SAVE_DIR, day)],
+                                        C.BOARDS, args.oneshot_probe)
+        if args.params == "cavitate" and not probe["confirmed"]:
+            ap.error(f"cavitating run refused: no hw_oneshot.py record confirms these boards clear FIRE "
+                     f"({probe['reason']}; {probe['path']}). Run hw_oneshot.py --array first, today.")
     if devices.arm_host is None:
         devices.fake_arm = {"noise_m": DRY_ARM_NOISE_M}
     if args.refs is not None:
@@ -919,6 +1005,9 @@ def main(argv: list[str] | None = None) -> str | None:
     if args.plan:
         print_plan(refs, args.arm, args.variant, ps, args.breaths)
         return None
+    err = session.out_dir_error(os.path.dirname(args.out) if args.out else args.out_dir)
+    if err:
+        ap.error(err)
     seed, resume = None, None
     if args.resume_from:
         lay = steering.layout(args.variant, refs["target_A_m"], refs["target_A_m"][0])
@@ -927,8 +1016,8 @@ def main(argv: list[str] | None = None) -> str | None:
         print(f"resuming {args.resume_from}: {int(seed.sum())} fires already given "
               f"({resume['prev_suspect_fires']} on suspect frames)", flush=True)
     phases, params, ctrl = build_phases(refs, args.arm, args.variant, ps, np.unique(channels.board), args.breaths,
-                                        initial_counts=seed)
-    params.update(site=args.site, param_set=args.params)
+                                        initial_counts=seed, boards_confirmed=probe["confirmed"])
+    params.update(site=args.site, param_set=args.params, one_shot_probe=probe)
     if resume is not None:
         params["resume"] = resume
     tag = f"{args.site}_{args.arm}_{args.variant}_{args.params}"

@@ -76,11 +76,15 @@ interrogation is fixed-location, so the header's steering_loc is its own fixed l
 steering_idx BULK_STEERING_IDX_FIXED (client program_execution_handler.h:1509-1519); and
 ``plsN`` follows ``dproc_plsn``, which is the last LOOP-steered fire's index and stale on a
 withheld frame (structure_defs.h:585-592). So frame f = location f mod N is not checked against
-the boards; the gap stop is what bounds a shift. Known limit: there is no frame matching across
-boards either -- the data-processing header carries no per-frame pulse counter, so a board that
-skipped or repeated a frame relative to the others is not detectable from the results. Both
-gaps close only if the boards report the loop location in the result header (an open question
-for sukesChip; nothing there does today).
+the boards; the gap stop is what bounds a shift. With ``TreatProgram.stamp``
+(sukesChip partition branch, client with CLIENT_FEATURE_DPROC_STAMP) the interrogation sync is
+built with ``stamp_loop``: every board's result header then carries stamp_loop_idx (the location
+loop's counter, i.e. the location within the partition) and stamp_count (its stamped results
+since executeCommand). treat.Controller.check_stamps requires both equal across boards and equal
+to the host's f mod N and f + 1, so a lost or duplicated result, a board lagging or skipping a
+frame, or a stale counter stops the run on the first mismatched frame. Without it, frame f =
+location f mod N is assumed and only the gap stop bounds a shift. No sync built here is ever
+modified (modifySyncCmd with clear would drop stamp_loop and clear_user_flag_after).
 
 Untested on hardware: everything here. See DESIGN.md 8 and hw_refs.py / hw_loop.py.
 """
@@ -230,6 +234,8 @@ class TreatProgram:
     :ivar live_offset: fire with ``live_offset=True`` (variant "offset")
     :ivar controller: on_frame(host_t, pls_n, board_vals (n_boards, 10)) -> Stamp; request_stop(reason);
         rows_since(n) -> dict (may carry "retro_suspect") or None; table() -> dict; n_rows
+    :ivar one_shot: treatment sync built with clear_user_flag_after = FIRE
+    :ivar stamp: interrogation sync built with stamp_loop = loop_name (board-reported location)
     :ivar upload: f(t) uploading the steering table (and partition parameters), before the build
     :ivar poll: f(arm_worker) called from the session's pump loop (e.g. stop when the arm ends)
     :ivar loop_name: the location loop's name (``loc=`` of the treatment fire)
@@ -253,6 +259,7 @@ class TreatProgram:
     meta: dict = field(default_factory=dict)
     locs_per_partition: int | None = None
     one_shot: bool = False
+    stamp: bool = False
 
     @property
     def interrog_slot_s(self) -> float:
@@ -355,13 +362,27 @@ def one_shot_supported() -> bool:
     return "clear_user_flag_after" in inspect.signature(BlockBuilderMixin.beginSyncCmd).parameters
 
 
+def stamp_supported() -> bool:
+    """Whether the imported sukesChip builds board result stamps: ``beginSyncCmd`` takes
+    ``stamp_loop``. The boards' client is checked by sukesChip when the command is built
+    (CLIENT_FEATURE_DPROC_STAMP, CommandValidationError), so an old client refuses there.
+
+    :returns: supported
+    :rtype: bool
+    """
+    import inspect
+    from histotripsy.utils.domain.commands import BlockBuilderMixin
+    return "stamp_loop" in inspect.signature(BlockBuilderMixin.beginSyncCmd).parameters
+
+
 def build_treat_program(t, name: str, prog: TreatProgram, n_frames: int, high_ct_allowed: bool = False) -> None:
     """The frame loop (module docstring). Structure::
 
         loop name (1)
           while RUN (set on entry), at most max_passes(n_frames)
             for s_loop in 0..n_locs-1
-              sync "interrogation" (interrog_slot_s, its minimum): pulse, ops 3 / 8, host op FRAME
+              sync "interrogation" (interrog_slot_s, its minimum[, stamp_loop=s_loop]): pulse, ops 3 / 8,
+                host op FRAME
               if FIRE and RUN
                 sync "treat" (treat_slot_s[, clear_user_flag_after=FIRE]): fireAt(loc=s_loop, ct,
                   elements[, live_offset]) at 0
@@ -404,7 +425,10 @@ def build_treat_program(t, name: str, prog: TreatProgram, n_frames: int, high_ct
         raise ValueError(f"raw flags {run_raw}, {fire_raw} collide with the client's mute rule (config.py)")
     if prog.one_shot and not getattr(t, "is_dry", False) and not one_shot_supported():
         raise ValueError("one-shot FIRE needs beginSyncCmd(clear_user_flag_after=): not in the imported sukesChip")
+    if prog.stamp and not getattr(t, "is_dry", False) and not stamp_supported():
+        raise ValueError("board stamps need beginSyncCmd(stamp_loop=): not in the imported sukesChip")
     treat_kw = {"clear_user_flag_after": fire_raw} if prog.one_shot else {}
+    interrog_kw = {"stamp_loop": prog.loop_name} if prog.stamp else {}
     ev = prog.interrogation
     acq = {"transfer_data": "now", "ch_data_ops": list(C.MREF_CH_OPS), "board_data_ops": list(C.MREF_BOARD_OPS),
            "return_data_type": "ch_vals,board_val", "host_data_ops": C.MREF_HOST_OP_FRAME}
@@ -415,7 +439,7 @@ def build_treat_program(t, name: str, prog: TreatProgram, n_frames: int, high_ct
             if prog.locs_per_partition is not None and end_val != int(prog.locs_per_partition):
                 raise ValueError(f"location loop endVal {end_val} != locs_per_partition {prog.locs_per_partition}")
             with passes.startLoop(name=prog.loop_name, endVal=end_val) as locs:
-                with locs.beginSyncCmd(name=f"{name}__interrogation", allow_bg_rcv_ops=0) as s:
+                with locs.beginSyncCmd(name=f"{name}__interrogation", allow_bg_rcv_ops=0, **interrog_kw) as s:
                     _emit_event(s, ev, acq, lambda s=s: s.at_sec(prog.interrog_slot_s))
                 fire = t.condAnd(t.condUserFlagIsSet(flag_num=fire_raw), t.condUserFlagIsSet(flag_num=run_raw))
                 with locs.beginIf(name=f"{name}_if_fire", conds=fire) as br:
@@ -442,6 +466,26 @@ def init_flags(t) -> None:
 
 
 # ---- synthetic counterparts -------------------------------------------------------------------
+def _syn_stamps(bv: np.ndarray, s: int, frame: int, prog: TreatProgram, lag: dict, stale: dict,
+                bcount: dict) -> tuple[np.ndarray, np.ndarray]:
+    """One frame's emulated board stamps (stamp_loop_idx, stamp_count), -1 = no header, 0 / 0 when
+    the program is unstamped. ``lag`` {board: f0}: from frame f0 the board reports the previous
+    frame's stamp; ``stale`` {board: f0}: its counter does not advance at frame f0."""
+    nb = len(bv)
+    have = np.isfinite(np.asarray(bv, float)).any(axis=1)
+    idx, cnt = np.full(nb, -1, np.int64), np.full(nb, -1, np.int64)
+    for b in np.flatnonzero(have):
+        b = int(b)
+        if stale.get(b) != frame:
+            bcount[b] = bcount.get(b, 0) + 1
+        late = b in lag and frame >= lag[b]
+        idx[b] = ((s - 1) % prog.n_locs) if late else s
+        cnt[b] = bcount.get(b, 0) - (1 if late else 0)
+    if not prog.stamp:
+        idx[have], cnt[have] = 0, 0
+    return idx, cnt
+
+
 def run_comp_synthetic(src, name: str, prog: TreatProgram, n_frames: int, rng: np.random.Generator,
                        poll: Callable[[], None], live_sink: Callable | None = None) -> SegmentData:
     """The treatment loop on array_io.SyntheticSource, in wall time and causal: frame f fires at
@@ -453,7 +497,8 @@ def run_comp_synthetic(src, name: str, prog: TreatProgram, n_frames: int, rng: n
 
     Resumes are a FIFO: each frame's hold consumes the oldest unconsumed stamp. Faults, from
     ``prog.meta["syn_faults"]`` = {"lose": frames, "duplicate": frames, "late_resume": frames}
-    (board frame indices). A late resume: the result reaches the controller on time but its stamp
+    (board frame indices), "stamp_lag" {board: frame} and "stamp_stale" {board: frame} (_syn_stamps).
+    A late resume: the result reaches the controller on time but its stamp
     is held up past the timeout, so the replay releases that frame (levels unchanged) and the stamp
     lands on the next frame's hold, as does every later one.
     a lost result never reaches the controller, the boards wait MREF_SYN_ARRAY_TIMEOUT_S and the
@@ -511,6 +556,9 @@ def run_comp_synthetic(src, name: str, prog: TreatProgram, n_frames: int, rng: n
     faults = prog.meta.get("syn_faults") or {}
     lose, dup = set(faults.get("lose", ())), set(faults.get("duplicate", ()))
     late = set(faults.get("late_resume", ()))
+    lag = {int(b): int(f0) for b, f0 in (faults.get("stamp_lag") or {}).items()}       # board -> from frame
+    stale = {int(b): int(f0) for b, f0 in (faults.get("stamp_stale") or {}).items()}   # board -> at frame
+    bcount: dict = {}
     pending: list = []
     stalls = src.loop_stalls
     stalls.begin()
@@ -526,10 +574,11 @@ def run_comp_synthetic(src, name: str, prog: TreatProgram, n_frames: int, rng: n
                 p, R = src._states(np.array([tf]))
                 w = src.model.render(ev, p, R, rng=rng)
                 bv = board_multi_norms(w, refs, src.channels)[0]
+                bst = _syn_stamps(bv, s, frame, prog, lag, stale, bcount)
                 if frame not in lose:
-                    pending.append(ctrl.on_frame(t_res, frame, bv))
+                    pending.append(ctrl.on_frame(t_res, frame, bv, bst))
                     if frame in dup:
-                        pending.append(ctrl.on_frame(time.perf_counter(), frame, bv))
+                        pending.append(ctrl.on_frame(time.perf_counter(), frame, bv, bst))
                 if pending and frame not in late:
                     stamp = pending.pop(0)
                     flags[stamp.flag] = int(stamp.value)
