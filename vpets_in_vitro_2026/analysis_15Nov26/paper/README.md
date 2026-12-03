@@ -25,9 +25,14 @@ Other files:
 - `methods_answers.md`, `methods_arm_noise.md`: facts for the Methods section (reference waveforms, thresholds, run parameters, arm-log noise, timing-slip fractions, scanner, latency).
 - `derive_exp1_crossings.py` -> `derived/exp1_crossings_all_runs.csv`, `derived/exp1_crossings_holds.csv`, `exp1_crossings_table.md`: experiment 1 crossings at 3, 5 and 10 SD for all 17 sweeps and the holds against those lines; numbers only, no figure. Reads every `exp1/15Nov26/exp1_*.h5`.
 - `check_method_comparison_departure.py` -> `method_comparison_departure_check.md`, `derived/method_comparison_departure.npz`: how the Figure 3 rows move under two alternative definitions of a breath's logged departure; not a figure stage.
+- `check_exp1_sweep_oscillation.py` -> `exp1_sweep_oscillation_check.md`: spectral check for a phantom oscillation during the experiment 1 sweeps (5-7 Hz line in the Euclidean-distance residual; arm log); not a figure stage.
+- `fig_setup.py`, `fig_pulse_sequence.py`, `fig_graphical_abstract.py`: copied unchanged from the paper repository (`VPETS-IEEE-Formatted/data/scripts/in_vitro_2026/`), where they originate and are maintained; kept here only so both folders hold the same set of scripts. `fig_setup.py` reads `photos/setup_IMG_6998.jpg` under the raw root; `fig_graphical_abstract.py` reads `derived/exp1_resolution.npz`. Not run here.
 - `derive_arm_noise.py`: prints the arm-log rest-noise table of `methods_arm_noise.md`; not a figure stage.
 - `check_exp2_home_rests.py`: print-only diagnostic behind the caption note on the 6.1 Hz oscillation in Figure 2; not a figure stage (reads run B's raw file).
-- `figures/method_comparison_as_published.*`: Figure 3 with the edge tracker scored from its first image, written only when `VPETS_PAPER_AS_PUBLISHED=1`; not the manuscript figure.
+- `check_exp1_crossing_mean_sd.py`: print-only mean and SD of the tau_3 crossings over the half-passes of the two 100 Hz, 1 mm/s axial and lateral-y sweep runs (Results, Sensitivity to Displacement); not a figure stage (reads the raw sweep runs).
+- `check_multi_reference_overlap.py`: print-only count of breathing-phase pulses below the thresholds of two or more of the 32 loop references at once (supplement, Section S2 Scoring; response R2.9); not a figure stage (reads the analysis cache).
+- `figures/method_comparison_as_published.*`: left over from the three-panel version of Figure 3 (interface tracker scored from its first image); no script writes it any more and it is not the manuscript figure. The as-published rows remain in `derived/method_comparison.npz`.
+- `figures/resp_timeseries_k5_check.*`: the `resp_timeseries` figure with all three methods at k = 5, written by `fig_resp_timeseries.py` (`CHECK_K`) for comparison; a check file, not part of the manuscript set.
 
 The derive stage depends on the analysis folder (`..`: `sweep_first_look.py`, `holds_first_look.py`, `exp1_report.py`, `resp_vpets_study.py`, `onset_vpets.py`, `speckle_compare.py`, `edge_tracker.py`, `edge_region_study.py`, their tables) and its `cache/`. Copying `paper/` alone is enough to redraw the figures, not to re-derive them.
 
@@ -38,7 +43,7 @@ The derive stage depends on the analysis folder (`..`: `sweep_first_look.py`, `h
 | Stage | File |
 |---|---|
 | Derive script | `derive_exp1_resolution.py` (imports `sweep_first_look.load_run`, `holds_first_look.load_holds`, `exp1_report.crossings` / `hold_thresholds` from `paper_style.ANALYSIS_DIR`) |
-| Derived table | `derived/exp1_resolution.npz` (about 0.06 MB; keys listed in the derive script's docstring) |
+| Derived table | `derived/exp1_resolution.npz` (about 0.15 MB; keys listed in the derive script's docstring) |
 | Figure script | `fig_exp1_resolution.py` (reads only the derived table; numpy, matplotlib, `paper_style`) |
 | Figure | `figures/exp1_resolution.png` (600 dpi), `figures/exp1_resolution.pdf` |
 | Caption draft | `captions_exp1_resolution.md` |
@@ -121,8 +126,8 @@ The raw drive is not needed to rebuild the figure from the cache.
 
 | | |
 |---|---|
-| Derive | `derive_method_comparison.py` (needs the raw drive for the edge rows) |
-| Figure | `fig_method_comparison.py` -> `figures/method_comparison.{png,pdf}` (edge dz_i measured from its mean over the rest frames). With `VPETS_PAPER_AS_PUBLISHED=1` it also writes `figures/method_comparison_as_published.{png,pdf}` (edge dz_i measured from the first image) |
+| Derive | `derive_method_comparison.py` (needs the raw drive for the interface-tracker rows; `VPETS_PAPER_RAW` may point at a local copy with the same relative layout) |
+| Figure | `fig_method_comparison.py` -> `figures/method_comparison.{png,pdf}`: single column (3.5 x 3.0 in), one panel, no panel letter: loop positions found (of 32) against the worst-position false-positive rate, one line per method ("VPETS", "Interface, T = 0.5", "Interface, T = 0.25", "Speckle"), thresholds labelled as k. It reads only the `reg_*` entries; the onset rows (former panels (a) and (b)) are numbers for the text. `VPETS_PAPER_AS_PUBLISHED` is no longer read: it only changed the dropped panels |
 | Derived table | `derived/method_comparison.npz`; `derived/method_comparison_edge_track.csv` (dz_i per video frame at T = 0.25; written by the derive script, reused if present, read only by the derive script) |
 | Departure rule | `derive_method_comparison.departure_index`: last rise through 0.05 mm of the logged distance from that rest's own median position; shared with `resp_timeseries`. `VPETS_PAPER_OLD_DEPARTURE=1` (derive and fig scripts) uses the distance from home and writes `derived/method_comparison_old_departure.npz` / `figures/method_comparison_old_departure.{png,pdf}` instead |
 | Record of the rule change | `check_method_comparison_departure.py` -> `method_comparison_departure_check.md`, `derived/method_comparison_departure.npz` (old rule, old rule without the 7 misplaced breaths, two candidate rules) |
@@ -132,7 +137,6 @@ Run, in order:
 
     ~/.venvs/vpets_in_vitro/bin/python derive_method_comparison.py
     ~/.venvs/vpets_in_vitro/bin/python fig_method_comparison.py
-    VPETS_PAPER_AS_PUBLISHED=1 ~/.venvs/vpets_in_vitro/bin/python fig_method_comparison.py   # both figures
 
 The figure script reads only `derived/method_comparison.npz`.
 
@@ -167,6 +171,15 @@ Notes on the derive stage:
 - `speckle_compare.exp2_config` calls `speckle_compare.relative_tracks`; the derive script swaps in
   `derive_method_comparison.relative_tracks` (same computation, departure of `departure_index`) for
   the call and restores it.
+- Onset rows: VPETS and speckle at k = 3, 5, 10 (`row_label` "<k> SD" / "<k> noise units"); interface
+  tracker (`row_method` "Edge") at k = 3, 5, 10 (`row_label` "<k> SD", `EDGE_K`) and the 1 mm gate, for
+  T = 0.5 and T = 0.25, each also "as published". The k = 10 interface rows were added so that all
+  three methods have a row at the k of the VPETS respiration threshold; the earlier rows are
+  numerically unchanged. In every row the threshold is k times that method's own rest standard
+  deviation; figures and captions write it as "k = 10". Breaths with no detection are
+  `n_breath - n_detected` (none in any row).
+- `edge_tracker.py` hard-codes `/Volumes/T7` paths as defaults; the derive script passes the video
+  and arm-log paths built from `paper_style.RAW_DIR` explicitly (`track_edge`, `load_edge`).
 - Per-breath arrays: `disp_mm` (from home), `disp_rest_mm` (from the rest position), `delay_ms`,
   `breath_run` ("A", "B", "F" = filmed), `breath_no` (1-based). `*_excl` are the row statistics
   without the breaths in `unrepaired` (run A breath 13).
@@ -250,14 +263,15 @@ phases, `arm_log/host_t`, `p_m`, `rotvec`.
 - Importing `onset_vpets` / `speckle_compare` also imports `resp_vpets_study`, which only defines
   constants at import; none of their hard-coded `/Volumes/T7` paths is used.
 
-## Additional figure: `resp_timeseries`
+## Additional figure: `resp_timeseries` (main-text figure)
 
 ### Figure: `resp_timeseries`
 
 | | |
 |---|---|
 | Derive | `derive_resp_timeseries.py` (needs the raw drive for the arm log of the filmed run) |
-| Figure | `fig_resp_timeseries.py` -> `figures/resp_timeseries.{png,pdf}` (reads only the derived table; numpy, matplotlib, `paper_style`) |
+| Figure | `fig_resp_timeseries.py` -> `figures/resp_timeseries.{png,pdf}` (reads only the derived table; numpy, matplotlib, `paper_style`, `os` for the departure flag): single column (3.5 x 5.4 in), three stacked panels, (a) VPETS with the logged displacement on a right-hand axis, (b) speckle tracker, (c) interface tracker on the separate filmed run, all three thresholded at k = 10 (`K_SHOWN` of the derive script), each headed by its median delay after the logged departure (25th–75th percentile) over the full data set |
+| Check file | `figures/resp_timeseries_k5_check.{png,pdf}`: the same figure at k = 5 (`CHECK_K` of the figure script); written on every run, for comparison only, NOT part of the manuscript set |
 | Derived table | `derived/resp_timeseries.npz` (about 0.5 MB; keys listed in the derive script's docstring) |
 | Caption draft | `captions_add_resp_timeseries.md` |
 
@@ -270,8 +284,8 @@ The figure script was run with `VPETS_PAPER_RAW`, `VPETS_PAPER_CACHE` and `VPETS
 pointing at nonexistent folders and completed from `derived/` alone.
 
 Code imported by the derive stage: `derive_method_comparison.py` of this folder (`load_edge`,
-`departures`, `run_departures`, `relative_tracks`, `SPECKLE_LAYOUT`, `EDGE_VARIANTS`; imported, not
-run; the departure rule is its `departure_index`, and `VPETS_PAPER_OLD_DEPARTURE=1` switches both
+`departures`, `run_departures`, `relative_tracks`, `SPECKLE_LAYOUT`, `EDGE_VARIANTS`, `TABLE_SUFFIX`;
+imported, not run; the departure rule is its `departure_index`, and `VPETS_PAPER_OLD_DEPARTURE=1` switches both
 scripts of this figure to the earlier rule, writing `resp_timeseries_old_departure.*`) and through it, from
 `paper_style.ANALYSIS_DIR`: `resp_vpets_study.py` (`load`, `home_study`), `onset_vpets.py`
 (`first_run`, `DEPART_MM`, `SEARCH_S`, `N_CONSEC`, `LAGS_S`), `speckle_compare.py`
@@ -285,9 +299,12 @@ Tables read:
 - `derived/method_comparison_edge_track.csv`: read by `load_edge` for its T = 0.25 variant, which
   this figure does not use. If the file is missing, `load_edge` re-tracks the scanner video
   (`exp2/vpets/2026_NOV/15/Image18.wmv`, needs `/opt/homebrew/bin/ffmpeg`) and writes it.
-- `derived/exp2_home.npz` and `derived/method_comparison.npz`: read only to assert that the VPETS
-  series and threshold, and the per-breath detections of all three methods, are identical to those
-  behind Figures 2 and 3.
+- `derived/exp2_home.npz` and `derived/method_comparison.npz`: read to assert that the VPETS
+  series and threshold, and the per-breath detections of all three methods at k = 3, 5 and 10, are
+  identical to those behind Figures 2 and 3; the pooled onset statistics of the full data set
+  (`pool_*` keys: delay and displacement quartiles, breaths, detected, early, per k) are copied
+  from `derived/method_comparison.npz` for the panel headings. Run `derive_method_comparison.py`
+  first.
 
 Cache files read (`paper_style.CACHE_DIR`): `resp_run_A.npz`, `resp_run_B.npz`, `resp_gram_AA.npy`,
 `resp_gram_BB.npy`, `resp_gram_AB.npy` (VPETS), `speckle_tracks_143404.npz` (speckle, run B).
@@ -302,6 +319,8 @@ Raw files, relative to `/Volumes/T7/VPETS_invitro` (`paper_style.RAW_DIR`):
 
 Notes:
 
+- Detections are stored per k (`k_list` = 3, 5, 10; keys `*_k_s`, `*_k_mm`, shape (n_k, n_breath));
+  the unsuffixed detection keys hold k = 10.
 - Run B stretch: breaths 6 to 10, window 21.2 to 44.8 s (`B_BREATHS`, `B_WINDOW_S`), as Figure 2.
   Filmed-run stretch: chosen by the derive script (five consecutive filmed breaths with the closest
   sorted peak excursions): breaths 17 to 21, window 67.12 to 90.72 s.
@@ -352,3 +371,47 @@ From each: `phases/reference/wfs/interrogation` and `phases/test/wfs/interrogati
   the four tiling gates equals the whole-record distance (stored as `tiling_err`).
 - Importing `onset_vpets` also imports `raw_l2_trace` and `resp_vpets_study`, which only define
   constants at import; none of their hard-coded paths is used.
+
+## Supplementary figure: `interface_threshold`
+
+| | |
+|---|---|
+| Derive | `derive_interface_threshold.py` (needs the raw drive for the scanner recording and `/opt/homebrew/bin/ffmpeg`; `VPETS_PAPER_RAW` may point at a local copy with the same relative layout; about 1 min) |
+| Figure | `fig_interface_threshold.py` -> `figures/interface_threshold.{png,pdf}` (reads only the derived table; numpy, matplotlib, `paper_style`): 6.5 x 2.95 in (text width of the single-column supplement), (a) one rest frame cropped around the interface with the ROI and the interface position at T = 0.25 (dashed) and T = 0.5 (solid), (b) the ROI signal of that frame against depth over the median, 25th–75th percentile and range of all rest frames, with both thresholds and their first crossings |
+| Derived table | `derived/interface_threshold.npz` (about 0.5 MB; keys listed in the derive script's docstring: image crop, per-frame crossings, foot and levels for all 3570 frames, rest-frame percentile profile, the printed statistics) |
+| Caption, numbers, verdict | `captions.md`, section "Supplementary figure: `interface_threshold`" |
+
+Run, in order:
+
+    ~/.venvs/vpets_in_vitro/bin/python derive_interface_threshold.py
+    ~/.venvs/vpets_in_vitro/bin/python fig_interface_threshold.py
+
+The figure script was run with `VPETS_PAPER_RAW`, `VPETS_PAPER_CACHE` and `VPETS_PAPER_ANALYSIS`
+pointing at nonexistent folders and completed from `derived/` alone.
+
+Analysis code imported by the derive stage (`paper_style.ANALYSIS_DIR`): `edge_tracker.py`
+(`iter_frames`, `read_frame`, `ruler_scale`, `signal_1d`, `interpolate_signal`,
+`interface_position`, the ROI constants, `THRESHOLD_T`, `INTERP_FACTOR`). Its hard-coded
+`/Volumes/T7` paths are not used; the video path is built from `paper_style.RAW_DIR`.
+
+Tables read: `../edge_track_image18.csv` (T = 0.5 displacement and ROI offsets, for the check),
+`../edge_track_image18_aligned.csv` (same displacement, `in_rest` flag),
+`derived/method_comparison_edge_track.csv` (T = 0.25 displacement, for the check; skipped with a
+message if missing). No cache file is read.
+
+Raw file, relative to `/Volumes/T7/VPETS_invitro` (`paper_style.RAW_DIR`):
+
+- `exp2/vpets/2026_NOV/15/Image18.wmv`: scanner recording of the filmed run; decoded twice by
+  ffmpeg (one pass over the ROI columns of all frames, one for the frame shown and the ruler).
+
+Notes:
+
+- `edge_tracker.track` returns neither the ROI signals nor takes a threshold, so the derive script
+  repeats its loop for T = 0.5 and T = 0.25 on the same decoded frames and asserts that both
+  displacement tracks equal the stored ones to their 4 printed decimals (and the T = 0.5 ROI
+  offsets exactly).
+- Depth in the figure is relative to the median T = 0.5 crossing over the 936 rest frames (image
+  row 376.375, 62.49 mm image depth). The T = 0.5 ROI has the same offset on every rest frame
+  (asserted), so the rest percentiles are taken on absolute image rows without shifting.
+- The "foot of the interface rise" and the level in front of the surface are defined in the derive
+  script's docstring; the level depends on that definition and three alternatives are stored.

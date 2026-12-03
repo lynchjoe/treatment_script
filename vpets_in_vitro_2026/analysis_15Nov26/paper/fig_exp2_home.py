@@ -65,7 +65,7 @@ def plot(tab: dict) -> plt.Figure:
 
     fig = plt.figure(figsize=(FIG_W_IN, FIG_H_IN))
     gs_a = fig.add_gridspec(2, 1, left=0.092, right=0.585, bottom=0.15, top=0.90, height_ratios=(1, 1.9), hspace=0.13)
-    gs_b = fig.add_gridspec(1, 1, left=0.695, right=0.985, bottom=0.15, top=0.90)
+    gs_b = fig.add_gridspec(1, 1, left=0.712, right=0.985, bottom=0.15, top=0.90)
     ax_arm = fig.add_subplot(gs_a[0])
     ax_d = fig.add_subplot(gs_a[1], sharex=ax_arm)
     ax_b = fig.add_subplot(gs_b[0])
@@ -92,17 +92,17 @@ def plot(tab: dict) -> plt.Figure:
     ax_d.set_xlabel("Time (s)")
     ax_d.set_xticks(np.arange(0, T_WINDOW_S[1] - T_WINDOW_S[0], 5))
     # both labels in (a) are longer than their axes: one centred low, the other high, so they clear
-    ax_d.set_ylabel(paper_style.DIST_LABEL, y=LABEL_Y)
+    ax_d.set_ylabel(paper_style.DIST_LABEL.replace(" / ", " /\n"))
     fig.align_ylabels((ax_arm, ax_d))
-    handles = [Line2D([], [], color=paper_style.C_THRESH, ls="--", lw=paper_style.LINE_PT, label="%d SD" % K_MAIN),
+    handles = [Line2D([], [], color=paper_style.C_THRESH, ls="--", lw=paper_style.LINE_PT, label=r"$\tau_{%d}$" % K_MAIN),
                Patch(facecolor=paper_style.C_DOTS, alpha=SHADE_ALPHA, lw=0, label="Called home")]
     ax_arm.legend(handles=handles, ncol=2, loc="lower right", bbox_to_anchor=(1.0, 1.0), columnspacing=1.2)
     paper_style.panel_label(ax_arm, "(a)")
 
     # (b) every motion-phase pulse against logged distance
     ax_b.plot(disp_mm, dist, ".", ms=DOT_PT, mew=0, alpha=DOT_ALPHA, color=paper_style.C_VPETS, rasterized=True)
-    ax_b.axhline(thr[K_MAIN], color=paper_style.C_THRESH, ls="--", lw=paper_style.LINE_PT, label="%d SD" % K_MAIN)
-    ax_b.axhline(thr[K_LOW], color=paper_style.C_THRESH, ls=":", lw=paper_style.LINE_PT, label="%d SD" % K_LOW)
+    ax_b.axhline(thr[K_MAIN], color=paper_style.C_THRESH, ls="--", lw=paper_style.LINE_PT, label=r"$\tau_{%d}$" % K_MAIN)
+    ax_b.axhline(thr[K_LOW], color=paper_style.C_THRESH, ls=":", lw=paper_style.LINE_PT, label=r"$\tau_{%d}$" % K_LOW)
     ax_b.axvline(MARK_MM, color=paper_style.C_THRESH, ls="-", lw=0.6)
     ax_b.text(MARK_MM * 1.25, DIST_LIM[0] * 1.3, "%g mm" % MARK_MM, fontsize=paper_style.TICK_PT, color=paper_style.C_THRESH, ha="left", va="bottom")
     ax_b.set_xscale("log")
@@ -114,8 +114,8 @@ def plot(tab: dict) -> plt.Figure:
     for axis in (ax_b.xaxis, ax_b.yaxis):
         axis.set_major_formatter(PLAIN)
         axis.set_minor_formatter(NullFormatter())
-    ax_b.set_xlabel("Logged distance from home (mm)")
-    ax_b.set_ylabel(paper_style.DIST_LABEL)
+    ax_b.set_xlabel("Displacement from home (mm)")
+    ax_b.set_ylabel(paper_style.DIST_LABEL.replace(" / ", " /\n"))
     ax_b.legend(ncol=2, loc="lower right", bbox_to_anchor=(1.0, 1.0), columnspacing=1.2)
     paper_style.panel_label(ax_b, "(b)")
     return fig

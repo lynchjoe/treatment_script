@@ -420,8 +420,8 @@ if __name__ == "__main__":
     # list_saves()
 
     main(
-        named("testing_loc_01_0.h5"),   # newest, oldest, or named("...")
-        pulses                  = None,       # (start, stop), or None for all of them
+        named("01_5ppl_loc_dose01_0.h5"),   # newest, oldest, or named("...")
+        pulses                  = (0,100),       # (start, stop), or None for all of them
         samp_freq_mhz           = None,           # MHz; None reads it out of the file
         mode                    = WAVEFIELD,      # TRACES or WAVEFIELD
         cmap                    = "viridis",      # wavefield colormap; see CMAPS

@@ -109,7 +109,7 @@ def plot(tab: dict) -> plt.Figure:
     c = paper_style
     i_k = int(np.flatnonzero(tab["k"] == tab["k_plot"])[0])
     fig, axes = plt.subplots(2, 2, figsize=(FIG_W_IN, FIG_H_IN), sharex="col",
-                             gridspec_kw=dict(height_ratios=(1.0, 3.3), left=0.068, right=0.99, bottom=0.115, top=0.84,
+                             gridspec_kw=dict(height_ratios=(1.0, 3.3), left=0.088, right=0.99, bottom=0.115, top=0.84,
                                               wspace=0.56, hspace=0.16))
     # left: tilt about the focus
     run3 = str(tab["runs3"][0])
@@ -145,13 +145,13 @@ def plot(tab: dict) -> plt.Figure:
     axes[1, 1].set_xlabel("Time from logged departure (s)")
     axes[1, 1].xaxis.set_major_locator(MultipleLocator(0.2))
     for ax in axes[1]:
-        ax.set_ylabel("Distance above rest (SD)")
+        ax.set_ylabel("Euclidean distance\nabove rest (SD)")
     fig.align_ylabels(axes[:, 0])
     fig.align_ylabels(axes[:, 1])
     for ax, letter in zip(axes.T.ravel(), "abcd"):
         c.panel_label(ax, "(%s)" % letter)
     handles = [Line2D([], [], color=colour, ls=ls, lw=lw, label=label) for _, colour, ls, lw, label in gate_styles(tab)]
-    handles.append(Line2D([], [], color=c.C_THRESH, ls="--", lw=c.LINE_PT, label="%d SD" % int(tab["k_plot"])))
+    handles.append(Line2D([], [], color=c.C_THRESH, ls="--", lw=c.LINE_PT, label=r"$\tau_{%d}$" % int(tab["k_plot"])))
     fig.legend(handles=handles, loc="upper center", bbox_to_anchor=(0.53, 1.0), ncol=4, columnspacing=2.0)
     return fig
 

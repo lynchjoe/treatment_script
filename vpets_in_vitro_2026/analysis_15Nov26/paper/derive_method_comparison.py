@@ -8,7 +8,7 @@ Experiment 2 (simulated breathing, 15 Nov 2026). Writes `derived/method_comparis
     departure ("early", kept in the statistics as negative delays), and the medians under the
     alternative timing assumption;
   * one REGION entry per (method, variant, k): loop positions of 32 found on more than 90 % of
-    breaths and the worst-region false-match fraction.
+    breaths and the worst-region false-positive fraction (key `reg_false_frac`).
 
 One time reference for all three methods: the logged departure of a breath (`departure_index`), the
 last time before the breath that the logged 3-D distance from that rest's own median position rises
@@ -36,7 +36,9 @@ noise units), with the departure of `departure_index`. Its region entries are co
 
 Edge tracker: `edge_tracker.onset_delays` itself: per planned breath, the first video frame between
 the planned inhale start and the start of the following dwell at which |dz_i| > k x rest noise (>=
-for the 1 mm gate), and the logged 3-D displacement at that frame. Only the time reference differs:
+for the 1 mm gate), and the logged 3-D displacement at that frame; k = `EDGE_K` (3, 5 and 10, the
+last being the k of the VPETS respiration threshold, so that all three methods have a row at one k).
+A breath with no such frame is counted in `n_breath` and not in `n_detected`. Only the time reference differs:
 the delay is taken from the logged departure (125-per-second arm log of the filmed run) instead of
 the planned inhale start. Central estimate: "shape" alignment of the video on the arm clock
 (`t_arm_shape_s` of the aligned track table); alternative: first-motion alignment (`t_arm_s`).
@@ -80,7 +82,7 @@ SPECKLE_LAYOUT = (4, 7)                 # -, (sub-apertures, elements per sub-ap
 N_REGIONS      = 32                     # -, loop positions asked for
 K_REGIONS      = (3, 5, 10, 20)         # -, thresholds of the regions panel
 FOUND_FRAC     = 0.9                    # -, a position counts if found on more than this share of breaths
-EDGE_K         = (3.0, 5.0)             # -, edge thresholds in rest-noise SD (edge_tracker.ONSET_K_SIGMA)
+EDGE_K         = (3.0, 5.0, 10.0)       # -, edge thresholds k in rest SD (3, 5: edge_tracker.ONSET_K_SIGMA; 10: the VPETS respiration threshold)
 EDGE_GATE_MM   = 1.0                    # mm, the published gating value (edge_tracker.ONSET_GATE_MM)
 EDGE_VARIANTS  = (("T = 0.5", 0.5), ("T = 0.25", 0.25))   # (name, interface threshold T); the first is the existing track
 PUBLISHED_SUFFIX = ", as published"                      # variant suffix: dz_i from the first image instead of the rest mean
@@ -329,7 +331,7 @@ def edge_breaths(e: dict, variant: str, t_frame: np.ndarray) -> dict:
     :param e: output of `load_edge`.
     :param variant: key of e["dz"].
     :param t_frame: (n_frame,) s, arm-clock time of every video frame under the alignment used.
-    :returns: {label: row record (`new_row`) plus pre, rest_over} for "3 SD", "5 SD", "1 mm gate";
+    :returns: {label: row record (`new_row`) plus pre, rest_over} for "<k> SD" per k of `EDGE_K` and "1 mm gate";
         pre = breaths already past the level at the last frame before the planned start,
         rest_over = rest frames past the level.
     """
@@ -372,7 +374,7 @@ def edge_regions(e: dict, variant: str) -> list:
 
 
 def region_counts(rows: list, group: str) -> dict:
-    """Positions found and worst false-match fraction per k from a per-region table.
+    """Positions found and worst false-positive fraction per k from a per-region table.
 
     :param rows: rows of `resp_vpets_regions.csv` or of an `edge_regions.csv`-style table.
     :param group: column that separates the two reference / test splits ("ref" or "ref_parity").
@@ -495,7 +497,7 @@ def main() -> None:
             print("%-8s %-22s %-15s | %.3f / %.3f / %.3f | %.3f / %.3f / %.3f | %+5.0f / %+5.0f / %+5.0f | %d / %d" % (
                 r[0], r[1], r[2], *out["disp_q_mm_excl"][i], *out["disp_rest_q_mm_excl"][i], *out["delay_q_ms_excl"][i],
                 out["n_early_excl"][i], out["n_detected"][i] - out["n_excluded"][i]))
-    print("regions: method variant k | found mean (min-max) of %d | worst false-match %%" % N_REGIONS)
+    print("regions: method variant k | found mean (min-max) of %d | worst false positive %%" % N_REGIONS)
     for x in flat:
         print("%-8s %-10s %2d | %4.1f (%d-%d) | %.4g" % (x[0], x[1], x[2], x[3], x[4], x[5], 100 * x[6]))
 

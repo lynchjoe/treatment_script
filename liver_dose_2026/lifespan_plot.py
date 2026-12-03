@@ -305,8 +305,11 @@ def main(files: list[str | Path],
 if __name__ == "__main__":
     main(
         [                                           # 1 to 3 saves: paths, or names in SAVE_DIR
-            "testing_loc_01_0.h5",
-            "testing_loc_02_0.h5",
+            "05_15ppl_loc_dose01_0.h5",
+            "05_15ppl_loc_dose02_0.h5",
+            "05_15ppl_loc_dose03_0.h5",
+
+            
         ],
         collapse_window_samples = COLLAPSE_WINDOW,  # samples, (start, stop) CF collapse search
         nuc_sample              = NUC_SAMPLE,       # samples, fixed nucleation

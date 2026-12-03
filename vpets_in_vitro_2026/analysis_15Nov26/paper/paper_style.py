@@ -44,7 +44,7 @@ C_THRESH_2   = "#AAAAAA"        # secondary threshold (slip pulses excluded), li
 C_DOTS       = "#9A9A9A"        # individual pulses, faint and rasterized
 SEQ_COLORS   = ("#440154", "#3B528B", "#21908C", "#5DC863", "#D8B100")   # sequential set, 5 levels
 
-DIST_LABEL   = r"Normalized distance, $d\,/\,E_{\mathrm{ref}}$"
+DIST_LABEL   = "Euclidean distance / reference energy"   # Eq. 1 as a fraction of the reference signal's energy
 
 # The arm's logged array frame has its lateral axes reversed relative to the element table
 # (`channels/xyz_m`): a 180 degree turn about z, traced to the stated +x direction of the session

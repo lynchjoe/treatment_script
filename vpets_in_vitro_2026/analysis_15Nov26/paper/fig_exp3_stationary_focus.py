@@ -5,7 +5,7 @@ column, the whole motion phase: (a) logged tilt, (b) VPETS normalised distance w
 threshold, (c) displacement magnitude: the logged fiducial displacement from home and the
 displacement reported by the speckle tracker (layout 4 x 7). Right column (d)-(f): the same three
 quantities over the first seconds of the spiral out, with a thin vertical line at each method's
-detection instant (VPETS at 10 SD, speckle tracker at 5 noise units), in that method's colour. The
+detection instant (VPETS at 10 SD, speckle tracker at k = 5), in that method's colour. The
 grey band in the left column marks the stretch shown on the right. Time is on the arm clock, from
 the start of the motion trajectory.
 
@@ -93,14 +93,14 @@ def plot(tab: dict) -> plt.Figure:
     axes[2, 0].xaxis.set_major_locator(MultipleLocator(10))
     axes[2, 1].xaxis.set_major_locator(MultipleLocator(0.5))
     axes[0, 0].set_ylabel("Tilt (°)")
-    axes[1, 0].set_ylabel(c.DIST_LABEL)
+    axes[1, 0].set_ylabel(c.DIST_LABEL.replace(" / ", " /\n"))
     axes[2, 0].set_ylabel("Displacement\n(mm)")
     fig.align_ylabels(axes[:, 0])
     for ax, letter in zip(axes.T.ravel(), "abcdef"):
         c.panel_label(ax, "(%s)" % letter)
     handles = [Line2D([], [], color=c.C_ARM, lw=c.LINE_PT, label="Logged (arm)"),
                Line2D([], [], color=c.C_VPETS, lw=c.LINE_PT, label="VPETS"),
-               Line2D([], [], color=c.C_THRESH, ls="--", lw=c.LINE_PT, label="10 SD"),
+               Line2D([], [], color=c.C_THRESH, ls="--", lw=c.LINE_PT, label=r"$\tau_{10}$"),
                Line2D([], [], color=c.C_SPECKLE, lw=c.LINE_PT, label="Speckle tracking")]
     fig.legend(handles=handles, loc="upper center", bbox_to_anchor=(0.535, 1.0), ncol=4, columnspacing=2.0)
     return fig
