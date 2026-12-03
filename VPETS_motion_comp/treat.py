@@ -1,0 +1,952 @@
+"""S6: one treatment arm per invocation, closed loop on VPETS (DESIGN.md S6, D2, D3, D7).
+
+Arms (DESIGN.md 1): ``none`` fires every frame at the home cube; ``gated`` fires only when the home
+(rest) reference is the nearest one and under its threshold; ``comp`` fires at the cube of the
+selected reference. Nothing under threshold: ``gated`` and ``comp`` withhold. Every arm runs the
+interrogation pulse and logs the K distances and its decision (D2). Steering variant ``partition``
+(a) or ``offset`` (b) (steering.py); parameter set ``cavitate`` or ``no_cavitate`` (D3).
+
+One run file, two phases on the breathing path (breathing.py), both session.run phases of mode
+config.MODE_MREF:
+
+1. ``capture`` (role "reference"): CAPTURE_BREATHS breaths with interrogation pulses buffered on the
+   boards, then one load pulse. The boards cannot take a waveform from the host
+   (common/mref.py docstring), so the K references of the I3 file are SUBSTITUTED: for each slot
+   k the captured pulse nearest (squared L2) to I3 ``wf[k]`` is loaded into slot k. Its distance
+   to wf[k] is stored and must be within make_match's limit (SUB_MAX_SEP_FRAC of the separation
+   from the nearest other reference, and under threshold[k]), else the run stops before
+   any treatment pulse. The thresholds stay I3's. So the boards compare against a pulse of this
+   session that resembles the S3 reference, not the S3 reference itself.
+2. ``treat`` (role "test"): the frame loop of mref.build_treat_program. Per frame::
+
+     boards: interrogation -> ops 3/8: f[0..K-1] per board ---------+
+     host (onDataProcRes): K distances = sum over boards; decide; |  boards hold
+       stamp ONE flag (FIRE=0/1, or RUN=0 once at the end)        |  for the resume
+       + partition k (a) or offset k - home in mm (b)  -> resume <-+
+     boards: if FIRE and RUN: treatment pulse at location s_loop (of partition / + offset)
+             if not FIRE: idle for the same time (the frame period does not depend on the decision)
+
+Fixed dose (D7): the location of frame f is f mod N (the for-loop counter over the cube; I5 keeps
+it across a partition switch: client program_execution_handler.h:1092, :1146 add the partition
+offset to the counter). The location loop holds the interrogation, so its counter advances on
+every frame, fired or withheld, and its endVal is N exactly (mref.TreatProgram.locs_per_partition
+is checked against it for variant (a)). The host fires a frame only if its location has fewer than
+PULSES_PER_LOC fires, and counts the fire when it stamps it. When every location is full the run
+is done (treatment time = first frame to the last fire's frame); the next frame stamps RUN = 0,
+which stops the ``if`` at once and the while loop at the end of that pass. If the arm's path ends
+first the host stops the same way and the file says the dose is incomplete. With
+STOP_ARM_AT_DOSE the arm stream is ended at the next dwell at home after the dose is done.
+
+Dry run (fake arm, synthetic array, references built from the synthetic phantom)::
+
+    ~/.venvs/vpets_in_vitro/bin/python treat.py --calibration /tmp/cal_dry.json --fake-refs 4 \\
+        --arm comp --variant offset --params no_cavitate --channels 16
+    ~/.venvs/vpets_in_vitro/bin/python treat.py --calibration /tmp/cal_dry.json --refs <I3.npz> --arm gated \\
+        --variant partition --params cavitate --plan
+
+Hardware needs --array and --robot-host with a real calibration; the HV supply only through
+--power-supply --ps-voltage --ps-current and the typed ENABLE inside the run
+(treatment_script CLAUDE.md 2.1: ask Joseph first, every run). A parameter set whose ``chosen`` is
+False is refused on the real array.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import math
+import os
+import sys
+
+import numpy as np
+
+import breathing as BR
+import references
+import steering
+from common import array_io, calibration, config as C, mref, runfile, session
+from common import vpets as V
+from common.geometry import R_to_rotvec
+
+EXPERIMENT          = "treat"
+ARMS                = ("none", "gated", "comp")
+DECISION_RULES      = ("table", "argmin")
+DECISION_RULE       = "argmin"                                        # DESIGN.md D11: fire only if the nearest reference is under its own
+                                                                      #   threshold; "table": the nearest among those under (rejected in D11)
+
+# ---- treatment parameters, set "cavitate" (PLACEHOLDER, every value) ---------------------------------
+CAV_CHOSEN          = False                                           # True once Joseph has set this block for treatment
+CAV_TREAT_CT_S      = 1.0e-6                                          # s, treatment charge time
+CAV_TREAT_ELEMENTS  = tuple(range(C.N_ELEMENTS))                      # every element
+CAV_FRAME_PRF_HZ    = 100.0                                           # Hz, frame rate (interrogation + treatment or idle)
+CAV_PULSES_PER_LOC  = 50                                              # fires per cube location (fixed dose, D7)
+
+# ---- treatment parameters, set "no_cavitate": the same sequence below cavitation (PLACEHOLDER) -----
+NOCAV_CHOSEN        = False                                           # True once Joseph has set this block for hardware tests
+NOCAV_TREAT_CT_S    = 0.2e-6                                          # s, treatment charge time (below cavitation threshold)
+NOCAV_TREAT_ELEMENTS = CAV_TREAT_ELEMENTS
+NOCAV_FRAME_PRF_HZ  = CAV_FRAME_PRF_HZ                                # Hz
+NOCAV_PULSES_PER_LOC = CAV_PULSES_PER_LOC
+
+# ---- reference capture and substitution ------------------------------------------------------------
+CAPTURE_BREATHS     = 2                                               # breaths captured before the treatment, PLACEHOLDER
+CAPTURE_PRF_HZ      = 100.0                                           # Hz, capture pulse rate, PLACEHOLDER
+CAPTURE_VAR_SEED    = 11                                              # per-breath draws of the capture path
+SUB_MAX_SEP_FRAC    = 0.25                                            # substitute within this fraction of the L2 distance from wf[k] to the
+                                                                      #   nearest other reference (make_match), PLACEHOLDER
+
+# ---- treatment path and run end ---------------------------------------------------------------------
+TREAT_VAR_SEED      = 12                                              # per-breath draws of the treatment path
+DUTY_GUESS          = {"none": 1.0, "gated": 0.3, "comp": 0.8}        # fraction of frames expected to fire, sizes the path, PLACEHOLDER
+TIME_MARGIN         = 1.5                                             # path length = expected treatment time x this
+STOP_ARM_AT_DOSE    = True                                            # end the arm stream at the next dwell at home once the dose is done
+DWELL_STOP_MARGIN_S = 0.3                                             # s, stop only this far inside a dwell (arm tracking lag ~0.12 s)
+SETTLE_S            = 2.0                                             # s, arm still at home before each phase
+MAX_FRAME_GAP_S     = 0.5                                             # s, longer between results: the backend may have replayed the last
+                                                                      #   resume (client resume timeout >= 2 s, common/mref.py); the run ends, PLACEHOLDER
+INTERROG_MARGIN_S   = 20e-6                                           # s, interrogation command = the event's minimum + this, PLACEHOLDER
+
+DRY_ARM_NOISE_M     = 10e-6                                           # m, fake-arm pose noise
+FAKE_REF_K_THR      = 3.0                                             # --fake-refs: threshold = mean + this x std
+FAKE_REF_N          = 24                                              # --fake-refs: renders per reference for its threshold
+
+PARAM_SETS = {
+    "cavitate": {"chosen": CAV_CHOSEN, "treat_ct_s": CAV_TREAT_CT_S, "treat_elements": CAV_TREAT_ELEMENTS,
+                 "frame_prf_hz": CAV_FRAME_PRF_HZ, "pulses_per_loc": CAV_PULSES_PER_LOC},
+    "no_cavitate": {"chosen": NOCAV_CHOSEN, "treat_ct_s": NOCAV_TREAT_CT_S, "treat_elements": NOCAV_TREAT_ELEMENTS,
+                    "frame_prf_hz": NOCAV_FRAME_PRF_HZ, "pulses_per_loc": NOCAV_PULSES_PER_LOC},
+}
+
+
+class ReferenceMatchError(RuntimeError):
+    """A captured substitute is too far from its I3 reference; nothing was loaded."""
+
+
+# ---- I3 ---------------------------------------------------------------------------------------
+def load_refs(path: str, event: array_io.EventSpec | None = None, site: str | None = None) -> dict:
+    """Read and check an I3 references file (DESIGN.md 9).
+
+    :param path: the .npz written by references.py
+    :type path: str
+    :param event: the interrogation this script fires (None: array_io.interrogation_event())
+    :type event: array_io.EventSpec or None
+    :param site: the site this run treats; the file's "site" must equal it (None: not checked)
+    :type site: str or None
+    :returns: {"wf" (K, n_ch, ns) int16, "threshold" (K,), "is_rest" (K,), "phase" (K,),
+        "target_A_m" (K, 3), "element" (n_ch,), "K", "path", "sha256", ...}
+    :rtype: dict
+    :raises ValueError: a broken contract (layout, rest not at slot 0, K too large, other event,
+        another site or none recorded)
+    """
+    with np.load(path, allow_pickle=False) as z:
+        d = {k: z[k] for k in z.files}
+    if site is not None:
+        have = str(d["site"]) if "site" in d else None
+        if have != site:
+            raise ValueError(f"{path}: references are for site {have!r}, this run is --site {site!r}")
+    with open(path, "rb") as f:
+        d["sha256"] = hashlib.sha256(f.read()).hexdigest()
+    d["path"] = os.path.abspath(path)
+    references.check_targets_link(path)                                                   # targets unchanged since I3
+    return check_refs(d, event)
+
+
+def check_refs(d: dict, event: array_io.EventSpec | None = None) -> dict:
+    """The I3 checks of load_refs on an in-memory dict (also used for --fake-refs).
+
+    :param d: I3 arrays
+    :type d: dict
+    :param event: the interrogation this script fires
+    :type event: array_io.EventSpec or None
+    :returns: d, with K an int
+    :rtype: dict
+    """
+    event = event or array_io.interrogation_event()
+    wf, thr = np.asarray(d["wf"]), np.asarray(d["threshold"], float)
+    rest = np.asarray(d["is_rest"], bool)
+    K = len(wf)
+    if wf.ndim != 3 or wf.dtype != np.int16:
+        raise ValueError(f"I3 wf must be (K, n_ch, n_samples) int16, got {wf.shape} {wf.dtype}")
+    if not 1 <= K <= C.MREF_MAX_REFS:
+        raise ValueError(f"K = {K}: the boards return at most {C.MREF_MAX_REFS} distances per pulse "
+                         f"(f[] has {array_io.N_DPROC_F} floats); write the references with K <= {C.MREF_MAX_REFS}")
+    if thr.shape != (K,) or not np.all(np.isfinite(thr) & (thr > 0)):
+        raise ValueError("I3 threshold must be (K,) finite and > 0")
+    if rest.shape != (K,) or rest.sum() != 1 or not rest[0]:
+        raise ValueError("I3 is_rest must have exactly one True, at slot 0")
+    if wf.shape[2] != event.n_samples:
+        raise ValueError(f"I3 records have {wf.shape[2]} samples, this interrogation {event.n_samples}")
+    ev_json = str(d.get("events_json", ""))
+    if ev_json:
+        ev = {e.name: e for e in array_io.events_from_json(ev_json)}
+        if event.name in ev and ev[event.name] != event:
+            raise ValueError("the I3 references were recorded with another interrogation pulse "
+                             "(events_json differs from array_io.interrogation_event())")
+    d["K"] = int(K)
+    d["target_A_m"] = np.asarray(d["target_A_m"], float).reshape(K, 3)
+    return d
+
+
+def fake_references(model, channels: array_io.ChannelMap, K: int, event: array_io.EventSpec | None = None,
+                    k_thr: float = FAKE_REF_K_THR, n: int = FAKE_REF_N, seed: int = 0,
+                    rest_jitter_m: float = DRY_ARM_NOISE_M) -> dict:
+    """A synthetic I3 for dry runs and tests: slot 0 rendered at home, slot j (1..K-1) at the
+    nominal breath's excursion phase (j - 0.5) / (K - 1); threshold k = mean + k_thr std of the
+    distances of ``n`` renders spread over the slot's phase bin (rest: home + the fake arm's pose
+    noise, without which the rest threshold is pure render noise and no dwell pulse passes it).
+    target_A_m = the phantom displacement at the slot's phase (the fiducial sits at the focus at rest).
+
+    :param model: synthetic.SyntheticModel of the run's channels
+    :type model: SyntheticModel
+    :param channels: stored channels (the run's)
+    :type channels: ChannelMap
+    :param K: references incl. rest
+    :type K: int
+    :param event: interrogation (None: array_io.interrogation_event())
+    :type event: EventSpec or None
+    :param k_thr: threshold multiplier
+    :type k_thr: float
+    :param n: renders per threshold
+    :type n: int
+    :param seed: noise seed
+    :type seed: int
+    :param rest_jitter_m: per-axis std of the rest renders, m
+    :type rest_jitter_m: float
+    :returns: I3-shaped dict (check_refs applied)
+    :rtype: dict
+    """
+    event = event or array_io.interrogation_event()
+    rng = np.random.default_rng(seed)
+    phase = np.array([np.nan] + [(j - 0.5) / (K - 1) for j in range(1, K)])            # (K,)
+    edges = np.linspace(0.0, 1.0, K)                                                      # (K,) bin edges
+    I = np.repeat(np.eye(3)[None], n, 0)
+    wf, thr = [], []
+    for k in range(K):
+        p0 = BR.excursion_pose(phase[k:k + 1])                                            # (1, 3) m
+        w0 = model.render(event, p0, np.eye(3)[None], rng=rng)[0]
+        if k == 0:
+            ps = rng.normal(0.0, rest_jitter_m, (n, 3))                                    # (n, 3) m
+        else:
+            ps = BR.excursion_pose(rng.uniform(edges[k - 1], edges[k], n))                # (n, 3) m
+        d = V.sq_distance(model.render(event, ps, I, rng=rng), w0)
+        wf.append(w0)
+        thr.append(float(d.mean() + k_thr * d.std()))
+    out = {"wf": np.asarray(wf, np.int16), "threshold": np.asarray(thr), "phase": phase,
+           "is_rest": np.arange(K) == 0, "target_A_m": BR.excursion_pose(phase), "element": channels.element.copy(),
+           "events_json": array_io.events_to_json([event]), "K": K, "k_thr": k_thr, "path": "(synthetic)",
+           "sha256": ""}
+    return check_refs(out, event)
+
+
+# ---- the capture's chooser ------------------------------------------------------------------------
+def make_match(refs: dict, sub_max_sep_frac: float = SUB_MAX_SEP_FRAC):
+    """The capture's chooser (mref.CaptureProgram.match): slot k = the captured pulse nearest to I3
+    wf[k]. Refuses (ReferenceMatchError, before any load) if two slots would get the same pulse,
+    or if a substitute is not within limit[k] of its reference.
+
+    limit[k] = min(threshold[k], sub_max_sep_frac^2 x sep[k]), sep[k] = squared distance from wf[k]
+    to the nearest other I3 reference. Why: in L2 (not squared) units the triangle inequality gives
+    |L2(x, sub) - L2(x, wf[k])| <= L2(sub, wf[k]) for every pulse x, so a substitute within a
+    fraction f of the separation moves every board distance to slot k by at most f of the gap
+    between references, and it is nearer its own reference than any other for f < 1/2. The
+    threshold alone is too lenient: an excursion bin's threshold is about its bin's width, so a
+    substitute at d < threshold can sit at the bin edge, next to the neighbouring reference. The
+    rest threshold (the noise floor) is too strict for excursion slots: the capture's breaths are
+    scaled 0.9-1.1, so it rarely revisits an excursion state that closely.
+
+    :param refs: I3 dict
+    :type refs: dict
+    :param sub_max_sep_frac: allowed substitute distance, fraction of the L2 separation
+    :type sub_max_sep_frac: float
+    :returns: match(wfs (n, n_ch, ns), board_t, p_m (n, 3) or None, R (n, 3, 3) or None) -> info
+    :rtype: callable
+    """
+    wf, thr = refs["wf"], np.asarray(refs["threshold"], float)
+    K = len(wf)
+    sep = np.full(K, np.inf)                                                              # (K,) counts^2
+    for k in range(K):
+        for j in range(K):
+            if j != k:
+                sep[k] = min(sep[k], float(V.sq_distance(wf[j][None], wf[k])[0]))
+    limit = np.minimum(thr, sub_max_sep_frac ** 2 * sep)                                  # (K,) counts^2
+
+    def match(wfs: np.ndarray, board_t: np.ndarray, p_m: np.ndarray | None, R: np.ndarray | None) -> dict:
+        if wfs.shape[1:] != wf.shape[1:]:
+            raise ReferenceMatchError(f"captured records {wfs.shape[1:]} vs I3 {wf.shape[1:]}: other channels?")
+        D = np.stack([V.sq_distance(wfs, wf[k]) for k in range(K)])                       # (K, n) counts^2
+        idx = D.argmin(axis=1)                                                            # (K,)
+        d_sub = D[np.arange(K), idx]                                                      # (K,)
+        info = {"indices": idx.astype(np.int64), "d_sub": d_sub, "threshold": thr, "sep": sep, "limit": limit,
+                "ratio": d_sub / limit, "wf": np.asarray(wfs[idx], np.int16), "n_captured": int(len(wfs)),
+                "n_unique": int(len(np.unique(idx))), "sub_max_sep_frac": float(sub_max_sep_frac)}
+        if p_m is not None and R is not None:
+            info["p_m"], info["rotvec"] = np.asarray(p_m)[idx], R_to_rotvec(np.asarray(R)[idx])
+        if info["n_unique"] < K:
+            u, c = np.unique(idx, return_counts=True)
+            raise ReferenceMatchError(f"captured pulse(s) {u[c > 1].tolist()} nearest to more than one reference: "
+                                      "two slots would hold the same pulse")
+        bad = np.flatnonzero(info["ratio"] >= 1.0)
+        if bad.size:
+            raise ReferenceMatchError(
+                f"no captured pulse within the limit of reference(s) {bad.tolist()} (d_sub / limit "
+                f"{np.round(info['ratio'][bad], 2).tolist()}): the capture did not visit those states closely enough")
+        return info
+    return match
+
+
+# ---- the host's decision ----------------------------------------------------------------------------
+FRAME_KEYS = ("host_t", "decide_t", "pls_n", "frame", "pass_idx", "loc", "dist", "valid", "nearest", "selected",
+              "want", "fire", "slot", "partition", "offset_mm", "flag", "flag_value", "count", "board_vals", "suspect",
+              "fault")
+
+
+class Controller:
+    """The host's per-frame decision, dose counter and log (mref.TreatProgram.controller).
+
+    ``on_frame`` runs on the thread that owes the boards their resume: numpy on (n_boards, 10)
+    values and list appends only, nothing that waits on the array (SC utils/plotting/feedback.py
+    class docstring). Frame f's location is f mod n_locs: the for-loop counter, which holds only
+    while every interrogation yields exactly one result. A lost result or a late resume shows as a
+    gap (the boards wait >= 2 s for the backend's replay; common/mref.py docstring), a repeated
+    result as board values bitwise equal to the previous row's (impossible for two real pulses).
+    Either stops the run (RUN = 0), sets "fault" on the detecting row and marks it, the row before
+    and the row after "suspect": a late resume leaves the previous row's counted fire unfired (or,
+    on main, fired on the decision before it) and fires the detecting row's location unlogged; a
+    lost result fires the detecting row's logged location unlogged (fault_margin). The row before
+    may already be streamed: rows_since reports it in "retro_suspect".
+
+    Frame log (``table()``, one row per frame; the run file's phases/treat/frames): host_t (arrival,
+    perf_counter s), decide_t (after the decision), pls_n, frame, pass_idx, loc, dist (K,) counts^2
+    (NaN = a board missing), valid, nearest (argmin, -1 invalid), selected (-1 none), want (the arm's
+    wish before the dose cap), fire (stamped FIRE=1), slot (steering slot, -1 none), partition (-1 =
+    not stamped), offset_mm (3,) (NaN = not stamped), flag / flag_value (the one user flag
+    written), count (fires at loc after this frame), board_vals (n_boards, 10) float32, suspect
+    (bool: next to a detected gap or duplicate), fault (bool: this row detected it).
+
+    :param arm: "none", "gated" or "comp"
+    :type arm: str
+    :param lay: steering layout
+    :type lay: steering.Layout
+    :param threshold: per-slot thresholds, (K,) counts^2
+    :type threshold: ndarray
+    :param pulses_per_loc: fires per location
+    :type pulses_per_loc: int
+    :param expected_boards: boards that must answer every frame
+    :type expected_boards: ndarray
+    :param rule: DECISION_RULES entry
+    :type rule: str
+    :param max_gap_s: a longer gap between two results ends the run (mref module docstring:
+        the backend may have replayed the previous resume and the frames after it be shifted), s
+    :type max_gap_s: float
+    :param initial_counts: fires per location already given (--resume-from), (N,); None = zeros
+    :type initial_counts: ndarray or None
+    """
+
+    def __init__(self, arm: str, lay: steering.Layout, threshold: np.ndarray, pulses_per_loc: int,
+                 expected_boards: np.ndarray, rule: str = DECISION_RULE, max_gap_s: float = MAX_FRAME_GAP_S,
+                 initial_counts: np.ndarray | None = None) -> None:
+        if arm not in ARMS:
+            raise ValueError(f"arm {arm!r} not in {ARMS}")
+        if rule not in DECISION_RULES:
+            raise ValueError(f"rule {rule!r} not in {DECISION_RULES}")
+        self.arm, self.lay, self.rule = arm, lay, rule
+        self.thr = np.asarray(threshold, float)                                           # (K,)
+        self.K, self.n_locs, self.ppl = len(self.thr), int(lay.n_locs), int(pulses_per_loc)
+        if self.K != lay.K:
+            raise ValueError(f"{self.K} thresholds for a layout of {lay.K} references")
+        self.expected = np.asarray(expected_boards, int)
+        self.max_gap_s = float(max_gap_s)
+        self.max_gap_seen_s = 0.0
+        self.counts = np.zeros(self.n_locs, np.int64)                                     # (N,)
+        if initial_counts is not None:
+            ic = np.asarray(initial_counts, np.int64)
+            if ic.shape != (self.n_locs,) or ic.min() < 0:
+                raise ValueError(f"initial counts must be (N,) = ({self.n_locs},) and >= 0")
+            self.counts[:] = ic
+        self.seed_counts = self.counts.copy()
+        self.n_suspect_left = 0
+        self.faults: list = []
+        self._fault_now = False
+        self._retro: list[int] = []                                                       # rows marked after logging
+        self.n_fired = 0
+        self.done = False
+        self.stop_reason = ""
+        self.run_cleared = False
+        self.t_first = self.t_done = np.nan
+        self.f_done = -1
+        self._rows: dict = {k: [] for k in FRAME_KEYS}
+
+    @property
+    def n_rows(self) -> int:
+        """:returns: frames logged
+        :rtype: int
+        """
+        return len(self._rows["frame"])
+
+    def request_stop(self, reason: str) -> None:
+        """End the run at the next frame (RUN = 0, no fire), e.g. the arm's path ended.
+
+        :param reason: stored in the summary
+        :type reason: str
+        """
+        if not self.stop_reason and not self.done:
+            self.stop_reason = reason
+
+    def decide(self, d: np.ndarray) -> tuple[bool, int, int, int]:
+        """The arm's wish for one frame's distances (before the dose cap).
+
+        :param d: distances, (K,) counts^2, NaN = invalid
+        :type d: ndarray
+        :returns: (want, slot, nearest, selected); slot = steering slot (-1: none)
+        :rtype: tuple
+        """
+        valid = bool(np.all(np.isfinite(d)))
+        if not valid:
+            nearest = selected = -1
+        else:
+            nearest = int(np.argmin(d))
+            under = d < self.thr
+            if self.rule == "argmin" or self.arm == "gated":
+                selected = nearest if under[nearest] else -1
+            else:
+                selected = int(np.argmin(np.where(under, d, np.inf))) if under.any() else -1
+        if self.arm == "none":
+            return True, 0, nearest, selected
+        if self.arm == "gated":
+            return selected == 0, 0 if selected == 0 else -1, nearest, selected
+        return selected >= 0, selected, nearest, selected
+
+    def on_frame(self, host_t: float, pls_n: int, board_vals: np.ndarray) -> mref.Stamp:
+        """One interrogation's result -> the stamp for its resume (and one log row).
+
+        :param host_t: arrival, perf_counter s
+        :type host_t: float
+        :param pls_n: host pulse counter
+        :type pls_n: int
+        :param board_vals: per-board f[], (n_boards, 10) float32
+        :type board_vals: ndarray
+        :returns: stamp
+        :rtype: mref.Stamp
+        """
+        import time
+        f = self.n_rows
+        loc = f % self.n_locs
+        bv = np.asarray(board_vals, np.float32)
+        if f == 0:
+            self.t_first = host_t
+        else:
+            gap = host_t - self._rows["host_t"][-1]
+            self.max_gap_seen_s = max(self.max_gap_seen_s, gap)
+            if gap > self.max_gap_s:
+                self._fault(f"{gap:.3f} s between results at frame {f} > {self.max_gap_s:g} s: possible replayed "
+                            "resume, frame/location sync not trusted")
+            elif np.array_equal(bv, self._rows["board_vals"][-1], equal_nan=True):
+                self._fault(f"frame {f} repeats frame {f - 1}'s board values: duplicated result, frame/location "
+                            "sync not trusted")
+        suspect, fault = self.n_suspect_left > 0, self._fault_now
+        self.n_suspect_left = max(0, self.n_suspect_left - 1)
+        self._fault_now = False
+        d = mref.mref_distances(bv, self.K, self.expected)                               # (K,)
+        want, slot, nearest, selected = self.decide(d)
+        steer: dict = {}
+        if self.done or self.stop_reason:
+            fire = False
+            stamp = mref.Stamp(C.MREF_FIRE_FLAG, 0) if self.run_cleared else mref.STOP_STAMP
+            self.run_cleared = True
+        else:
+            fire = bool(want and slot >= 0 and self.counts[loc] < self.ppl)
+            if fire:
+                steer = self.lay.steer_for(slot)
+                self.counts[loc] += 1
+                self.n_fired += 1
+                if self.counts.min() >= self.ppl:
+                    self.done, self.t_done, self.f_done = True, host_t, f
+            stamp = mref.Stamp(C.MREF_FIRE_FLAG, int(fire), steer.get("partition"), steer.get("offset_mm"))
+        r = self._rows
+        for key, val in (("host_t", host_t), ("decide_t", time.perf_counter()), ("pls_n", pls_n), ("frame", f),
+                         ("pass_idx", f // self.n_locs), ("loc", loc), ("dist", d), ("valid", bool(np.isfinite(d).all())),
+                         ("nearest", nearest), ("selected", selected), ("want", bool(want)), ("fire", fire),
+                         ("slot", slot if fire else -1),
+                         ("partition", -1 if stamp.partition is None else stamp.partition),
+                         ("offset_mm", (np.nan,) * 3 if stamp.offset_mm is None else stamp.offset_mm),
+                         ("flag", stamp.flag), ("flag_value", stamp.value), ("count", int(self.counts[loc])),
+                         ("board_vals", bv), ("suspect", suspect), ("fault", fault)):
+            r[key].append(val)
+        return stamp
+
+    def _fault(self, reason: str) -> None:
+        """Stop; mark the row before, this row and the next suspect, this row fault (class docstring)."""
+        self.n_suspect_left = 2
+        self._fault_now = True
+        f = self.n_rows - 1
+        if f >= 0 and not self._rows["suspect"][f]:
+            self._rows["suspect"][f] = True
+            self._retro.append(f)
+        self.faults.append(reason)
+        if not self.stop_reason:
+            self.stop_reason = reason
+
+    def rows_since(self, n: int) -> dict | None:
+        """Rows not yet taken, plus "retro_suspect": rows before ``n`` marked suspect since they
+        were logged (the sink sets their flag in place; runfile.RunWriter.frames_sink).
+
+        :param n: rows already taken
+        :type n: int
+        :returns: rows n.. as arrays (+ "retro_suspect" (m,) int64), or None if there is nothing new
+        :rtype: dict or None
+        """
+        m = self.n_rows
+        retro = np.asarray(sorted(i for i in self._retro if i < n), np.int64)
+        if m <= n and not retro.size:
+            return None
+        self._retro = [i for i in self._retro if i >= n]
+        out = self._arrays(n, m) if m > n else {}
+        if retro.size:
+            out["retro_suspect"] = retro
+        return out
+
+    def table(self) -> dict:
+        """:returns: every row as arrays (FRAME_KEYS)
+        :rtype: dict
+        """
+        return self._arrays(0, self.n_rows)
+
+    def _arrays(self, a: int, b: int) -> dict:
+        r = self._rows
+        K = self.K
+        out = {}
+        for key in FRAME_KEYS:
+            v = r[key][a:b]
+            if key == "dist":
+                out[key] = np.asarray(v, float).reshape(-1, K)
+            elif key == "offset_mm":
+                out[key] = np.asarray(v, float).reshape(-1, 3)
+            elif key == "board_vals":
+                out[key] = np.asarray(v, np.float32).reshape((-1,) + (np.shape(v[0]) if v else (34, array_io.N_DPROC_F)))
+            elif key in ("valid", "want", "fire", "suspect", "fault"):
+                out[key] = np.asarray(v, bool)
+            elif key in ("host_t", "decide_t"):
+                out[key] = np.asarray(v, float)
+            else:
+                out[key] = np.asarray(v, np.int64)
+        return out
+
+    def summary(self) -> dict:
+        """:returns: dose and time summary, JSON-able
+        :rtype: dict
+        """
+        return {"arm": self.arm, "frames": self.n_rows, "fires": int(self.n_fired), "dose_complete": bool(self.done),
+                "treatment_time_s": float(self.t_done - self.t_first) if self.done else None,
+                "first_frame_t": float(self.t_first), "done_t": float(self.t_done), "done_frame": int(self.f_done),
+                "stop_reason": self.stop_reason or ("dose complete" if self.done else ""),
+                "pulses_per_loc": self.ppl, "n_locs": self.n_locs, "max_gap_seen_s": float(self.max_gap_seen_s),
+                "count_min": int(self.counts.min()), "count_max": int(self.counts.max()),
+                "seed_fires": int(self.seed_counts.sum()), "faults": list(self.faults),
+                "suspect_frames": int(sum(self._rows["suspect"]))}
+
+
+def make_poll(ctrl: Controller, trajectory, stop_arm_at_dose: bool = STOP_ARM_AT_DOSE):
+    """The treatment phase's session poll hook (mref.TreatProgram.poll): the arm's path ending
+    stops the run; with ``stop_arm_at_dose`` a finished dose ends the arm stream inside the next
+    dwell at home (so the arm stops at home, not mid-breath). Path time is measured from the
+    worker's first setpoint (arm_io.ArmWorker.t_first), not from the first poll.
+
+    :param ctrl: the controller
+    :type ctrl: Controller
+    :param trajectory: the treatment path (meta "segments")
+    :type trajectory: geometry.Trajectory
+    :param stop_arm_at_dose: end the stream at a dwell once done
+    :type stop_arm_at_dose: bool
+    :returns: poll(worker)
+    :rtype: callable
+    """
+    import time
+    dwell = [(g["t0_s"] + DWELL_STOP_MARGIN_S, g["t1_s"] - DWELL_STOP_MARGIN_S)
+             for g in trajectory.meta.get("segments", []) if g["kind"] == "dwell"]
+    st: dict = {"stopped": False}
+
+    def poll(worker) -> None:
+        if not worker.alive():
+            ctrl.request_stop("arm path ended")
+            return
+        t0 = getattr(worker, "t_first", np.nan)
+        if stop_arm_at_dose and ctrl.done and not st["stopped"] and np.isfinite(t0):
+            e = time.perf_counter() - t0
+            if any(a <= e <= b for a, b in dwell):
+                worker.request_stop()
+                st["stopped"] = True
+    return poll
+
+
+# ---- planning ------------------------------------------------------------------------------------
+def frame_budget(ps: dict, event: array_io.EventSpec | None = None) -> dict:
+    """The frame: the interrogation command at its minimum (+ INTERROG_MARGIN_S), so the treatment
+    pulse follows the measurement as closely as the host turnaround allows; the rest of the
+    period comes after the treatment pulse (or idles on a withheld frame).
+
+    :param ps: parameter set
+    :type ps: dict
+    :param event: interrogation (None: array_io.interrogation_event())
+    :type event: EventSpec or None
+    :returns: frame period, interrogation and treatment slots, s
+    :rtype: dict
+    :raises ValueError: the frame period leaves no time after the interrogation
+    """
+    event = event or array_io.interrogation_event()
+    T = 1.0 / ps["frame_prf_hz"]
+    ti = event.min_duration_s + INTERROG_MARGIN_S
+    if T - ti <= 0:
+        raise ValueError(f"frame period {T * 1e3:.3f} ms <= interrogation {ti * 1e3:.3f} ms")
+    return {"frame_period_s": T, "treat_slot_s": T - ti, "interrog_slot_s": ti}
+
+
+def treat_breaths(arm: str, ps: dict, n_locs: int, period_s: float = BR.RESP_PERIOD_S, frac: float = 1.0) -> int:
+    """Breaths of the treatment path: expected treatment time (N x PULSES_PER_LOC fires at the frame
+    rate and DUTY_GUESS[arm]) x TIME_MARGIN.
+
+    :param arm: arm
+    :type arm: str
+    :param ps: parameter set
+    :type ps: dict
+    :param n_locs: cube locations
+    :type n_locs: int
+    :param period_s: nominal breath, s
+    :type period_s: float
+    :param frac: fraction of the dose still to give (--resume-from)
+    :type frac: float
+    :returns: breaths
+    :rtype: int
+    """
+    t = frac * n_locs * ps["pulses_per_loc"] / (ps["frame_prf_hz"] * DUTY_GUESS[arm])
+    return max(1, math.ceil(t * TIME_MARGIN / period_s))
+
+
+def build_phases(refs: dict, arm: str, variant: str, ps: dict, expected_boards: np.ndarray,
+                 breaths: int | None = None, cube_m: np.ndarray | None = None, rule: str = DECISION_RULE,
+                 initial_counts: np.ndarray | None = None, one_shot: bool | None = None
+                 ) -> tuple[list[session.PhaseSpec], dict, Controller]:
+    """The capture and treatment phases for one arm, plus params for the run file.
+
+    :param refs: I3 dict (load_refs / fake_references)
+    :type refs: dict
+    :param arm: "none", "gated" or "comp"
+    :type arm: str
+    :param variant: "partition" or "offset"
+    :type variant: str
+    :param ps: PARAM_SETS entry
+    :type ps: dict
+    :param expected_boards: boards that must answer (the run's channel map)
+    :type expected_boards: ndarray
+    :param breaths: treatment path breaths (None: treat_breaths)
+    :type breaths: int or None
+    :param cube_m: cube locations (None: steering.cube_locs())
+    :type cube_m: ndarray or None
+    :param rule: decision rule
+    :type rule: str
+    :param initial_counts: fires per location already given (resume_counts), (N,)
+    :type initial_counts: ndarray or None
+    :param one_shot: board-side one-shot FIRE (common/mref.py; None: mref.one_shot_supported())
+    :type one_shot: bool or None
+    :returns: (phases, params, controller)
+    :rtype: tuple
+    """
+    ev = array_io.interrogation_event()
+    home = refs["target_A_m"][0]                                                          # (3,) m, slot 0 = rest
+    lay = steering.layout(variant, refs["target_A_m"], home, cube_m)
+    if variant == "partition" and len(lay.locs_m) != lay.K * lay.n_locs:
+        raise ValueError(f"partition table has {len(lay.locs_m)} rows, not K x N = {lay.K} x {lay.n_locs}")
+    ctrl = Controller(arm, lay, refs["threshold"], ps["pulses_per_loc"], expected_boards, rule,
+                      initial_counts=initial_counts)
+    if ctrl.counts.min() >= ctrl.ppl:
+        raise ValueError("every location already has its dose (initial counts)")
+    left = float((ctrl.ppl - ctrl.counts).clip(0).sum()) / (lay.n_locs * ctrl.ppl)
+    n_breaths = breaths or treat_breaths(arm, ps, lay.n_locs, frac=left)
+    cap_tr = BR.resp_trajectory(cycles=CAPTURE_BREATHS, seed=CAPTURE_VAR_SEED)
+    tr = BR.resp_trajectory(cycles=n_breaths, seed=TREAT_VAR_SEED)
+    fb = frame_budget(ps)
+    prog = mref.TreatProgram(ev, lay.n_locs, fb["frame_period_s"], fb["treat_slot_s"], ps["treat_ct_s"],
+                             tuple(ps["treat_elements"]), variant == "offset", ctrl,
+                             upload=lambda t: steering.upload(t, lay) if t is not None else None,
+                             poll=make_poll(ctrl, tr), meta={"arm": arm, "variant": variant},
+                             locs_per_partition=lay.n_locs if variant == "partition" else None,
+                             one_shot=mref.one_shot_supported() if one_shot is None else bool(one_shot))
+    phases = [session.PhaseSpec("capture", "reference", cap_tr, [ev], CAPTURE_PRF_HZ, mode=C.MODE_MREF,
+                                settle_s=SETTLE_S, program=mref.CaptureProgram(refs["K"], make_match(refs))),
+              session.PhaseSpec("treat", "test", tr, [ev], ps["frame_prf_hz"], reference_phase="capture",
+                                mode=C.MODE_MREF, settle_s=SETTLE_S, program=prog)]
+    params = {"arm": arm, "variant": variant, "decision_rule": rule, "params": {k: v for k, v in ps.items()
+                                                                                 if k != "treat_elements"},
+              "treat_elements": list(map(int, ps["treat_elements"])), "frame_budget": fb,
+              "refs": {"path": str(refs.get("path", "")), "sha256": str(refs.get("sha256", "")), "K": refs["K"],
+                       "threshold": np.asarray(refs["threshold"]).tolist(),
+                       "target_A_m": np.asarray(refs["target_A_m"]).tolist(),
+                       "phase": np.asarray(refs["phase"]).tolist()},
+              "steering": steering.describe(lay), "capture_breaths": CAPTURE_BREATHS, "capture_prf_hz": CAPTURE_PRF_HZ,
+              "capture_var_seed": CAPTURE_VAR_SEED, "treat_breaths": n_breaths, "treat_var_seed": TREAT_VAR_SEED,
+              "sub_max_sep_frac": SUB_MAX_SEP_FRAC, "duty_guess": DUTY_GUESS, "time_margin": TIME_MARGIN,
+              "stop_arm_at_dose": STOP_ARM_AT_DOSE, "expected_boards": np.asarray(expected_boards).tolist(),
+              "flags": {"run": C.MREF_RUN_FLAG, "fire": C.MREF_FIRE_FLAG, "demo": True, "one_shot_fire": prog.one_shot,
+                        "one_shot_boards_confirmed": False},                                # no cold confirmation yet (hw_loop.py)
+              "resp": {k: tr.meta[k] for k in ("extent_m", "sign", "lag_rad", "period_s", "dwell_frac",
+                                               "amp_scale_range", "period_scale_range")}}
+    return phases, params, ctrl
+
+
+RESUME_MATCH_KEYS = ("site", "arm", "variant", "param_set")                  # must equal the previous run's
+
+
+def fault_margin(fr: dict, n_locs: int, one_shot: bool) -> np.ndarray:
+    """Fires a faulted run may have given that its log does not count (Controller docstring), as an
+    upper bound per location: +1 at every fault row's location (late resume: the delayed stamp
+    fires there; lost result: the replay fires there), and without the one-shot also +1 at the
+    previous row's location when that row logged no fire (late resume on main: the replay fires
+    the decision before it there). Over-counts a duplicate, which fires nothing extra.
+
+    :param fr: frame log (Controller.table() or the run file's frames); no "fault" = none
+    :type fr: dict
+    :param n_locs: locations
+    :type n_locs: int
+    :param one_shot: the BOARDS were confirmed to clear FIRE (params flags.one_shot_boards_confirmed);
+        the host-side flags.one_shot_fire is not enough: an older client ignores the clear (hw_loop.py)
+    :type one_shot: bool
+    :returns: extra fires per location, (n_locs,) int64
+    :rtype: ndarray
+    """
+    loc = np.asarray(fr.get("loc", np.zeros(0, np.int64)), np.int64)
+    fault = np.asarray(fr.get("fault", np.zeros(len(loc), bool)), bool)
+    fire = np.asarray(fr.get("fire", np.zeros(len(loc), bool)), bool)
+    rows = np.flatnonzero(fault)
+    extra = np.bincount(loc[rows], minlength=n_locs).astype(np.int64)
+    if not one_shot:
+        prev = rows[rows > 0] - 1
+        prev = prev[~fire[prev]]
+        extra += np.bincount(loc[prev], minlength=n_locs)
+    return extra
+
+
+def resume_counts(path: str, refs: dict, lay: steering.Layout, run: dict) -> tuple[np.ndarray, dict]:
+    """Per-location fires already given by a stopped run (``--resume-from``), so the new run gives
+    only the rest. Reads the old file only (h5py mode "r"). Counts = the old run's own seed (if it
+    was itself a resume) + its logged fires (frames/fire by loc) + fault_margin. A logged fire on a
+    suspect row may not have happened (late resume) and is counted anyway; a fire that happened
+    unlogged is covered by the margin. So a chain of resumed runs never exceeds the dose, and can
+    fall short by the faults' count.
+
+    :param path: previous treat run file
+    :type path: str
+    :param refs: this run's I3 dict
+    :type refs: dict
+    :param lay: this run's steering layout
+    :type lay: steering.Layout
+    :param run: this run's {"site", "arm", "variant", "param_set"}
+    :type run: dict
+    :returns: (counts (N,), record for params["resume"])
+    :rtype: tuple
+    :raises ValueError: another site, arm, variant, parameter set, references or steering layout, or
+        a run that never reached RunWriter.close (no closed_utc)
+    """
+    with runfile.RunFile(path) as rf:
+        if rf.attrs.get("abort_reason") == runfile.NOT_CLOSED_REASON or "closed_utc" not in rf.attrs:
+            raise ValueError(f"--resume-from: {path} was never closed (killed or crashed): up to LIVE_FLUSH_S of "
+                             "fired frames may be missing from its log, so its counts would under-count")
+        prev = json.loads(rf.attrs["params"])[EXPERIMENT]
+        fr = rf.phase("treat").frames if "treat" in rf.phase_names else {}
+    for k in RESUME_MATCH_KEYS:
+        if prev.get(k) != run[k]:
+            raise ValueError(f"--resume-from: {k} {prev.get(k)!r} there, {run[k]!r} here")
+    if prev["refs"]["sha256"] != str(refs.get("sha256", "")) or prev["refs"]["K"] != refs["K"]:
+        raise ValueError("--resume-from: the previous run used other references (I3 sha256 differs)")
+    here = json.loads(json.dumps(steering.describe(lay)))
+    if prev["steering"] != here:
+        diff = sorted(k for k in set(here) | set(prev["steering"]) if here.get(k) != prev["steering"].get(k))
+        raise ValueError(f"--resume-from: steering layout differs ({diff})")
+    seed = np.asarray(prev.get("resume", {}).get("seed_counts", [0] * lay.n_locs), np.int64)
+    fire = np.asarray(fr.get("fire", np.zeros(0, bool)), bool)
+    loc = np.asarray(fr.get("loc", np.zeros(0, np.int64)), np.int64)
+    margin = fault_margin(fr, lay.n_locs, bool(prev.get("flags", {}).get("one_shot_boards_confirmed", False)))  # (N,)
+    counts = seed + np.bincount(loc[fire], minlength=lay.n_locs) + margin                 # (N,)
+    sus = np.asarray(fr.get("suspect", np.zeros(len(fire), bool)), bool)
+    with open(path, "rb") as f:
+        sha = hashlib.sha256(f.read()).hexdigest()
+    rec = {"from": os.path.abspath(path), "from_sha256": sha, "seed_counts": counts.tolist(),
+           "prev_seed_fires": int(seed.sum()), "prev_fires": int(fire.sum()),
+           "prev_suspect_fires": int((fire & sus).sum()), "prev_fault_margin": margin.tolist()}
+    return counts, rec
+
+
+def run_channels(devices: session.Devices, calibration_path: str) -> array_io.ChannelMap:
+    """The channel map session.run will build for these devices (same calls, session.run).
+
+    :param devices: devices
+    :type devices: session.Devices
+    :param calibration_path: calibration.json
+    :type calibration_path: str
+    :returns: channels
+    :rtype: ChannelMap
+    """
+    cal = calibration.load(calibration_path, allow_dry_run=devices.arm_host is None)
+    dead = calibration.tx_dead(cal)
+    if devices.real_array:
+        return array_io.load_channel_map(tx_dead=dead)
+    return array_io.load_channel_map(max_channels=devices.n_channels, subset=devices.channel_set,
+                                     elements=devices.elements, tx_dead=dead)
+
+
+def summarize(path: str) -> dict:
+    """Read a treatment run file back: dose, time, decisions. For a resumed run the counts include
+    the seed (params["resume"]["seed_counts"]) and treatment_time_s is this file's part only.
+
+    :param path: run file
+    :type path: str
+    :returns: summary
+    :rtype: dict
+    """
+    with runfile.RunFile(path) as rf:
+        fr = rf.phase("treat").frames if "treat" in rf.phase_names else {}
+        aborted = bool(rf.attrs.get("aborted"))
+        params = json.loads(rf.attrs["params"])[EXPERIMENT]
+    out = {"path": path, "aborted": aborted, "frames": int(len(fr.get("frame", [])))}
+    if not out["frames"]:
+        return out
+    fire, sel = fr["fire"], fr["selected"]
+    out.update(fires=int(fire.sum()), fire_fraction=float(fire.mean()), invalid=int((~fr["valid"]).sum()),
+               selected_hist=np.bincount(sel[sel >= 0], minlength=params["refs"]["K"]).tolist(),
+               frame_rate_hz=float((len(fr["host_t"]) - 1) / (fr["host_t"][-1] - fr["host_t"][0]))
+               if len(fr["host_t"]) > 1 else None)
+    ppl = params["params"]["pulses_per_loc"]
+    n = params["steering"]["n_locs"]
+    seed = np.asarray(params.get("resume", {}).get("seed_counts", [0] * n), np.int64)
+    counts = seed + np.bincount(fr["loc"][fire], minlength=n)
+    sus = fr.get("suspect", np.zeros(len(fire), bool))
+    out.update(dose_complete=bool(counts.min() >= ppl), count_min=int(counts.min()), count_max=int(counts.max()),
+               seed_fires=int(seed.sum()), suspect_frames=int(sus.sum()), suspect_fires=int((sus & fire).sum()))
+    if out["dose_complete"]:
+        last = int(np.flatnonzero(fire)[-1])
+        out["treatment_time_s"] = float(fr["host_t"][last] - fr["host_t"][0])
+    return out
+
+
+def print_plan(refs: dict, arm: str, variant: str, ps: dict, breaths: int | None) -> None:
+    """What the run would do (no device is touched).
+
+    :rtype: None
+    """
+    ev = array_io.interrogation_event()
+    lay = steering.layout(variant, refs["target_A_m"], refs["target_A_m"][0])
+    fb = frame_budget(ps)
+    n_b = breaths or treat_breaths(arm, ps, lay.n_locs)
+    cap = BR.resp_trajectory(cycles=CAPTURE_BREATHS, seed=CAPTURE_VAR_SEED)
+    tr = BR.resp_trajectory(cycles=n_b, seed=TREAT_VAR_SEED)
+    n_cap = int(cap.duration_s * CAPTURE_PRF_HZ)
+    fires = lay.n_locs * ps["pulses_per_loc"]
+    print(f"references: K = {refs['K']} from {refs.get('path')}; thresholds {np.round(refs['threshold']).tolist()}")
+    print(f"cube: {lay.n_locs} locations, {steering.CUBE_MM.tolist()} mm, pitch {np.round(steering.PITCH_MM, 2).tolist()} mm; "
+          f"variant {variant}: {len(lay.locs_m)} uploaded")
+    print(f"capture: {CAPTURE_BREATHS} breaths, {cap.duration_s:.1f} s, {n_cap} pulses at {CAPTURE_PRF_HZ:g} Hz "
+          f"(board fits {array_io.board_max_iterations([ev])})")
+    print(f"frame: {fb['frame_period_s'] * 1e3:.2f} ms = interrogation {fb['interrog_slot_s'] * 1e3:.2f} ms "
+          f"(needs {ev.min_duration_s * 1e3:.2f}) + treatment {fb['treat_slot_s'] * 1e3:.2f} ms; + host turnaround")
+    print(f"dose: {ps['pulses_per_loc']} per location, {fires} fires; at {ps['frame_prf_hz']:g} Hz and duty "
+          f"{DUTY_GUESS[arm]:g}: ~{fires / ps['frame_prf_hz'] / DUTY_GUESS[arm]:.0f} s")
+    print(f"treatment path: {n_b} breaths, {tr.duration_s:.0f} s (x{TIME_MARGIN:g} margin); peak speed "
+          f"{tr.meta['peak_speed_m_s'] * 1e3:.1f} mm/s, accel {tr.meta['peak_accel_m_s2']:.3f} m/s^2")
+    print(f"param set chosen: {ps['chosen']}")
+
+
+def main(argv: list[str] | None = None) -> str | None:
+    """Run one arm.
+
+    :param argv: command line (default sys.argv[1:])
+    :type argv: list of str or None
+    :returns: run-file path (None for --plan)
+    :rtype: str or None
+    """
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    session.add_device_args(ap)
+    ap.add_argument("--refs", default=None, help="I3 references file (.npz, references.py)")
+    ap.add_argument("--fake-refs", type=int, default=None, metavar="K",
+                    help="dry run only: build K references from the synthetic phantom instead of --refs")
+    ap.add_argument("--arm", choices=ARMS, required=True)
+    ap.add_argument("--variant", choices=steering.VARIANTS, required=True)
+    ap.add_argument("--params", choices=tuple(PARAM_SETS), required=True, help="parameter set (D3)")
+    ap.add_argument("--site", default="site", help="label in the file name")
+    ap.add_argument("--breaths", type=int, default=None, help="treatment path breaths (default: treat_breaths)")
+    ap.add_argument("--out-dir", default=None, help="directory for the run file (default save_data/<day>)")
+    ap.add_argument("--plan", action="store_true", help="print the plan, run nothing")
+    ap.add_argument("--resume-from", default=None, metavar="RUN",
+                    help="continue a stopped run: seed the per-location counts from its fire log (resume_counts)")
+    args = ap.parse_args(argv)
+    if (args.refs is None) == (args.fake_refs is None):
+        ap.error("give exactly one of --refs and --fake-refs")
+    if args.fake_refs is not None and (args.array or args.power_supply):
+        ap.error("--fake-refs is for the synthetic array only")
+    if any(ch in args.site for ch in "_/ "):
+        ap.error("--site must not contain '_', '/' or spaces")
+    ps = PARAM_SETS[args.params]
+    devices = session.devices_from_args(args)
+    if devices.real_array and not ps["chosen"]:
+        ap.error(f"parameter set {args.params!r} is still PLACEHOLDER (chosen = False at the top of treat.py)")
+    if devices.real_array and not mref.one_shot_supported():
+        if args.params == "cavitate":
+            ap.error("cavitating run refused: the imported sukesChip has no one-shot FIRE "
+                     "(beginSyncCmd(clear_user_flag_after=)); a timeout replay could fire an uncounted pulse "
+                     "at stale steering (common/mref.py). Use the partition branch.")
+        print("WARNING: no one-shot FIRE in the imported sukesChip; a timeout replay can fire one uncounted "
+              "no_cavitate pulse at the previous frame's steering (common/mref.py)", flush=True)
+    if devices.arm_host is None:
+        devices.fake_arm = {"noise_m": DRY_ARM_NOISE_M}
+    if args.refs is not None:
+        try:
+            refs = load_refs(args.refs, site=args.site)
+        except ValueError as exc:
+            ap.error(str(exc))
+        el = np.asarray(refs.get("element", []), int)
+        if not devices.real_array and el.size and np.all(el >= 0) and args.channels is None:
+            devices.elements = el                                                         # synthetic: the I3 channels
+    channels = run_channels(devices, args.calibration)
+    if args.fake_refs is not None:
+        from common.synthetic import SyntheticModel
+        if devices.synthetic_model is None:
+            el_t = array_io.load_element_table()
+            ok = ~el_t["bad_tx"]
+            ok[list(channels.tx_dead)] = False
+            devices.synthetic_model = SyntheticModel(channels.xyz_m, channels.sync_lag, el_t["xyz_m"], ok,
+                                                     seed=devices.seed, scale_event=array_io.interrogation_event())
+        refs = fake_references(devices.synthetic_model, channels, args.fake_refs, seed=devices.seed)
+    el = np.asarray(refs.get("element", []), int)
+    if el.size and np.all(el >= 0) and not np.array_equal(el, channels.element):
+        ap.error("the I3 references were recorded on other channels than this run stores")
+    if args.plan:
+        print_plan(refs, args.arm, args.variant, ps, args.breaths)
+        return None
+    seed, resume = None, None
+    if args.resume_from:
+        lay = steering.layout(args.variant, refs["target_A_m"], refs["target_A_m"][0])
+        seed, resume = resume_counts(args.resume_from, refs, lay, {"site": args.site, "arm": args.arm,
+                                                                   "variant": args.variant, "param_set": args.params})
+        print(f"resuming {args.resume_from}: {int(seed.sum())} fires already given "
+              f"({resume['prev_suspect_fires']} on suspect frames)", flush=True)
+    phases, params, ctrl = build_phases(refs, args.arm, args.variant, ps, np.unique(channels.board), args.breaths,
+                                        initial_counts=seed)
+    params.update(site=args.site, param_set=args.params)
+    if resume is not None:
+        params["resume"] = resume
+    tag = f"{args.site}_{args.arm}_{args.variant}_{args.params}"
+    if args.out:
+        out = args.out
+    else:
+        out = runfile.new_run_path(EXPERIMENT, tag, directory=args.out_dir)            # --out-dir as given, no day folder
+    if os.path.exists(out):
+        ap.error(f"{out} exists; run files are never overwritten")
+    print(f"{tag}: capture {phases[0].trajectory.duration_s:.0f} s, treatment path {phases[1].trajectory.duration_s:.0f} s "
+          f"-> {out}", flush=True)
+    params["out_dir"] = os.path.dirname(os.path.abspath(out))
+    print(f"[out] {params['out_dir']}", flush=True)
+    path = session.run(EXPERIMENT, phases, devices, args.calibration, out, params={EXPERIMENT: params})
+    s = {**ctrl.summary(), **summarize(path)}
+    print(json.dumps(s, indent=1, default=str), flush=True)
+    return path
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

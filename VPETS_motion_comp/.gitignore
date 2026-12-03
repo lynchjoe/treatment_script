@@ -1,0 +1,5 @@
+# Bench-check output (hw_*.py) and imaging clips: data, never tracked.
+checkout/
+*.mp4
+*.appapi
+*.ge.json
