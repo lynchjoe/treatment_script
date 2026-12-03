@@ -5,7 +5,7 @@ copied from the worktree `~/research/sukesChip-partitions` (branch `vpets-motion
 Base commit for both: `fd36150`, client `2b52b87`.
 
 ```bash
-git -C ~/research/sukesChip diff --cached                      # host: 29 files, +1909 / -99
+git -C ~/research/sukesChip diff --cached                      # host: 32 files, +2022 / -124
 git -C ~/research/sukesChip/histotripsy/client diff --cached   # client (C): 9 files, +217 / -33
 ```
 
@@ -38,48 +38,36 @@ Two terms used throughout:
   resume sees it a second time.
 
 ```mermaid
-flowchart LR
+flowchart TB
   classDef api fill:#e8f1fb,stroke:#4a7ab5,color:#1d3557
   classDef be fill:#eef7ee,stroke:#4f8a4f,color:#1f3d1f
   classDef cl fill:#fdf3e6,stroke:#c07a2c,color:#4a2c0a
-  classDef feat fill:#ffffff,stroke:#555,stroke-width:2px,color:#222
 
-  A["A · partitions"]:::feat
-  B["B · one-shot clear"]:::feat
-  C["C · result stamps"]:::feat
-
-  subgraph HOST["Host API  (histotripsy/)"]
-    direction TB
-    H1["arrayServer.py<br/>setSteeringLocPartitionParams<br/>setActiveSteeringPartition"]:::api
-    H2["domain/commands.py<br/>beginSyncCmd kwargs"]:::api
-    H3["domain/models.py<br/>Sync / Loop / fireAt checks"]:::api
-    H4["plotting/feedback.py<br/>steerToPartition"]:::api
-    H5["clientObjects/<br/>constants · structures"]:::api
+  subgraph FA["A · steering partitions"]
+    direction LR
+    A1["<b>host</b><br/>arrayServer.py<br/>models.py · feedback.py"]:::api
+    A2["<b>backend</b><br/>ArrayAndSocketDefs…py<br/>PhaseLocDataOpMsgs.py<br/>InteractiveCmdMsgs.py"]:::be
+    A3["<b>client</b><br/>tx_funcs.h<br/>control_struct_*.h<br/>enet_message_handler_funcs.h"]:::cl
+    A1 --> A2 --> A3
   end
 
-  subgraph BACK["Backend  (histotripsy/backend/)"]
-    direction TB
-    B1["ArrayAndSocketDefs…py<br/>clear on connect"]:::be
-    B2["PhaseLocDataOpMsgs.py<br/>partition validation"]:::be
-    B3["InteractiveCmdMsgs.py<br/>partIdx check"]:::be
+  subgraph FB["B · one-shot flag clear"]
+    direction LR
+    B1["<b>host</b><br/>commands.py · models.py<br/>constants.py"]:::api
+    B2["<b>backend</b><br/>(passes through)"]:::be
+    B3["<b>client</b><br/>program_execution_handler.h<br/>enet_message_handler_funcs.h<br/>structure_defs.h"]:::cl
+    B1 --> B2 --> B3
   end
 
-  subgraph CLIENT["Client  (histotripsy/client/, C)"]
-    direction TB
-    C1["tx_funcs.h<br/>partition setup · row offsets"]:::cl
-    C2["control_struct_*.h<br/>build-time bounds"]:::cl
-    C3["enet_message_handler_funcs.h<br/>resume handling"]:::cl
-    C4["program_execution_handler.h<br/>clear · stamp"]:::cl
-    C5["structure_defs.h<br/>structs · header"]:::cl
+  subgraph FC["C · result stamps"]
+    direction LR
+    C1["<b>host</b><br/>commands.py · models.py<br/>constants.py · structures.py"]:::api
+    C2["<b>backend</b><br/>(forwards by sizeof)"]:::be
+    C3["<b>client</b><br/>program_execution_handler.h<br/>rcv_funcs.h · structure_defs.h"]:::cl
+    C1 --> C2 --> C3
   end
 
-  A --> H1 & H3 & H4
-  A --> B1 & B2 & B3
-  A --> C1 & C2 & C3
-  B --> H2 & H3
-  B --> C3 & C4
-  C --> H2 & H5
-  C --> C4 & C5
+  FA ~~~ FB ~~~ FC
 ```
 
 ---
@@ -148,7 +136,7 @@ sequenceDiagram
   Note over BE: refuses if rows past the table,<br/>or a built fire doesn't cover the new rows
   BE->>BD: partitions
   S->>BE: build program, fireAt(loc=loop), loop endVal = N
-  Note over BE: refuses endVal > N;<br/>records the fire and the rows it covers
+  Note over BE: refuses endVal > N,<br/>records the fire and the rows it covers
   BE->>BD: commands (bounds over all K partitions)
   S->>BE: executeCommand
   loop every frame
@@ -195,14 +183,14 @@ sequenceDiagram
   BD->>H: result f-1
   H->>BE: resume no.35 (FIRE=1)
   BE->>BD: resume no.35
-  BD->>BD: treat pulse fires
-  BD->>BD: clear_user_flag_after → FIRE=0
+  Note over BD: treat pulse fires
+  Note over BD: clear_user_flag_after → FIRE=0
   Note over BD: frame f
   BD->>BE: result f (delayed)
   Note over BE: array timeout (≥ 2 s)
   BE->>BD: REPLAY resume no.35
   Note over BD: counter 35 ≤ 35: already counted<br/>release hold, skip flag write
-  BD->>BD: FIRE still 0 → idle, no pulse
+  Note over BD: FIRE still 0 → idle, no pulse
 ```
 
 Before the change, the last two steps were "FIRE=1 re-applied → treat pulse fires", with
@@ -282,6 +270,33 @@ Client: `structure_defs.h` (header fields, `SYNCCommand_t.stamp_loop`/`stamp_loo
 `commands.py`/`models.py` (kwarg, refuse if the client lacks the feature bit). The backend
 already forwards results by `sizeof`, so it needed no change.
 
+### 4b. Connect-time refusal of an old client
+
+Because the header size changes for every data-proc result, a host with this change must not
+talk to a board running the old client. The client already reports feature bits in its answer
+to the staged-modify probe (`backend/StagedModify.py probe`, sent at the end of `setupArray`).
+Now:
+
+```mermaid
+flowchart LR
+  classDef ok fill:#eef7ee,stroke:#4f8a4f,color:#1f3d1f
+  classDef bad fill:#fbe9e9,stroke:#b54a4a,color:#5a1d1d
+  classDef step fill:#e8f1fb,stroke:#4a7ab5,color:#1d3557
+
+  P["probe every board<br/>(0.3 s window)"]:::step
+  F{"every board answered<br/>with DPROC_STAMP?"}:::step
+  Y["isSetup = True<br/>connect succeeds"]:::ok
+  N["ERROR reply naming the boards<br/>initialVars() closes sockets<br/>host exits: 'boardConfig.py &lt;array&gt; recompile'"]:::bad
+  P --> F
+  F -- yes --> Y
+  F -- "no: old client, or no answer" --> N
+```
+
+Where: `dprocStampRefusal` and its call in `setupArray` (`ArrayAndSocketDefsAndSetupFunctions.py`);
+`StagedModify.probe` now also keeps `array.clientFeaturesByBoard`, so the message can name
+which board is old. The fake boards in `tests/fakeboard/board.py` now report the stamp bit by default.
+`test_an_older_client_keeps_the_rendezvous` became `test_a_board_that_does_not_answer_the_probe_is_refused`.
+
 ---
 
 ## 5. What it impacts outside this experiment
@@ -292,7 +307,7 @@ flowchart LR
   classDef mid fill:#fdf3e6,stroke:#c07a2c,color:#4a2c0a
   classDef lo fill:#eef7ee,stroke:#4f8a4f,color:#1f3d1f
 
-  X1["68-byte result header"]:::hi --> Y1["EVERY data-proc run:<br/>host + client must be<br/>redeployed together"]:::hi
+  X1["68-byte result header"]:::hi --> Y1["EVERY connect:<br/>an old client is refused,<br/>so redeploy host + client together"]:::hi
   X2["clear on connect"]:::mid --> Y2["any script relying on<br/>partitions left from an<br/>earlier session"]:::mid
   X3["bad partition index fatal"]:::mid --> Y3["examples/11_feedback.py,<br/>anything calling<br/>steerToPartition"]:::mid
   X4["counted resume skips<br/>flag write"]:::lo --> Y4["programs using user flags<br/>through replays: level<br/>flags unchanged"]:::lo
@@ -301,7 +316,8 @@ flowchart LR
 
 | Change | Who is affected | Risk |
 |---|---|---|
-| Header 60 → 68 bytes | Every program that uses data processing (VPETS, cavitation detection, any `onDataProcRes`), not only stamped ones. | **High until both sides are redeployed.** An old client's TCP results are misread and its UDP results dropped by a new host. Nothing checks this at connect yet; only `stamp_loop=` refuses on a missing feature bit (via the existing `array.clientFeatures` handshake, `backend/StagedModify.py`). A connect-time refusal is an open option. |
+| Header 60 → 68 bytes | Every program that uses data processing (VPETS, cavitation detection, any `onDataProcRes`), not only stamped ones. | **High until both sides are redeployed**, but no longer silent: `connectToFpgas` now refuses any board that lacks `CLIENT_FEATURE_DPROC_STAMP` or does not answer the feature probe (section 4b). Without that check, a new host would misread an old client's TCP results and drop its UDP ones. |
+| Connect refused without the stamp feature, or without a probe answer | Every connect. A board that misses the 0.3 s probe window now fails the whole connect instead of falling back to the rendezvous for modifies, so that fallback is unreachable at connect. | Medium. A retry of the probe for silent boards before refusing is proposed, not built. |
 | Partitions cleared on connect | Scripts that set partitions in one session and expected them in the next. | Low; previously undefined behaviour. |
 | Out-of-range partition index fatal on the board; host raises `ValueError`/`CommandValidationError` first | `steerToPartition` callers; `setActiveSteeringPartition` callers (no longer disconnect). | Low; it used to misfire at partition 0. The `steering_partition_256_truncates` golden is removed because 256 is now refused. |
 | Counted resume no longer re-applies its user flag | Anything using `RESUME_FLAGS_SET_USER_FLAG` through a timeout replay. | Low for level flags. `BREAK_LOOP_UNSET_FLAGS` on a counted replay is unchanged (pre-existing). |
@@ -333,7 +349,12 @@ flowchart LR
 
 - Native harness passes, covering partition reads with `mem_idx0` 0 and 5, a switch every frame,
   wrap, withheld iterations, the stamp index and counter reset, and the one-shot clear.
-- Host suite: 1112 passed. 107 fail both before and after the change: 103 fake-board tests that need
-  loopback aliases this Mac lacks, plus 4 known macOS baseline failures.
+- Host suite: 1114 passed, 108 failed. Of the failures, 104 are fake-board tests that need loopback
+  aliases this Mac lacks, and 4 are known macOS baseline failures. The two new unit tests for the
+  connect refusal pass.
+- **Not run anywhere yet:** the four fake-board tests edited or added for the connect refusal
+  (`test_a_board_that_does_not_answer_the_probe_is_refused`, `test_a_client_without_the_dproc_stamp_is_refused`,
+  `test_hil_after_loop_scheduled_flush_reaches_the_boards`, `test_hil_after_loop_old_client_is_refused`).
+  They need a machine with the 127.0.0.10x loopback aliases.
 - **Nothing has run on boards.** The first hardware step is `steering_partition_check.py`
   (cold), then `VPETS_motion_comp/hw_oneshot.py` (cold), then `hw_loop.py`.
