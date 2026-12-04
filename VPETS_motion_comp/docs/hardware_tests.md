@@ -51,7 +51,7 @@ Options:
 - **(b)** In the cold hw_loop only, give the treatment command a receive and save its bulk record:
   the bulk preamble still carries `acq_steering_locs`, the location the board actually used.
 
-This is a design decision for Joseph, and it is not built.
+**Decided (December 2026): (a).** No board readback of steering is built; steering is first verified physically, in H7 and H11.
 
 ## 2. The GE on Linux (no array)
 
