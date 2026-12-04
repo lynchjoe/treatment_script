@@ -71,20 +71,26 @@ f+1's location got a fire it does not count.
 
 The controller cannot tell these apart. It sets "fault" on the detecting row and marks it, the
 row before and the row after "suspect" (treat.Controller); treat.fault_margin bounds the
-unlogged fires for --resume-from so a resumed chain cannot exceed the dose. The result header does not say which loop location the boards were at: the
-interrogation is fixed-location, so the header's steering_loc is its own fixed location and
-steering_idx BULK_STEERING_IDX_FIXED (client program_execution_handler.h:1509-1519); and
-``plsN`` follows ``dproc_plsn``, which is the last LOOP-steered fire's index and stale on a
-withheld frame (structure_defs.h:585-592). So frame f = location f mod N is not checked against
-the boards; the gap stop is what bounds a shift. With ``TreatProgram.stamp``
+unlogged fires for --resume-from so a resumed chain cannot exceed the dose.
+
+Without a stamp the result does not say which loop location the boards were at: the data-proc
+header's steering_loc is the command's commanded location, copied at arm time (SC client
+program_execution_handler.h:1528), so for the fixed-location interrogation it is that fixed
+location, not the loop's (board ops 6/7 overwrite it with cav-detect counters, SC client
+data_processing_funcs.h:1537, :1573). ``plsN`` follows ``dproc_plsn``, the last LOOP-steered fire's index,
+stale on a withheld frame (structure_defs.h:585-592). So frame f = location f mod N is not checked
+against the boards; the gap stop is what bounds a shift. With ``TreatProgram.stamp``
 (sukesChip partition branch, client with CLIENT_FEATURE_DPROC_STAMP) the interrogation sync is
 built with ``stamp_loop``: every board's result header then carries stamp_loop_idx (the location
 loop's counter, i.e. the location within the partition) and stamp_count (its stamped results
-since executeCommand). treat.Controller.check_stamps requires both equal across boards and equal
+since executeCommand), overlaid on the header's steering_loc bytes (so a stamped result no longer carries the
+commanded location; the bulk preamble BULKPulsePreamble_t still does), and stamp_flags bit 0
+(config.STAMP_FLAG_PRESENT) set; the header stays 60 bytes. treat.Controller.check_stamps requires both equal across boards and equal
 to the host's f mod N and f + 1, so a lost or duplicated result, a board lagging or skipping a
 frame, or a stale counter stops the run on the first mismatched frame. Without it, frame f =
 location f mod N is assumed and only the gap stop bounds a shift. No sync built here is ever
-modified (modifySyncCmd with clear would drop stamp_loop and clear_user_flag_after).
+modified: on the boards modifySyncCmd(clear_all=1) would drop stamp_loop and
+clear_user_flag_after, and sukesChip refuses it on such a sync.
 
 Untested on hardware: everything here. See DESIGN.md 8 and hw_refs.py / hw_loop.py.
 """
@@ -467,13 +473,15 @@ def init_flags(t) -> None:
 
 # ---- synthetic counterparts -------------------------------------------------------------------
 def _syn_stamps(bv: np.ndarray, s: int, frame: int, prog: TreatProgram, lag: dict, stale: dict,
-                bcount: dict) -> tuple[np.ndarray, np.ndarray]:
-    """One frame's emulated board stamps (stamp_loop_idx, stamp_count), -1 = no header, 0 / 0 when
-    the program is unstamped. ``lag`` {board: f0}: from frame f0 the board reports the previous
-    frame's stamp; ``stale`` {board: f0}: its counter does not advance at frame f0."""
+                bcount: dict, bare: dict | None = None) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """One frame's emulated board stamps (stamp_loop_idx, stamp_count, stamp_flags), -1 = no
+    header, 0 / 0 / 0 when the program is unstamped. ``lag`` {board: f0}: from frame f0 the board
+    reports the previous frame's stamp; ``stale`` {board: f0}: its counter does not advance at
+    frame f0; ``bare`` {board: f0}: its header at frame f0 is unstamped (stamp_flags 0)."""
     nb = len(bv)
     have = np.isfinite(np.asarray(bv, float)).any(axis=1)
     idx, cnt = np.full(nb, -1, np.int64), np.full(nb, -1, np.int64)
+    flg = np.where(have, C.STAMP_FLAG_PRESENT, -1).astype(np.int64)
     for b in np.flatnonzero(have):
         b = int(b)
         if stale.get(b) != frame:
@@ -481,9 +489,11 @@ def _syn_stamps(bv: np.ndarray, s: int, frame: int, prog: TreatProgram, lag: dic
         late = b in lag and frame >= lag[b]
         idx[b] = ((s - 1) % prog.n_locs) if late else s
         cnt[b] = bcount.get(b, 0) - (1 if late else 0)
+        if (bare or {}).get(b) == frame:
+            idx[b], cnt[b], flg[b] = 0, 0, 0
     if not prog.stamp:
-        idx[have], cnt[have] = 0, 0
-    return idx, cnt
+        idx[have], cnt[have], flg[have] = 0, 0, 0
+    return idx, cnt, flg
 
 
 def run_comp_synthetic(src, name: str, prog: TreatProgram, n_frames: int, rng: np.random.Generator,
@@ -497,7 +507,7 @@ def run_comp_synthetic(src, name: str, prog: TreatProgram, n_frames: int, rng: n
 
     Resumes are a FIFO: each frame's hold consumes the oldest unconsumed stamp. Faults, from
     ``prog.meta["syn_faults"]`` = {"lose": frames, "duplicate": frames, "late_resume": frames}
-    (board frame indices), "stamp_lag" {board: frame} and "stamp_stale" {board: frame} (_syn_stamps).
+    (board frame indices), "stamp_lag", "stamp_stale" and "stamp_unflagged" {board: frame} (_syn_stamps).
     A late resume: the result reaches the controller on time but its stamp
     is held up past the timeout, so the replay releases that frame (levels unchanged) and the stamp
     lands on the next frame's hold, as does every later one.
@@ -558,6 +568,7 @@ def run_comp_synthetic(src, name: str, prog: TreatProgram, n_frames: int, rng: n
     late = set(faults.get("late_resume", ()))
     lag = {int(b): int(f0) for b, f0 in (faults.get("stamp_lag") or {}).items()}       # board -> from frame
     stale = {int(b): int(f0) for b, f0 in (faults.get("stamp_stale") or {}).items()}   # board -> at frame
+    bare = {int(b): int(f0) for b, f0 in (faults.get("stamp_unflagged") or {}).items()}  # board -> at frame
     bcount: dict = {}
     pending: list = []
     stalls = src.loop_stalls
@@ -574,7 +585,7 @@ def run_comp_synthetic(src, name: str, prog: TreatProgram, n_frames: int, rng: n
                 p, R = src._states(np.array([tf]))
                 w = src.model.render(ev, p, R, rng=rng)
                 bv = board_multi_norms(w, refs, src.channels)[0]
-                bst = _syn_stamps(bv, s, frame, prog, lag, stale, bcount)
+                bst = _syn_stamps(bv, s, frame, prog, lag, stale, bcount, bare)
                 if frame not in lose:
                     pending.append(ctrl.on_frame(t_res, frame, bv, bst))
                     if frame in dup:

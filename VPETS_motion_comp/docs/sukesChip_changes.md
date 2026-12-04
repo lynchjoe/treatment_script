@@ -5,12 +5,12 @@ copied from the worktree `~/research/sukesChip-partitions` (branch `vpets-motion
 Base commit for both: `fd36150`, client `2b52b87`.
 
 ```bash
-git -C ~/research/sukesChip diff --cached                      # host: 32 files, +2022 / -124
-git -C ~/research/sukesChip/histotripsy/client diff --cached   # client (C): 9 files, +217 / -33
+git -C ~/research/sukesChip diff --cached                      # host: 31 files, +2120 / -102
+git -C ~/research/sukesChip/histotripsy/client diff --cached   # client (C): 9 files, +248 / -34
 ```
 
 About 60 % of the host lines are tests and the native harness. The production change is
-roughly 400 host lines and 217 client lines.
+roughly 450 host lines and 250 client lines.
 
 ---
 
@@ -61,8 +61,8 @@ flowchart TB
 
   subgraph FC["C · result stamps"]
     direction LR
-    C1["<b>host</b><br/>commands.py · models.py<br/>constants.py · structures.py"]:::api
-    C2["<b>backend</b><br/>(forwards by sizeof)"]:::be
+    C1["<b>host</b><br/>commands.py · models.py<br/>constants.py · structures.py<br/>wire_check.py"]:::api
+    C2["<b>backend</b><br/>BufferCmdStructMsgs.py<br/>(ops 6/7 check)"]:::be
     C3["<b>client</b><br/>program_execution_handler.h<br/>rcv_funcs.h · structure_defs.h"]:::cl
     C1 --> C2 --> C3
   end
@@ -213,20 +213,37 @@ value the board already holds was the only other effect, and that is what is ski
 
 ### What changes on the wire
 
-`DATAProcResultHeaderMsg_t` grows from **60 to 68 bytes**. Two `uint32` fields are appended,
-so every existing offset is unchanged:
+The header stays **60 bytes**, so a board on the old client and a host on the old code see
+exactly the bytes they always did. The stamp reuses two parts of the existing header:
 
 ```mermaid
 flowchart LR
   classDef old fill:#f2f2f2,stroke:#999,color:#444
   classDef new fill:#fdf3e6,stroke:#c07a2c,color:#4a2c0a,stroke-width:2px
 
-  H0["bytes 0-19<br/>header_case · host_data_ops ·<br/>exec_flags · steering_loc"]:::old
-  H1["bytes 20-59<br/>f[0..9]<br/>(the K L2 distances)"]:::old
-  H2["byte 60<br/>stamp_loop_idx"]:::new
-  H3["byte 64<br/>stamp_count"]:::new
+  H0["bytes 0-6<br/>header_case · subcase ·<br/>data type · host_data_ops ·<br/>exec_flags · accumulator_id"]:::old
+  H1["byte 7<br/>stamp_flags<br/>(was blnk8, never written)"]:::new
+  H2["bytes 8-19 · union<br/>steering_loc (x, y, z floats)<br/><b>or</b><br/>stamp_loop_idx @8 · stamp_count @12 ·<br/>stamp_reserved @16"]:::new
+  H3["bytes 20-59<br/>f[0..9]<br/>(the K L2 distances)"]:::old
   H0 --- H1 --- H2 --- H3
 ```
+
+- **`stamp_flags`** bit 0 (`DPROC_STAMP_FLAG_SET`) says which half of the union the bytes hold.
+  Old clients never write byte 7, so it reads 0 from them.
+- **What the stamp displaces.** At arm time every non-accumulator command copies its
+  *commanded* location into the header's `steering_loc` (`program_execution_handler.h:1528`).
+  Board data ops 6 and 7 then overwrite it with cavitation-detect counters
+  (`data_processing_funcs.h:1537`, `:1573`). The stamp is written last, at send time, so **a
+  stamped result's realtime header no longer carries the commanded location.** The steered
+  location per pulse is still saved where the .h5 files get it: the bulk preamble
+  (`BULKPulsePreamble_t`, `rcv_funcs.h:144`). Accumulator records carry it too when built with
+  `include_current_steering_loc_in_result_msg`.
+- **Only opt-in commands change.** Without `stamp_loop=`, the header is filled exactly as
+  before, so every existing program and every reader of the header's `steering_loc` (the pig
+  resp-gating host and the gamepad demo, both ops 6/7) is untouched.
+- **Python**: the union is anonymous in ctypes (`_DprocLocOrStamp` in `structures.py`), so
+  `.steering_loc`, `.stamp_loop_idx`, `.stamp_count` and `.stamp_flags` all resolve on the
+  header object.
 
 ### Meaning of the two fields
 
@@ -238,7 +255,7 @@ flowchart LR
   stamped result after that. Every board walks the same tree, so **equal counts across boards
   mean the same pulse**. It is board-wide, so two stamping commands share one counter.
 
-Both read 0 on a result from an unstamped command.
+On a result from an unstamped command, `stamp_flags` is 0 and the union holds `steering_loc`: check the flag before reading the stamp.
 
 ```mermaid
 flowchart TB
@@ -248,7 +265,7 @@ flowchart TB
 
   L["loop locs: current_idx = i"]:::cmd
   I["interrogation sync<br/>stamp_loop='locs'"]:::cmd
-  S["header.stamp_loop_idx = i<br/>header.stamp_count = ++count"]:::out
+  S["header.stamp_flags = 1<br/>header.stamp_loop_idx = i<br/>header.stamp_count = ++count"]:::out
   D{"FIRE?<br/>(set by the resume)"}:::dec
   T["treat sync<br/>fireAt(loc='locs') → row i + mem_idx0 + p·N"]:::cmd
   ID["idle sync"]:::cmd
@@ -262,40 +279,21 @@ flowchart TB
 
 ### Where
 
-Client: `structure_defs.h` (header fields, `SYNCCommand_t.stamp_loop`/`stamp_loop_idx`,
-`dproc_stamp_count`), `control_struct_generators.h` (resolve loop from `u32[1]`),
+Client: `structure_defs.h` (the union, `stamp_flags`, `SYNCCommand_t.stamp_loop`/`stamp_loop_idx`,
+`dproc_stamp_count`), `control_struct_generators.h` (resolve the loop from `u32[1]`),
 `program_execution_handler.h` (`stampDprocHeader_f`, capture at arm, reset in
 `executeSpecifiedCommand_f`), `rcv_funcs.h` (second send site), `defined_vals_and_macros.h`
-(`CLIENT_FEATURE_DPROC_STAMP = 0x02`). Host: `structures.py` (two fields), `constants.py`,
-`commands.py`/`models.py` (kwarg, refuse if the client lacks the feature bit). The backend
-already forwards results by `sizeof`, so it needed no change.
+(`CLIENT_FEATURE_DPROC_STAMP = 0x02`, `DPROC_STAMP_FLAG_SET = 0x01`). Host: `structures.py`
+(the ctypes union), `constants.py`, `wire_check.py`, `commands.py`/`models.py` (kwarg; refuse if
+any board lacks the feature bit). The backend forwards results by `sizeof`, unchanged.
 
-### 4b. Connect-time refusal of an old client
+### 4b. Guards around the stamp
 
-Because the header size changes for every data-proc result, a host with this change must not
-talk to a board running the old client. The client already reports feature bits in its answer
-to the staged-modify probe (`backend/StagedModify.py probe`, sent at the end of `setupArray`).
-Now:
-
-```mermaid
-flowchart LR
-  classDef ok fill:#eef7ee,stroke:#4f8a4f,color:#1f3d1f
-  classDef bad fill:#fbe9e9,stroke:#b54a4a,color:#5a1d1d
-  classDef step fill:#e8f1fb,stroke:#4a7ab5,color:#1d3557
-
-  P["probe every board<br/>(0.3 s window)"]:::step
-  F{"every board answered<br/>with DPROC_STAMP?"}:::step
-  Y["isSetup = True<br/>connect succeeds"]:::ok
-  N["ERROR reply naming the boards<br/>initialVars() closes sockets<br/>host exits: 'boardConfig.py &lt;array&gt; recompile'"]:::bad
-  P --> F
-  F -- yes --> Y
-  F -- "no: old client, or no answer" --> N
-```
-
-Where: `dprocStampRefusal` and its call in `setupArray` (`ArrayAndSocketDefsAndSetupFunctions.py`);
-`StagedModify.probe` now also keeps `array.clientFeaturesByBoard`, so the message can name
-which board is old. The fake boards in `tests/fakeboard/board.py` now report the stamp bit by default.
-`test_an_older_client_keeps_the_rendezvous` became `test_a_board_that_does_not_answer_the_probe_is_refused`.
+| Situation | What happens | Where |
+|---|---|---|
+| A board's client predates the stamp | `beginSyncCmd(stamp_loop=)` is refused at build (`CLIENT_FEATURE_DPROC_STAMP` missing from the feature bits the boards report at connect). Nothing else is refused: unstamped programs run on old clients as before. | `models.py` `_sendBegin` |
+| Stamp and board data op 6 or 7 in one command | Refused at build: both would write bytes 8-19. Checked on the sync the ops attach to (an open modify, else the latest sync), including after a pause or a finished modify. If they meet on a board anyway, the client sends that result unstamped. | `BufferCmdStructMsgs.bufferRCVSettings`; client `stampDprocHeader_f` |
+| `modifySyncCmd(clear_all=1)` on a sync built with `stamp_loop` or `clear_user_flag_after` | Refused before anything is sent: the client's clear memsets `SYNCCommand_t`, which would drop both on the boards while the host still believes them set. | `models.py` `modifyCmd` |
 
 ---
 
@@ -307,7 +305,7 @@ flowchart LR
   classDef mid fill:#fdf3e6,stroke:#c07a2c,color:#4a2c0a
   classDef lo fill:#eef7ee,stroke:#4f8a4f,color:#1f3d1f
 
-  X1["68-byte result header"]:::hi --> Y1["EVERY connect:<br/>an old client is refused,<br/>so redeploy host + client together"]:::hi
+  X1["stamp in the 60-byte header<br/>(opt-in)"]:::lo --> Y1["only stamp_loop= commands:<br/>realtime header loses the<br/>commanded location"]:::lo
   X2["clear on connect"]:::mid --> Y2["any script relying on<br/>partitions left from an<br/>earlier session"]:::mid
   X3["bad partition index fatal"]:::mid --> Y3["examples/11_feedback.py,<br/>anything calling<br/>steerToPartition"]:::mid
   X4["counted resume skips<br/>flag write"]:::lo --> Y4["programs using user flags<br/>through replays: level<br/>flags unchanged"]:::lo
@@ -316,14 +314,13 @@ flowchart LR
 
 | Change | Who is affected | Risk |
 |---|---|---|
-| Header 60 → 68 bytes | Every program that uses data processing (VPETS, cavitation detection, any `onDataProcRes`), not only stamped ones. | **High until both sides are redeployed**, but no longer silent: `connectToFpgas` now refuses any board that lacks `CLIENT_FEATURE_DPROC_STAMP` or does not answer the feature probe (section 4b). Without that check, a new host would misread an old client's TCP results and drop its UDP ones. |
-| Connect refused without the stamp feature, or without a probe answer | Every connect. A board that misses the 0.3 s probe window now fails the whole connect instead of falling back to the rendezvous for modifies, so that fallback is unreachable at connect. | Medium. A retry of the probe for silent boards before refusing is proposed, not built. |
+| Stamp overlaid on the header's `steering_loc` | Only commands built with `stamp_loop=`. Header size, offsets and every unstamped program are unchanged, so old clients and other lab members' arrays need no redeploy. | Low. A stamped result's realtime header lacks the commanded location; the bulk preamble (what .h5 files save) still has it. |
 | Partitions cleared on connect | Scripts that set partitions in one session and expected them in the next. | Low; previously undefined behaviour. |
 | Out-of-range partition index fatal on the board; host raises `ValueError`/`CommandValidationError` first | `steerToPartition` callers; `setActiveSteeringPartition` callers (no longer disconnect). | Low; it used to misfire at partition 0. The `steering_partition_256_truncates` golden is removed because 256 is now refused. |
 | Counted resume no longer re-applies its user flag | Anything using `RESUME_FLAGS_SET_USER_FLAG` through a timeout replay. | Low for level flags. `BREAK_LOOP_UNSET_FLAGS` on a counted replay is unchanged (pre-existing). |
 | Timing bounds over all partitions | Partitioned programs only. | Commands may be built with longer slots (max over K partitions). Unpartitioned: one offset, 0, so identical. |
 | `modifyLoopCmd` refuses a larger `endVal` while partitions are set | Partitioned programs that grow a steering loop at run time. | Low; the unpartitioned case is still sent unchecked (pre-existing). |
-| `modifySyncCmd` with clear wipes `clear_user_flag_after` and `stamp_loop` | Programs that modify a sync built with them. | Open. The begin-message fields aren't re-sent; VPETS_motion_comp does not modify these syncs. |
+| `modifySyncCmd(clear_all=1)` refused on a sync built with `clear_user_flag_after` or `stamp_loop` | Programs that full-clear-modify such a sync (none today). | Low. Without the refusal the boards would silently lose both. The UDP fast modify does not touch them and is still allowed by the client, but the host refusal covers every `clear_all`. |
 
 ---
 
@@ -338,9 +335,10 @@ flowchart LR
    then `resumeMsgHandler_f` `already_counted`.
 5. **Stamp**: `stampDprocHeader_f`, its two call sites (`program_execution_handler.h`, `rcv_funcs.h`),
    the reset in `executeSpecifiedCommand_f`.
-6. **Host mirror**: `constants.py`, `structures.py`, `commands.py` (docstrings carry the semantics),
+6. **Host mirror**: `constants.py`, `structures.py` (the ctypes union), `wire_check.py`, `commands.py` (docstrings carry the semantics),
    `models.py` (encoding + refusals), `feedback.py`, `arrayServer.py`.
-7. **Backend checks**: `PhaseLocDataOpMsgs.py`, `InteractiveCmdMsgs.py`, `ArrayAndSocketDefsAndSetupFunctions.py`.
+7. **Backend checks**: `PhaseLocDataOpMsgs.py`, `InteractiveCmdMsgs.py`, `ArrayAndSocketDefsAndSetupFunctions.py`
+   (partition clear on connect), `BufferCmdStructMsgs.py` (stamp vs ops 6/7).
 8. **Tests**: `tests/client_native/partition_harness.c` (runs the real C walk on macOS through
    `macos_shim/`), `test_steering_partitions.py`, `test_clear_user_flag_after.py`, `test_dproc_stamp.py`.
    `tools/diagnostics/steering_partition_check.py` is the cold bench check (array only, supply never connected).
@@ -349,12 +347,17 @@ flowchart LR
 
 - Native harness passes, covering partition reads with `mem_idx0` 0 and 5, a switch every frame,
   wrap, withheld iterations, the stamp index and counter reset, and the one-shot clear.
-- Host suite: 1114 passed, 108 failed. Of the failures, 104 are fake-board tests that need loopback
-  aliases this Mac lacks, and 4 are known macOS baseline failures. The two new unit tests for the
-  connect refusal pass.
-- **Not run anywhere yet:** the four fake-board tests edited or added for the connect refusal
-  (`test_a_board_that_does_not_answer_the_probe_is_refused`, `test_a_client_without_the_dproc_stamp_is_refused`,
-  `test_hil_after_loop_scheduled_flush_reaches_the_boards`, `test_hil_after_loop_old_client_is_refused`).
-  They need a machine with the 127.0.0.10x loopback aliases.
+- Host suite (worktree): 1126 passed, 107 failed: the same 107 as before the change, 103 fake-board
+  tests that need loopback aliases this Mac lacks plus 4 known macOS baseline failures.
+  `test_dproc_stamp.py` (30 tests) covers the 60-byte layout and offsets, the flag, encoding on/off,
+  the ops 6/7 refusal (including after a pause or a finished modify) and the `clear_all` refusal.
+- VPETS_motion_comp suite run against the worktree's sukesChip: 208 passed.
+- Layout checked on both sides: ctypes size 60 with the offsets above, and the same offsets
+  asserted in C in the native harness.
+- **Not tested**: the three client send sites themselves. The harness calls `stampDprocHeader_f`
+  directly; the ordering (stamp after the arm-time copy and after ops 6/7, before every send) was
+  checked by reading, twice, by two reviewers.
+- Two review rounds: round 1 found the refusal bypass after a pause, the `clear_all` loss, and a
+  false comment about `steering_loc`; all fixed and re-checked in round 2.
 - **Nothing has run on boards.** The first hardware step is `steering_partition_check.py`
   (cold), then `VPETS_motion_comp/hw_oneshot.py` (cold), then `hw_loop.py`.

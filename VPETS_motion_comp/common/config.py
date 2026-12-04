@@ -99,6 +99,10 @@ MREF_RUN_FLAG       = 3                                               # demo use
 MREF_FIRE_FLAG      = 4                                               # demo user flag (raw 204): the frame's treatment pulse fires while set
 assert not {USER_FLAG_DEMO_BASE_RAW + f for f in (MREF_RUN_FLAG, MREF_FIRE_FLAG)} & set(CLIENT_RESERVED_RAW_FLAGS), \
     "a script flag collides with the client's mute-rule flags (raw 200-202)"
+try:                                                                  # sukesChip constants.py DPROC_STAMP_FLAG_SET, where the imported sukesChip has it
+    from histotripsy.utils.clientObjects.constants import DPROC_STAMP_FLAG_SET as STAMP_FLAG_PRESENT
+except ImportError:
+    STAMP_FLAG_PRESENT = 0x01                                         # result header stamp_flags bit 0: the header carries a stamp
 MREF_SYN_RESUME_S   = 0.5e-3                                          # s, synthetic: host decision -> next fire allowed (resume to the boards)
 MREF_SYN_ARRAY_TIMEOUT_S = 2.0                                        # s, synthetic: no resume this long -> backend replays the last one (client >= 2 s, SC client/utils.h:1098-1100)
 EVENT_GUARD_S       = 20e-6                                           # s, minimum time after a receive window ends before the next event

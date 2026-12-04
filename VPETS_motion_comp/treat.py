@@ -299,7 +299,7 @@ def make_match(refs: dict, sub_max_sep_frac: float = SUB_MAX_SEP_FRAC):
 # ---- the host's decision ----------------------------------------------------------------------------
 FRAME_KEYS = ("host_t", "decide_t", "pls_n", "frame", "pass_idx", "loc", "dist", "valid", "nearest", "selected",
               "want", "fire", "slot", "partition", "offset_mm", "flag", "flag_value", "count", "board_vals", "suspect",
-              "fault", "stamp_idx_min", "stamp_idx_max", "stamp_count_min", "stamp_count_max")
+              "fault", "stamp_idx_min", "stamp_idx_max", "stamp_count_min", "stamp_count_max", "stamp_present")
 
 
 class Controller:
@@ -325,7 +325,8 @@ class Controller:
     written), count (fires at loc after this frame), board_vals (n_boards, 10) float32, suspect
     (bool: next to a detected gap or duplicate), fault (bool: this row detected it), stamp_idx_min /
     _max and stamp_count_min / _max (the expected boards' stamp_loop_idx and stamp_count; -1 = none,
-    i.e. unstamped). With ``stamp``, loc is the boards' stamp_loop_idx.
+    i.e. unstamped), stamp_present (bool: every answering expected board set stamp_flags bit 0).
+    With ``stamp``, loc is the boards' stamp_loop_idx.
 
     :param arm: "none", "gated" or "comp"
     :type arm: str
@@ -425,7 +426,8 @@ class Controller:
             return selected == 0, 0 if selected == 0 else -1, nearest, selected
         return selected >= 0, selected, nearest, selected
 
-    def check_stamps(self, f: int, idx: np.ndarray, cnt: np.ndarray) -> tuple[int | None, str]:
+    def check_stamps(self, f: int, idx: np.ndarray, cnt: np.ndarray,
+                     flg: np.ndarray | None = None) -> tuple[int | None, str]:
         """Frame f's board stamps against the host's count. Every answering expected board must
         report stamp_count f + 1 (its stamped results since executeCommand) and stamp_loop_idx
         f mod n_locs (SC utils/domain/commands.py beginSyncCmd stamp_loop); a board that lags,
@@ -437,6 +439,9 @@ class Controller:
         :type idx: ndarray
         :param cnt: per board stamp_count, (n_boards,), -1 = no header
         :type cnt: ndarray
+        :param flg: per board stamp_flags, (n_boards,); bit config.STAMP_FLAG_PRESENT must be set
+            (None: taken as set, for callers without the field)
+        :type flg: ndarray or None
         :returns: (board-reported location or None if the boards disagree, "" or the fault reason)
         :rtype: tuple
         """
@@ -445,6 +450,10 @@ class Controller:
         if e.size == 0:
             return None, f"frame {f}: no expected board returned a stamp"
         ci, ii = np.asarray(cnt)[e], np.asarray(idx)[e]
+        if flg is not None:
+            bare = e[(np.asarray(flg)[e] & C.STAMP_FLAG_PRESENT) == 0]
+            if bare.size:
+                return None, f"frame {f}: unstamped header from board(s) {bare.tolist()[:6]}: frame/location sync broken"
         bad = e[(ci != f + 1) | (ii != f % self.n_locs)]
         loc = int(ii[0]) if np.all(ii == ii[0]) else None
         if not bad.size:
@@ -463,7 +472,7 @@ class Controller:
         :type pls_n: int
         :param board_vals: per-board f[], (n_boards, 10) float32
         :type board_vals: ndarray
-        :param stamps: per board (stamp_loop_idx, stamp_count), each (n_boards,), -1 = no header;
+        :param stamps: per board (stamp_loop_idx, stamp_count[, stamp_flags]), each (n_boards,), -1 = no header;
             None = not available (checked only when ``self.stamp``, and then None is a fault)
         :type stamps: tuple or None
         :returns: stamp
@@ -476,8 +485,9 @@ class Controller:
         nb = len(bv)
         idx, cnt = (np.full(nb, -1, np.int64), np.full(nb, -1, np.int64)) if stamps is None else \
             (np.asarray(stamps[0], np.int64), np.asarray(stamps[1], np.int64))
+        flg = np.asarray(stamps[2], np.int64) if stamps is not None and len(stamps) > 2 else None
         if self.stamp:
-            board_loc, why = self.check_stamps(f, idx, cnt)
+            board_loc, why = self.check_stamps(f, idx, cnt, flg)
             if board_loc is not None:
                 loc = board_loc % self.n_locs                                             # the boards' location
             if why:
@@ -499,6 +509,7 @@ class Controller:
         got = e[cnt[e] >= 0] if e.size else e
         smm = (int(idx[got].min()), int(idx[got].max()), int(cnt[got].min()), int(cnt[got].max())) if got.size \
             else (-1, -1, -1, -1)
+        present = bool(got.size) and (flg is None or bool(np.all(flg[got] & C.STAMP_FLAG_PRESENT)))
         suspect, fault = self.n_suspect_left > 0, self._fault_now
         self.n_suspect_left = max(0, self.n_suspect_left - 1)
         self._fault_now = False
@@ -528,7 +539,7 @@ class Controller:
                          ("flag", stamp.flag), ("flag_value", stamp.value), ("count", int(self.counts[loc])),
                          ("board_vals", bv), ("suspect", suspect), ("fault", fault),
                          ("stamp_idx_min", smm[0]), ("stamp_idx_max", smm[1]), ("stamp_count_min", smm[2]),
-                         ("stamp_count_max", smm[3])):
+                         ("stamp_count_max", smm[3]), ("stamp_present", present)):
             r[key].append(val)
         return stamp
 
@@ -581,7 +592,7 @@ class Controller:
                 out[key] = np.asarray(v, float).reshape(-1, 3)
             elif key == "board_vals":
                 out[key] = np.asarray(v, np.float32).reshape((-1,) + (np.shape(v[0]) if v else (34, array_io.N_DPROC_F)))
-            elif key in ("valid", "want", "fire", "suspect", "fault"):
+            elif key in ("valid", "want", "fire", "suspect", "fault", "stamp_present"):
                 out[key] = np.asarray(v, bool)
             elif key in ("host_t", "decide_t"):
                 out[key] = np.asarray(v, float)

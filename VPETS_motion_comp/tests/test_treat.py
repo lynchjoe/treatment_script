@@ -724,6 +724,13 @@ def test_stamps_checked_every_frame():
     assert d.on_frame(0.01, 1, board_vals([1, 1, 1]), _st(1, cnt_off={1: -1})) == mref.STOP_STAMP   # stale counter
     e = ctrl("none", ppl=100, stamp=True)
     assert e.on_frame(0.0, 0, board_vals([1, 1, 1]), (np.zeros(N_BOARDS), np.zeros(N_BOARDS))) == mref.STOP_STAMP
+    g = ctrl("none", ppl=100, stamp=True)
+    flg = np.where(np.isin(np.arange(N_BOARDS), EXPECTED), C.STAMP_FLAG_PRESENT, -1)
+    assert g.on_frame(0.0, 0, board_vals([1, 1, 1]), (*_st(0), flg)).flag == C.MREF_FIRE_FLAG
+    assert g.table()["stamp_present"][0]
+    flg[2] = 0                                                                        # board 2: header without a stamp
+    assert g.on_frame(0.01, 1, board_vals([1, 1, 1]), (*_st(1), flg)) == mref.STOP_STAMP
+    assert "unstamped header from board(s) [2]" in g.summary()["stop_reason"] and not g.table()["stamp_present"][1]
     u = ctrl("none", ppl=100)                                                         # unstamped: f mod N, no check
     u.on_frame(0.0, 0, board_vals([1, 1, 1]), _st(0, lag=(1, 2)))
     assert not u.faults and u.summary()["location_source"].startswith("host frame index")
@@ -753,14 +760,16 @@ def test_recorder_passes_stamps():
             return mref.Stamp(C.MREF_FIRE_FLAG, 0)
     r.reset(np.arange(4), controller=Grab())
     hs = _headers([1.0])
-    hs[1].stamp_loop_idx, hs[1].stamp_count = 3, 7
+    hs[1].stamp_loop_idx, hs[1].stamp_count, hs[1].stamp_flags = 3, 7, C.STAMP_FLAG_PRESENT
     r.dataProc = StubDataProc(hs)
     r.onDataProcRes()
-    idx, cnt = seen[0][3]
-    assert (idx[1], cnt[1], idx[0], cnt[0]) == (3, 7, -1, -1)
+    idx, cnt, flg = seen[0][3]
+    assert (idx[1], cnt[1], flg[1], idx[0], cnt[0], flg[0]) == (3, 7, C.STAMP_FLAG_PRESENT, -1, -1, -1)
+    assert flg[2] == 0                                                         # header without the field: unstamped
 
 
 @pytest.mark.parametrize("fault,first", [({"stamp_lag": {8: 8}}, 8), ({"stamp_stale": {13: 8}}, 8),
+                                         ({"stamp_unflagged": {9: 8}}, 8),
                                          ({"duplicate": [8]}, 9)])
 def test_synthetic_stamp_faults_caught_on_the_first_frame(small_run, monkeypatch, cal_path, tmp_path, fault, first):
     """A board lagging one frame or a stale counter (boards 8 / 13 store channels with --channels 16):
@@ -777,6 +786,7 @@ def test_synthetic_stamp_faults_caught_on_the_first_frame(small_run, monkeypatch
     with runfile.RunFile(path) as rf:
         p = treat.json.loads(rf.attrs["params"])[treat.EXPERIMENT]
     assert p["flags"]["stamp"] is True and p["flags"]["location_source"] == "board stamp"
+    assert fr["stamp_present"][:first].all() and fr["stamp_present"][first] == ("stamp_unflagged" not in fault)
 
 
 def test_no_sync_is_ever_modified():
