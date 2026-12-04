@@ -41,9 +41,41 @@ and timing, i.e. the S2 arm path repeats exactly from clip to clip (DESIGN.md D1
   arm-run file the durations are printed and their spread across videos warned above
   EXCURSION_SPREAD_WARN_S, and the output says the variation was not checked.
 
+Against the arm (hardware test H6, ``compare_with_arm``). In vitro the arm moves the phantom
+rigidly along a known path, so the imaging chain can be checked against ground truth before any
+cloud is fired:
+
+1. d_A_arm(phase): the arm log's phantom point (``arm_log/p_m``, the phantom point in A from the
+   measured TCP; 0 at home) of every S2 run the clips' sidecars link, split into excursions
+   (arm_excursions: phase 0 = the arm's actual departure, 1 = its return), re-timed against their
+   mean and averaged over the excursions of all runs (arm_displacement).
+2. As used (needs an I2 file): d_A_arm(phase) - R_AW d_W(phase), R_AW = T_AW's rotation, with no
+   phase shift and no scale: the displacement build_targets gives comp (target_A - home_A) on the arm's
+   own phase. Comp reads it at each I3 reference's phase, which starts where the VPETS distance
+   crosses the rest threshold, after the arm's departure (DESIGN.md D9); that lag is not included.
+   This is the headline number, the targeting error comp would make on this path: it includes the
+   pigMotion start frame, the GE's mm per pixel, T_AW's rotation, pigMotion's fusion and clicking,
+   the hand-set probe angles, the arm's repeatability (reported as the spread over excursions) and
+   gel that does not move rigidly with the arm. Warned above AS_USED_WARN_M, half the cloud size:
+   past that, a cloud centred on the target misses the tissue it was meant for by more than its
+   own radius, and comp cannot beat gated whatever the boards do.
+3. Diagnostic fit d_A_arm(phase) ~ s R d_W(phase + delta), det R = +1, no translation (both are
+   displacements from home), delta searched over +-DELTA_MAX; also with s held at 1. The free fit
+   absorbs the start frame (delta), the scale (s) and the rotation (R), so its residual is SHAPE
+   error only (fusion, clicking, probe angles, non-rigid gel) and says nothing about those three.
+   They are judged separately, with or without I2: |s - 1| > SCALE_RTOL (the GE's mm per pixel);
+   |delta| x move_s x the path's peak speed > START_OFFSET_WARN_M (the targeting error a start
+   frame that far off causes at peak speed); and, with I2, the angle between R and T_AW's rotation
+   (two independent estimates, arm vs clouds) > ROTATION_WARN_DEG.
+
+The breathing path is planar, so a mirrored W (wrong +x label or flip_y) fits just as well with a
+proper rotation (mirroring a plane curve equals a rotation): the free fit cannot detect it; the
+I2 angle and the as-used error can.
+
 Run::
 
     python targets.py --site site1 --csv path/site1.csv --registration save_data/<day>/registration_HHMMSS.json
+    python targets.py arm-check --site site1 --csv path/site1.csv [--registration <I2>] [--out-dir <dir>]
 """
 
 from __future__ import annotations
@@ -63,6 +95,7 @@ if EXP_DIR not in sys.path:
 
 import ge_capture as G  # noqa: E402
 import registration as REG  # noqa: E402
+from common import geometry as GEO  # noqa: E402
 
 SCALE_RTOL          = 0.02                                # pigMotion mm columns vs GE sidecar, relative
 ANISOTROPY_MAX      = 0.01                                # pixels this far from square refused (fusion assumes square)
@@ -71,6 +104,23 @@ EXCURSION_RTOL      = 0.15                                # marked breath vs the
 EXCURSION_SPREAD_WARN_S = 0.2                             # s, marked-breath durations across videos flagged above
 ANGLE_TOL_DEG       = 0.05                                # deg, clip sidecar angle vs the arm run's recorded angle
 SCHEMA              = "VPETS_motion_comp/targets/1"
+
+# ---- H6: against the arm (compare_with_arm) ----------------------------------------------------
+REST_TOL_M          = 0.1e-3                              # m, phantom point beyond this from home = in an excursion
+DEBOUNCE_S          = 0.2                                 # s, rest gaps / excursions shorter than this merged / dropped
+SPAN_MIN_FRAC       = 0.6                                 # threshold-crossing span vs move_s, lowest accepted
+SPAN_MAX_FRAC       = 1.05                                # ... highest accepted
+ALIGN_MAX_S         = 0.05                                # s, re-timing of each excursion against the mean, +-
+ALIGN_STEP_S        = 0.5e-3                              # s, its search step
+N_PHASE             = 201                                 # phase samples of the arm's mean excursion
+DELTA_MAX           = 0.1                                 # excursion phase, phase shift searched over +-
+DELTA_STEP          = 0.001                               # excursion phase, search step
+LINE_SPREAD_WARN_M  = 0.3e-3                              # m, arm path's RMS off its best line flagged below
+CLOUD_SIZE_M        = 2e-3                                # m, cavitation cloud size
+AS_USED_WARN_M      = 0.5 * CLOUD_SIZE_M                  # m, as-used targeting error (RMS) flagged above: half a cloud
+START_OFFSET_WARN_M = 0.5e-3                              # m, |delta_s| x peak path speed flagged above
+ROTATION_WARN_DEG   = 2.0                                 # deg, H6 rotation vs T_AW's flagged above (~0.45 mm at 13 mm)
+ARM_CHECK_SCHEMA    = "VPETS_motion_comp/arm_check/1"
 
 
 def read_pigmotion_csv(path: str) -> dict:
@@ -108,6 +158,12 @@ def check_clips(pm: dict, allow_dropped: bool = False) -> tuple[list[dict], list
     for v in pm["videos"]:
         side = G.read_sidecar(v["path"])
         name = os.path.basename(v["path"])
+        if side.get("scanner", {}).get("stream_size_as_requested") is False:
+            refuse.append(f"{name}: the host returned its default-size stream (PyAppAPI FINDINGS 12): its mm per "
+                          "pixel is not trusted; retake")
+        if side.get("content", {}).get("constant_fraction", 0.0) > G.BLANK_FRAC_MAX:
+            refuse.append(f"{name}: blank take ({side['content']['constant_fraction']:.0%} constant frames, PyAppAPI "
+                          "FINDINGS 1); retake with --processing rendered")
         a, b = v["start"], v["end"]
         idx = np.asarray(side["timestamps"]["scanner_index"])                         # (n_frame,)
         ts = np.asarray(side["timestamps"]["scanner_time_s"], float)                  # (n_frame,) s
@@ -152,35 +208,26 @@ def check_clips(pm: dict, allow_dropped: bool = False) -> tuple[list[dict], list
     return clips, warn
 
 
-def build_targets(site: str, csv_path: str, registration_path: str, json_path: str | None = None,
-                  allow_dropped: bool = False) -> dict:
-    """I1 content for one site (module docstring, steps 1-4).
+def site_displacement_W(csv_path: str, json_path: str | None = None, allow_dropped: bool = False) -> dict:
+    """Step 1 of the module docstring with every check that needs no registration: the site's
+    fiducial displacement d_W(k) from k = 0 in W, metres, and the per-clip checks (check_clips).
 
-    :param site: site name (file ``<site>_targets.json``)
-    :type site: str
     :param csv_path: pigMotion trajectory CSV
     :type csv_path: str
-    :param registration_path: I2 file
-    :type registration_path: str
     :param json_path: pigMotion export JSON (None: the CSV's name with .json)
     :type json_path: str or None
     :param allow_dropped: accept dropped frames inside the marked breath (check_clips)
     :type allow_dropped: bool
-    :returns: I1 dict (numpy arrays inside; write_targets serialises)
+    :returns: pm (registration.read_pigmotion), tr (read_pigmotion_csv), d_W_m (L, 3) m, phase (L,)
+        = k / (L - 1), mm_per_px, clips, warnings
     :rtype: dict
+    :raises ValueError: end frames off, non-square pixels, frames not 0..L-1, empty cells, a clip refusal
     """
     json_path = json_path or os.path.splitext(csv_path)[0] + ".json"
     pm = REG.read_pigmotion(json_path)
     if not pm["use_end_frames"]:
         raise ValueError(f"{json_path}: end frames are off, so the clip is not one excursion (start -> end); "
                          "mark each video's last exhalation frame in pigMotion and re-export")
-    reg = REG.read_registration(registration_path)
-    bad = REG.refusals(reg)
-    if bad:
-        raise ValueError(f"{registration_path} refused: " + "; ".join(bad))
-    if (pm["x_sign"], pm["flip_y"]) != (reg["W"]["x_sign"], reg["W"]["flip_y"]):
-        raise ValueError(f"(x_sign, flip_y) = {(pm['x_sign'], pm['flip_y'])} here but "
-                         f"{(reg['W']['x_sign'], reg['W']['flip_y'])} in {registration_path}: relabel to match")
     geom = REG.session_geometry(pm)
     if geom["pixel_anisotropy"] > ANISOTROPY_MAX:
         raise ValueError(f"pixels {geom['pixel_anisotropy']:.2%} from square; pigMotion fuses assuming square pixels")
@@ -198,7 +245,38 @@ def build_targets(site: str, csv_path: str, registration_path: str, json_path: s
             ratio = float(np.median(tr["xyz_mm"][ok] / tr["xyz_px"][ok]))
             if abs(ratio / mm_px - 1) > SCALE_RTOL:
                 warn.append(f"pigMotion scale {ratio:.4f} mm/px vs GE {mm_px:.4f} mm/px; the GE value is used")
-    d_W_m = tr["xyz_px"] * mm_px * 1e-3                                                # (L, 3) m
+    return {"pm": pm, "tr": tr, "d_W_m": tr["xyz_px"] * mm_px * 1e-3, "phase": np.arange(L) / (L - 1),
+            "mm_per_px": mm_px, "clips": clips, "warnings": warn}
+
+
+def build_targets(site: str, csv_path: str, registration_path: str, json_path: str | None = None,
+                  allow_dropped: bool = False) -> dict:
+    """I1 content for one site (module docstring, steps 1-4).
+
+    :param site: site name (file ``<site>_targets.json``)
+    :type site: str
+    :param csv_path: pigMotion trajectory CSV
+    :type csv_path: str
+    :param registration_path: I2 file
+    :type registration_path: str
+    :param json_path: pigMotion export JSON (None: the CSV's name with .json)
+    :type json_path: str or None
+    :param allow_dropped: accept dropped frames inside the marked breath (check_clips)
+    :type allow_dropped: bool
+    :returns: I1 dict (numpy arrays inside; write_targets serialises)
+    :rtype: dict
+    """
+    sw = site_displacement_W(csv_path, json_path, allow_dropped)
+    pm, tr, mm_px, clips, warn = sw["pm"], sw["tr"], sw["mm_per_px"], sw["clips"], sw["warnings"]
+    reg = REG.read_registration(registration_path)
+    bad = REG.refusals(reg)
+    if bad:
+        raise ValueError(f"{registration_path} refused: " + "; ".join(bad))
+    if (pm["x_sign"], pm["flip_y"]) != (reg["W"]["x_sign"], reg["W"]["flip_y"]):
+        raise ValueError(f"(x_sign, flip_y) = {(pm['x_sign'], pm['flip_y'])} here but "
+                         f"{(reg['W']['x_sign'], reg['W']['flip_y'])} in {registration_path}: relabel to match")
+    L = len(tr["frame"])
+    d_W_m = sw["d_W_m"]                                                                 # (L, 3) m
     loc = REG.locate_w(REG.views_at(pm, 0), pm["x_sign"], pm["flip_y"], reg["W"]["axis_offset_mm_applied"])
     home_W_m = loc["p_W_m"]                                                             # (3,) m
     target_W_m = home_W_m[None] + d_W_m                                                  # (L, 3) m
@@ -282,15 +360,557 @@ def target_at(targets: dict, phase) -> np.ndarray:
     return out
 
 
+# ---- H6: the imaging chain against the arm ------------------------------------------------------
+def read_arm_log(path: str) -> dict:
+    """The arm log of an S2 run file: host time and the phantom point in A, from the start of its
+    breathing phase on (the phase's ``settle`` t1 when recorded; the arm's approach to home before
+    the phase would otherwise read as an extra excursion).
+
+    :param path: S2 run file (common/runfile.py layout)
+    :type path: str
+    :returns: host_t_s (n,) host perf_counter, p_m (n, 3) m phantom point in A (common/runfile.py
+        ``arm_log/p_m``: home = 0), breathing (ge_capture.arm_run_breathing), path
+    :rtype: dict
+    :raises ValueError: no resp phase, or no arm log with p_m
+    """
+    import h5py
+    br = G.arm_run_breathing(path)
+    if br is None:
+        raise ValueError(f"{path}: not readable as a run with a resp phase")
+    with h5py.File(path, "r") as fh:
+        if "arm_log" not in fh or "p_m" not in fh["arm_log"] or "host_t" not in fh["arm_log"]:
+            raise ValueError(f"{path}: no arm_log/p_m (an arm run without calibration frames?)")
+        t_s = np.asarray(fh["arm_log/host_t"][()], float)                               # (n,) s
+        p_m = np.asarray(fh["arm_log/p_m"][()], float)                                  # (n, 3) m
+        settle = json.loads(fh["phases"][br["phase"]].attrs.get("settle", "{}"))
+    if "t1" in settle:
+        keep = t_s >= float(settle["t1"])
+        t_s, p_m = t_s[keep], p_m[keep]
+    return {"host_t_s": t_s, "p_m": p_m, "breathing": br, "path": os.path.abspath(path)}
+
+
+def _runs(on: np.ndarray, min_len: int) -> list[tuple[int, int]]:
+    """Index spans [i0, i1) of True runs in ``on``, after filling False gaps and dropping True runs
+    shorter than ``min_len`` samples.
+
+    :param on: (n,) bool
+    :type on: np.ndarray
+    :param min_len: samples
+    :type min_len: int
+    :rtype: list[tuple[int, int]]
+    """
+    def spans(x: np.ndarray) -> list[tuple[int, int]]:
+        d = np.diff(np.concatenate([[0], x.astype(int), [0]]))                        # (n + 1,)
+        return list(zip(np.flatnonzero(d == 1), np.flatnonzero(d == -1)))
+    on = on.copy()
+    n = len(on)
+    for i0, i1 in spans(~on):
+        if 0 < i0 and i1 < n and i1 - i0 < min_len:                                     # short rest gap inside motion
+            on[i0:i1] = True
+    return [(i0, i1) for i0, i1 in spans(on) if i1 - i0 >= min_len]
+
+
+def arm_excursions(host_t_s: np.ndarray, p_m: np.ndarray, move_s: float, n_phase: int = N_PHASE) -> dict:
+    """Split an arm log into excursions and resample each on the excursion phase [0, 1] (DESIGN.md D8).
+
+    The phantom point is "away" when it is more than REST_TOL_M from home (the mean of the samples
+    within REST_TOL_M of p = 0, i.e. home as the arm actually held it); rest gaps and excursions
+    shorter than DEBOUNCE_S are merged / dropped. The threshold crossings lag the true departure
+    and lead the true return (the path leaves home with zero velocity: ~0.18 s each at 0.1 mm on
+    the nominal breath), nearly symmetrically, so each excursion is the window of the path's own
+    length ``move_s`` centred on the midpoint of its two crossings: phase 0 is the arm's actual
+    departure to within a few ms, without a model of the path. An excursion whose crossing span is
+    outside [SPAN_MIN_FRAC, SPAN_MAX_FRAC] x move_s (two breaths merged, a stop, a partial breath)
+    is refused.
+
+    :param host_t_s: arm-log host time, (n,) s, increasing
+    :type host_t_s: np.ndarray
+    :param p_m: phantom point in A, (n, 3) m
+    :type p_m: np.ndarray
+    :param move_s: one excursion of the commanded path (breathing meta ``move_s``), s
+    :type move_s: float
+    :param n_phase: phase samples per excursion
+    :type n_phase: int
+    :returns: phase (n_phase,), d_m (n_exc, n_phase, 3) m displacement from home, home_m (3,) m,
+        window_s (n_exc, 2) host time of phase 0 and 1, crossing_s (n_exc, 2) host time of the
+        threshold crossings
+    :rtype: dict
+    :raises ValueError: no samples near home, no excursion, an excursion of the wrong length, or a
+        window outside the log
+    """
+    t_s = np.asarray(host_t_s, float)                                                   # (n,) s
+    p = np.asarray(p_m, float)                                                          # (n, 3) m
+    near = np.linalg.norm(p, axis=1) < REST_TOL_M
+    if not near.any():
+        raise ValueError(f"no arm-log sample within {REST_TOL_M * 1e3:g} mm of home")
+    home_m = p[near].mean(axis=0)                                                       # (3,) m
+    d = p - home_m                                                                      # (n, 3) m
+    dt_s = float(np.median(np.diff(t_s)))
+    spans = _runs(np.linalg.norm(d, axis=1) > REST_TOL_M, max(1, int(round(DEBOUNCE_S / dt_s))))
+    if not spans:
+        raise ValueError(f"no excursion beyond {REST_TOL_M * 1e3:g} mm in the arm log")
+    phase = np.linspace(0.0, 1.0, n_phase)                                              # (n_phase,)
+    out, win, cross = [], [], []
+    for i0, i1 in spans:
+        t_up, t_dn = float(t_s[i0]), float(t_s[i1 - 1])
+        span = t_dn - t_up
+        if not SPAN_MIN_FRAC * move_s <= span <= SPAN_MAX_FRAC * move_s:
+            raise ValueError(f"excursion at {t_up - t_s[0]:.2f} s is {span:.2f} s beyond {REST_TOL_M * 1e3:g} mm; "
+                             f"the path's excursion is {move_s:.2f} s (merged, stopped or partial breath)")
+        t0 = 0.5 * (t_up + t_dn) - 0.5 * move_s
+        if t0 < t_s[0] or t0 + move_s > t_s[-1]:
+            raise ValueError(f"excursion at {t_up - t_s[0]:.2f} s runs past the end of the arm log")
+        out.append(_resample(t_s, d, t0, move_s, phase))                                # (n_phase, 3) m
+        win.append([t0, t0 + move_s])
+        cross.append([t_up, t_dn])
+    return {"phase": phase, "d_m": np.array(out), "home_m": home_m, "window_s": np.array(win),
+            "crossing_s": np.array(cross)}
+
+
+def _resample(t_s: np.ndarray, d_m: np.ndarray, t0_s: float, move_s: float, phase: np.ndarray) -> np.ndarray:
+    """d at host times t0_s + phase * move_s, linear.
+
+    :param t_s: (n,) s
+    :type t_s: np.ndarray
+    :param d_m: (n, 3) m
+    :type d_m: np.ndarray
+    :param t0_s: phase 0, s
+    :type t0_s: float
+    :param move_s: excursion length, s
+    :type move_s: float
+    :param phase: (n_phase,)
+    :type phase: np.ndarray
+    :returns: (n_phase, 3) m
+    :rtype: np.ndarray
+    """
+    tq = t0_s + phase * move_s                                                           # (n_phase,) s
+    return np.stack([np.interp(tq, t_s, d_m[:, i]) for i in range(3)], axis=1)
+
+
+def arm_displacement(run_paths: list[str], n_phase: int = N_PHASE) -> dict:
+    """d_A_arm(phase): the arm log's phantom displacement from home in A, averaged over every
+    excursion of every S2 run. The runs must share one path (same ``move_s``) and each must hold
+    exactly its commanded number of breaths.
+
+    Excursions are first placed by arm_excursions. Its threshold crossings jitter by a few ms with
+    the pose noise (the path leaves home slowly), worth ~0.1 mm at the breath's peak speed, so each
+    excursion is then re-timed by the shift (within +-ALIGN_MAX_S) that best matches it to the
+    mean of all, the shifts' mean is removed (the origin stays the crossings' average), and the
+    mean is taken again. S2 breaths are identical, so this removes timing jitter only.
+
+    :param run_paths: S2 run files
+    :type run_paths: list[str]
+    :param n_phase: phase samples
+    :type n_phase: int
+    :returns: phase (n_phase,), d_A_m (n_phase, 3) m mean, spread_m (n_phase,) m RMS distance of the
+        single excursions from the mean, move_s, n_excursions, runs [{path, n_excursions, home_m,
+        window_s (re-timed), crossing_s, align_s, rms_from_mean_m}]
+    :rtype: dict
+    :raises ValueError: no run, runs of different paths, or a breath count that differs from the path's
+    """
+    if not run_paths:
+        raise ValueError("no S2 arm-run file: the clips' sidecars link none (arm_breathing)")
+    logs = [read_arm_log(p) for p in run_paths]
+    move = sorted({float(lg["breathing"]["move_s"]) for lg in logs})
+    if len(move) != 1:
+        raise ValueError(f"arm runs with different excursion lengths {move} s: not one breath to average")
+    move_s = move[0]
+    runs, exc = [], []                                              # exc: (t_s, d_m, t0_s) per excursion
+    for lg in logs:
+        ex = arm_excursions(lg["host_t_s"], lg["p_m"], move_s, n_phase)
+        cycles = lg["breathing"].get("cycles")
+        if cycles is not None and len(ex["d_m"]) != int(cycles):
+            raise ValueError(f"{lg['path']}: {len(ex['d_m'])} excursions found, the path has {cycles} breaths")
+        d = lg["p_m"] - ex["home_m"]                                                     # (n, 3) m
+        exc += [(lg["host_t_s"], d, float(w[0])) for w in ex["window_s"]]
+        runs.append({"path": lg["path"], "n_excursions": len(ex["d_m"]), "home_m": ex["home_m"],
+                     "crossing_s": ex["crossing_s"]})
+    phase = np.linspace(0.0, 1.0, n_phase)                                               # (n_phase,)
+    mean = np.mean([_resample(t, d, t0, move_s, phase) for t, d, t0 in exc], axis=0)    # (n_phase, 3) m
+    shifts_s = np.arange(-ALIGN_MAX_S, ALIGN_MAX_S + 0.5 * ALIGN_STEP_S, ALIGN_STEP_S)    # (n_shift,) s
+    align = np.array([shifts_s[np.argmin([np.sum((_resample(t, d, t0 + u, move_s, phase) - mean) ** 2)
+                                          for u in shifts_s])] for t, d, t0 in exc])     # (n_exc,) s
+    align -= align.mean()
+    each = np.array([_resample(t, d, t0 + u, move_s, phase)
+                     for (t, d, t0), u in zip(exc, align)])                              # (n_exc, n_phase, 3) m
+    mean = each.mean(axis=0)                                                             # (n_phase, 3) m
+    dev = np.linalg.norm(each - mean, axis=2)                                            # (n_exc, n_phase) m
+    k = 0
+    for r in runs:
+        sl = slice(k, k + r["n_excursions"])
+        r["align_s"] = align[sl]
+        r["window_s"] = np.array([[t0 + u, t0 + u + move_s] for (_t, _d, t0), u in zip(exc[sl], align[sl])])
+        r["rms_from_mean_m"] = float(np.sqrt(np.mean(dev[sl] ** 2)))
+        k += r["n_excursions"]
+    return {"phase": phase, "d_A_m": mean, "spread_m": np.sqrt(np.mean(dev ** 2, axis=0)),
+            "move_s": move_s, "n_excursions": len(each), "runs": runs}
+
+
+def fit_rotation_scale(d_W_m: np.ndarray, d_A_m: np.ndarray, fixed_scale: bool = False) -> tuple[np.ndarray, float]:
+    """Least-squares d_A ~ s R d_W, det R = +1, no translation (both are displacements from home).
+    R does not depend on s; s = 1 when ``fixed_scale``.
+
+    :param d_W_m: (n, 3) m
+    :type d_W_m: np.ndarray
+    :param d_A_m: (n, 3) m
+    :type d_A_m: np.ndarray
+    :param fixed_scale: hold s at 1
+    :type fixed_scale: bool
+    :returns: R (3, 3) W -> A, s
+    :rtype: tuple[np.ndarray, float]
+    """
+    H = d_W_m.T @ d_A_m                                                                  # (3, 3) m^2
+    U, S, Vt = np.linalg.svd(H)
+    D = np.diag([1.0, 1.0, np.sign(np.linalg.det(Vt.T @ U.T)) or 1.0])
+    R = Vt.T @ D @ U.T
+    s = 1.0 if fixed_scale else float(np.trace(np.diag(S) @ D) / np.sum(d_W_m ** 2))
+    return R, s
+
+
+def shift_W(phase: np.ndarray, phase_W: np.ndarray, d_W_m: np.ndarray, delta: float) -> np.ndarray:
+    """d_W(phase + delta), linear in phase; zero (the fiducial at rest) outside [0, 1].
+
+    :param phase: (n,) query phases
+    :type phase: np.ndarray
+    :param phase_W: (L,) pigMotion phase grid
+    :type phase_W: np.ndarray
+    :param d_W_m: (L, 3) m
+    :type d_W_m: np.ndarray
+    :param delta: phase shift
+    :type delta: float
+    :returns: (n, 3) m
+    :rtype: np.ndarray
+    """
+    q = np.asarray(phase, float) + delta
+    return np.stack([np.interp(q, phase_W, d_W_m[:, i], left=0.0, right=0.0) for i in range(3)], axis=1)
+
+
+def fit_arm(phase: np.ndarray, d_A_m: np.ndarray, phase_W: np.ndarray, d_W_m: np.ndarray,
+            fixed_scale: bool = False, delta_max: float = DELTA_MAX, delta_step: float = DELTA_STEP) -> dict:
+    """d_A(phase) ~ s R d_W(phase + delta): R and s by fit_rotation_scale at each delta on a grid
+    of step ``delta_step`` over [-delta_max, delta_max], the delta of least RMS kept. delta > 0: the
+    W trajectory lags the arm's, i.e. pigMotion's start frame is early by delta of an excursion.
+
+    :param phase: (n,) arm phase grid
+    :type phase: np.ndarray
+    :param d_A_m: (n, 3) m arm displacement
+    :type d_A_m: np.ndarray
+    :param phase_W: (L,) pigMotion phase grid
+    :type phase_W: np.ndarray
+    :param d_W_m: (L, 3) m pigMotion displacement
+    :type d_W_m: np.ndarray
+    :param fixed_scale: hold s at 1
+    :type fixed_scale: bool
+    :param delta_max: search half-range, excursion phase
+    :type delta_max: float
+    :param delta_step: search step, excursion phase
+    :type delta_step: float
+    :returns: R (3, 3), rotvec (3,) rad, angle_deg, scale, delta, delta_at_edge, fitted_A_m (n, 3) m,
+        residual_m (n, 3) m, rms_m, max_m, rms_axis_m (3,) m
+    :rtype: dict
+    """
+    best = None
+    for delta in np.arange(-delta_max, delta_max + 0.5 * delta_step, delta_step):
+        w = shift_W(phase, phase_W, d_W_m, float(delta))                                  # (n, 3) m
+        R, s = fit_rotation_scale(w, d_A_m, fixed_scale)
+        res = d_A_m - s * w @ R.T                                                         # (n, 3) m
+        rms = float(np.sqrt(np.mean(np.sum(res ** 2, axis=1))))
+        if best is None or rms < best[0]:
+            best = (rms, float(delta), R, s, res)
+    rms, delta, R, s, res = best
+    rv = GEO.R_to_rotvec(R)                                                               # (3,) rad
+    return {"R": R, "rotvec": rv, "angle_deg": float(np.degrees(np.linalg.norm(rv))), "scale": s, "delta": delta,
+            "delta_at_edge": bool(abs(abs(delta) - delta_max) < 0.5 * delta_step),
+            "fitted_A_m": d_A_m - res, "residual_m": res, "rms_m": rms,
+            "max_m": float(np.max(np.linalg.norm(res, axis=1))),
+            "rms_axis_m": np.sqrt(np.mean(res ** 2, axis=0))}
+
+
+def rotation_angle_deg(R1: np.ndarray, R2: np.ndarray) -> float:
+    """Angle of the rotation R1^T R2, deg.
+
+    :param R1: (3, 3)
+    :type R1: np.ndarray
+    :param R2: (3, 3)
+    :type R2: np.ndarray
+    :rtype: float, deg
+    """
+    c = (np.trace(R1.T @ R2) - 1.0) / 2.0
+    return float(np.degrees(np.arccos(np.clip(c, -1.0, 1.0))))
+
+
+def as_used_error(phase: np.ndarray, d_A_m: np.ndarray, phase_W: np.ndarray, d_W_m: np.ndarray,
+                  R_AW: np.ndarray) -> dict:
+    """The arm's displacement minus comp's as build_targets makes it: R_AW d_W(phase), no phase
+    shift, no scale (target_A - home_A = R_AW d_W, since T_AW is rigid).
+
+    :param phase: (n,) arm phase grid
+    :type phase: np.ndarray
+    :param d_A_m: (n, 3) m arm displacement
+    :type d_A_m: np.ndarray
+    :param phase_W: (L,) pigMotion phase grid
+    :type phase_W: np.ndarray
+    :param d_W_m: (L, 3) m pigMotion displacement
+    :type d_W_m: np.ndarray
+    :param R_AW: (3, 3) T_AW's rotation
+    :type R_AW: np.ndarray
+    :returns: predicted_A_m (n, 3) m, residual_m (n, 3) m, rms_m, max_m, rms_axis_m (3,) m
+    :rtype: dict
+    """
+    pred = shift_W(phase, phase_W, d_W_m, 0.0) @ np.asarray(R_AW, float).T             # (n, 3) m
+    res = np.asarray(d_A_m, float) - pred                                                # (n, 3) m
+    return {"predicted_A_m": pred, "residual_m": res, "rms_m": float(np.sqrt(np.mean(np.sum(res ** 2, axis=1)))),
+            "max_m": float(np.max(np.linalg.norm(res, axis=1))), "rms_axis_m": np.sqrt(np.mean(res ** 2, axis=0))}
+
+
+def judge(fit: dict, move_s: float, peak_speed_m_s: float, as_used: dict | None = None,
+          angle_to_T_AW_deg: float | None = None, name: str = "fit") -> list[str]:
+    """Warnings on what the free fit absorbs (module docstring, "Against the arm" 2-3).
+
+    :param fit: fit_arm output
+    :type fit: dict
+    :param move_s: excursion length, s
+    :type move_s: float
+    :param peak_speed_m_s: the arm path's peak speed, m/s
+    :type peak_speed_m_s: float
+    :param as_used: as_used_error output (None: no I2)
+    :type as_used: dict or None
+    :param angle_to_T_AW_deg: angle between fit R and T_AW's rotation, deg (None: no I2)
+    :type angle_to_T_AW_deg: float or None
+    :param name: label in the messages
+    :type name: str
+    :rtype: list[str]
+    """
+    warn = []
+    if as_used is not None and as_used["rms_m"] > AS_USED_WARN_M:
+        warn.append(f"AS USED: comp's targets miss the arm by {as_used['rms_m'] * 1e3:.2f} mm RMS (max "
+                    f"{as_used['max_m'] * 1e3:.2f} mm) > {AS_USED_WARN_M * 1e3:g} mm (half a cloud): comp cannot "
+                    "beat gated with these targets")
+    if abs(fit["scale"] - 1.0) > SCALE_RTOL:
+        warn.append(f"{name}: scale {fit['scale']:.3f}, more than {SCALE_RTOL:.0%} from 1: check the GE mm per pixel")
+    off_m = abs(fit["delta"]) * move_s * peak_speed_m_s
+    if off_m > START_OFFSET_WARN_M:
+        warn.append(f"{name}: phase shift {fit['delta'] * move_s * 1e3:+.0f} ms against the arm, {off_m * 1e3:.2f} mm "
+                    f"at peak speed > {START_OFFSET_WARN_M * 1e3:g} mm: check pigMotion's start/end frames")
+    if fit["delta_at_edge"]:
+        warn.append(f"{name}: the phase shift sits at the edge of its search (+-{DELTA_MAX:g}); "
+                    "check pigMotion's start/end frames")
+    if angle_to_T_AW_deg is not None and angle_to_T_AW_deg > ROTATION_WARN_DEG:
+        warn.append(f"rotation from the arm and T_AW's differ by {angle_to_T_AW_deg:.2f} deg > {ROTATION_WARN_DEG:g} "
+                    "deg: registration or pigMotion labelling (x_sign / flip_y) suspect")
+    return warn
+
+
+def compare_with_arm(site: str, csv_path: str, json_path: str | None = None, registration_path: str | None = None,
+                     allow_dropped: bool = False) -> dict:
+    """H6: the site's pigMotion displacement d_W(phase) against the arm's logged d_A(phase) (module
+    docstring, "Against the arm").
+
+    :param site: site name (file ``<site>_arm_check.json``)
+    :type site: str
+    :param csv_path: pigMotion trajectory CSV
+    :type csv_path: str
+    :param json_path: pigMotion export JSON (None: the CSV's name with .json)
+    :type json_path: str or None
+    :param registration_path: I2 file to compare rotations with (None: no comparison)
+    :type registration_path: str or None
+    :param allow_dropped: accept dropped frames inside the marked breath (check_clips)
+    :type allow_dropped: bool
+    :returns: ARM_CHECK_SCHEMA dict (numpy arrays inside; write_arm_check serialises)
+    :rtype: dict
+    :raises ValueError: a site_displacement_W or arm_displacement refusal, or an I2 file in another W
+        labelling (x_sign, flip_y)
+    """
+    sw = site_displacement_W(csv_path, json_path, allow_dropped)
+    pm, warn = sw["pm"], list(sw["warnings"])
+    runs = sorted({c["arm_breathing"]["path"] for c in sw["clips"] if c["arm_breathing"] is not None})
+    arm = arm_displacement(runs)
+    free = fit_arm(arm["phase"], arm["d_A_m"], sw["phase"], sw["d_W_m"])
+    unit = fit_arm(arm["phase"], arm["d_A_m"], sw["phase"], sw["d_W_m"], fixed_scale=True)
+    sv = np.linalg.svd(arm["d_A_m"], compute_uv=False) / np.sqrt(len(arm["d_A_m"]))   # (3,) m
+    if sv[1] < LINE_SPREAD_WARN_M:
+        warn.append(f"the arm path is nearly a line ({sv[1] * 1e3:.2f} mm RMS off it): the rotation about it "
+                    "is poorly determined")
+    dph = np.diff(arm["phase"])                                                          # (n - 1,)
+    peak_speed_m_s = float(np.max(np.linalg.norm(np.diff(arm["d_A_m"], axis=0), axis=1) / (dph * arm["move_s"])))
+    reg_cmp, as_used, angle = None, None, None
+    if registration_path is not None:
+        reg = REG.read_registration(registration_path)
+        if (pm["x_sign"], pm["flip_y"]) != (reg["W"]["x_sign"], reg["W"]["flip_y"]):
+            raise ValueError(f"(x_sign, flip_y) = {(pm['x_sign'], pm['flip_y'])} here but "
+                             f"{(reg['W']['x_sign'], reg['W']['flip_y'])} in {registration_path}: relabel to match")
+        warn += [f"I2: {b}" for b in REG.refusals(reg)]
+        R_AW = np.asarray(reg["T_AW"], float)[:3, :3]                                    # (3, 3)
+        as_used = as_used_error(arm["phase"], arm["d_A_m"], sw["phase"], sw["d_W_m"], R_AW)
+        angle = rotation_angle_deg(free["R"], R_AW)
+        reg_cmp = {"path": reg["path"], "rms_m": float(reg["rms_m"]), "angle_to_T_AW_deg": angle}
+    warn += judge(free, arm["move_s"], peak_speed_m_s, as_used, angle, "scale free")
+    warn += judge(unit, arm["move_s"], peak_speed_m_s, name="scale 1")
+    if free["rms_m"] > AS_USED_WARN_M:
+        warn.append(f"shape residual {free['rms_m'] * 1e3:.2f} mm RMS > {AS_USED_WARN_M * 1e3:g} mm even after the "
+                    "free fit: no choice of start frame, scale or rotation makes comp's targets good enough")
+    pack = lambda f: {"R": f["R"], "rotvec_rad": f["rotvec"], "angle_deg": f["angle_deg"], "scale": f["scale"],
+                      "delta_phase": f["delta"], "delta_s": f["delta"] * arm["move_s"], "rms_m": f["rms_m"],
+                      "max_m": f["max_m"], "rms_axis_m": f["rms_axis_m"], "fitted_A_m": f["fitted_A_m"],
+                      "residual_m": f["residual_m"]}
+    return {
+        "schema": ARM_CHECK_SCHEMA, "created": datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
+        "site": site, "phase": arm["phase"], "d_A_arm_m": arm["d_A_m"], "arm_spread_m": arm["spread_m"],
+        "phase_W": sw["phase"], "d_W_m": sw["d_W_m"], "mm_per_px": sw["mm_per_px"], "move_s": arm["move_s"],
+        "n_excursions": arm["n_excursions"], "arm_runs": arm["runs"], "path_line_spread_m": sv,
+        "as_used": as_used, "fit": pack(free), "fit_scale_1": pack(unit), "registration": reg_cmp,
+        "peak_speed_m_s": peak_speed_m_s,
+        "source": {"pigmotion_csv": os.path.abspath(csv_path), "pigmotion_json": pm["path"], "clips": sw["clips"]},
+        "x_sign": pm["x_sign"], "flip_y": pm["flip_y"], "allow_dropped": bool(allow_dropped),
+        "settings": {"rest_tol_m": REST_TOL_M, "debounce_s": DEBOUNCE_S, "align_max_s": ALIGN_MAX_S,
+                     "delta_max": DELTA_MAX, "as_used_warn_m": AS_USED_WARN_M, "scale_rtol": SCALE_RTOL,
+                     "start_offset_warn_m": START_OFFSET_WARN_M, "rotation_warn_deg": ROTATION_WARN_DEG,
+                     "delta_step": DELTA_STEP, "span_frac": [SPAN_MIN_FRAC, SPAN_MAX_FRAC]},
+        "convention": "as_used: d_A_arm(phase) - R_TAW @ d_W(phase), the headline (None without I2); fit: "
+                      "d_A_arm(phase) ~ scale * R @ d_W(phase + delta_phase), shape only; delta > 0: pigMotion's "
+                      "start frame is early (its trajectory lags the arm's); delta_s = delta_phase * move_s",
+        "warnings": warn,
+    }
+
+
+def arm_check_paths(site: str, out_dir: str) -> tuple[str, str]:
+    """The JSON and PNG an arm check writes; refuses if either exists.
+
+    :param site: site name
+    :type site: str
+    :param out_dir: directory
+    :type out_dir: str
+    :returns: (json path, png path)
+    :rtype: tuple[str, str]
+    :raises FileExistsError: either exists
+    """
+    stem = os.path.join(out_dir, f"{site}_arm_check")
+    for p in (stem + ".json", stem + ".png"):
+        if os.path.exists(p):
+            raise FileExistsError(f"{p} exists; it is never overwritten. Pick another --site label or --out-dir")
+    return stem + ".json", stem + ".png"
+
+
+def write_arm_check(res: dict, out_dir: str) -> str:
+    """Write ``<site>_arm_check.json``, created exclusively.
+
+    :param res: compare_with_arm output
+    :type res: dict
+    :param out_dir: directory (created if missing)
+    :type out_dir: str
+    :returns: path written
+    :rtype: str
+    """
+    os.makedirs(out_dir, exist_ok=True)
+    path, _ = arm_check_paths(res["site"], out_dir)
+    with open(path, "x") as fh:
+        json.dump(res, fh, indent=1, default=G._json_default)
+    return path
+
+
+def arm_check_figure(res: dict):
+    """Per A axis, d_A_arm, comp's as-used R_AW d_W(phase) (with I2) and the free fit's
+    s R d_W(phase + delta) over phase (mm); then the norms of the as-used error and the fit residual.
+
+    :param res: compare_with_arm output
+    :type res: dict
+    :returns: figure (not shown)
+    :rtype: matplotlib.figure.Figure
+    """
+    import matplotlib.pyplot as plt
+    ph, f = np.asarray(res["phase"]), res["fit"]
+    arm_mm = np.asarray(res["d_A_arm_m"]) * 1e3                                          # (n, 3) mm
+    fit_mm = np.asarray(f["fitted_A_m"]) * 1e3                                           # (n, 3) mm
+    au = res.get("as_used")
+    fig, ax = plt.subplots(4, 1, figsize=(8, 9), sharex=True)
+    for i, name in enumerate("xyz"):
+        ax[i].plot(ph, arm_mm[:, i], "k", label="arm log")
+        if au is not None:
+            ax[i].plot(ph, np.asarray(au["predicted_A_m"])[:, i] * 1e3, "C0", label="as used: R_AW d_W(phase)")
+        ax[i].plot(ph, fit_mm[:, i], "C1--", label="fit: s R d_W(phase + delta)")
+        ax[i].set_ylabel(f"{name}_A (mm)")
+    ax[0].legend(loc="best", fontsize=9)
+    head = f"as used {au['rms_m'] * 1e3:.2f} mm RMS; " if au is not None else "no I2: as-used error unknown; "
+    ax[0].set_title(f"{res['site']}: {head}fit s = {f['scale']:.3f}, delta = {f['delta_s'] * 1e3:.0f} ms, "
+                    f"shape RMS {f['rms_m'] * 1e3:.2f} mm", fontsize=10)
+    if au is not None:
+        ax[3].plot(ph, np.linalg.norm(np.asarray(au["residual_m"]), axis=1) * 1e3, "C0", label="|as-used error|")
+    ax[3].plot(ph, np.linalg.norm(np.asarray(f["residual_m"]), axis=1) * 1e3, "C3", label="|fit residual| (shape)")
+    ax[3].plot(ph, np.asarray(res["arm_spread_m"]) * 1e3, "C7:", label="arm spread over excursions")
+    ax[3].axhline(AS_USED_WARN_M * 1e3, color="C3", lw=0.8, ls=":", label="half a cloud")
+    ax[3].set_ylabel("mm")
+    ax[3].set_xlabel("excursion phase")
+    ax[3].legend(loc="best", fontsize=9)
+    fig.tight_layout()
+    return fig
+
+
+def main_arm_check(argv: list[str]) -> int:
+    """``targets.py arm-check``: compare_with_arm, its JSON and figure (module docstring).
+
+    :param argv: arguments after ``arm-check``
+    :type argv: list[str]
+    :returns: exit code
+    :rtype: int
+    """
+    ap = argparse.ArgumentParser(prog="targets.py arm-check", description="H6: pigMotion's d_W against the arm log")
+    ap.add_argument("--site", required=True, help="site name; writes <site>_arm_check.json / .png")
+    ap.add_argument("--csv", required=True, help="pigMotion trajectory CSV")
+    ap.add_argument("--json", default=None, help="pigMotion export JSON (default: next to the CSV)")
+    ap.add_argument("--registration", default=None, help="I2 registration_<HHMMSS>.json, to compare rotations")
+    ap.add_argument("--out-dir", default=None, help="default save_data/<day>/")
+    ap.add_argument("--allow-dropped", action="store_true", help="accept dropped frames inside the marked breath")
+    a = ap.parse_args(argv)
+    from common import config as C, runfile
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    print(f"save dir: {C.SAVE_DIR} (VPETS_SETTINGS={os.environ.get('VPETS_SETTINGS') or 'unset: in-file default'})")
+    out_dir = a.out_dir or runfile.day_dir(C.SAVE_DIR)
+    arm_check_paths(a.site, out_dir)                                     # refuse before any work
+    res = compare_with_arm(a.site, a.csv, a.json, a.registration, a.allow_dropped)
+    path = write_arm_check(res, out_dir)
+    fig = arm_check_figure(res)
+    png = os.path.splitext(path)[0] + ".png"
+    with open(png, "xb") as fh:
+        fig.savefig(fh, format="png")
+    plt.close(fig)
+    print(f"arm: {res['n_excursions']} excursions over {len(res['arm_runs'])} run(s), move {res['move_s']:.2f} s, "
+          f"spread {np.sqrt(np.mean(res['arm_spread_m'] ** 2)) * 1e3:.3f} mm RMS")
+    au = res["as_used"]
+    if au is not None:
+        print(f"AS USED (comp's targets vs the arm): RMS {au['rms_m'] * 1e3:.3f} mm, max {au['max_m'] * 1e3:.3f} mm, "
+              f"per axis {np.round(au['rms_axis_m'] * 1e3, 3)} mm (warn > {AS_USED_WARN_M * 1e3:g} mm)")
+    else:
+        print("AS USED: no --registration, so comp's actual targeting error is NOT measured; the fits below are "
+              "shape only")
+    for name in ("fit", "fit_scale_1"):
+        f = res[name]
+        print(f"{name:>11}: s = {f['scale']:.4f}, rotation {f['angle_deg']:.2f} deg about "
+              f"{np.round(f['rotvec_rad'] / max(np.linalg.norm(f['rotvec_rad']), 1e-12), 3)}, "
+              f"delta {f['delta_phase']:+.3f} ({f['delta_s'] * 1e3:+.0f} ms); residual RMS {f['rms_m'] * 1e3:.3f} mm, "
+              f"max {f['max_m'] * 1e3:.3f} mm, per axis {np.round(f['rms_axis_m'] * 1e3, 3)} mm")
+    if res["registration"]:
+        print(f"I2 rotation vs this fit: {res['registration']['angle_to_T_AW_deg']:.2f} deg")
+    for w in res["warnings"]:
+        print(f"WARNING {w}")
+    print(f"wrote {path}\nwrote {png}")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
-    """Command line (module docstring).
+    """Command line (module docstring); a first argument ``arm-check`` runs main_arm_check.
 
     :param argv: arguments (None: sys.argv)
     :type argv: list[str] or None
     :returns: exit code
     :rtype: int
     """
-    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    argv = sys.argv[1:] if argv is None else list(argv)
+    if argv[:1] == ["arm-check"]:
+        return main_arm_check(argv[1:])
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0],
+                                 epilog="targets.py arm-check --help: the H6 comparison with the arm log")
     ap.add_argument("--site", required=True, help="site name; writes <site>_targets.json")
     ap.add_argument("--csv", required=True, help="pigMotion trajectory CSV")
     ap.add_argument("--json", default=None, help="pigMotion export JSON (default: next to the CSV)")

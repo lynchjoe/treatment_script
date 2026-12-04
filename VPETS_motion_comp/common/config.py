@@ -2,10 +2,17 @@
 
 Everything is SI unless the name says otherwise. Experiment scripts import these and
 override per run by passing values explicitly; nothing here is mutated at runtime.
-Sources for the hardware numbers are cited inline as file:line (paths relative to
-``~/research/sukesChip/histotripsy`` = SC, ``~/robot-arm-control/src/armctl`` = AC).
+Sources for the hardware numbers are cited inline as file:line (paths relative to the
+imported ``histotripsy`` package = SC, the imported ``armctl`` package = AC).
+
+Checkouts are located through the packages this interpreter would import
+(``importlib.util.find_spec``: nothing is imported, so importing this module has no side
+effects), never through a fixed home-directory path: the element table then always comes from
+the sukesChip checkout whose code runs (a worktree such as sukesChip-partitions included), on
+any machine.
 """
 
+import importlib.util
 import os
 
 import numpy as np
@@ -14,10 +21,50 @@ import numpy as np
 EXP_DIR             = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SAVE_DIR            = os.path.join(EXP_DIR, "save_data")              # one subfolder per day, see runfile.day_dir
 CALIBRATION_PATH    = os.path.join(EXP_DIR, "calibration.json")       # a suggestion only: every script takes --calibration explicitly
-SUKESCHIP_REPO      = os.path.expanduser("~/research/sukesChip")
-ARMCTL_REPO         = os.path.expanduser("~/robot-arm-control")
-LIVER_CONFIG_CSV    = os.path.join(SUKESCHIP_REPO, "histotripsy", "config_file_gen",
-                                   "array_conf_files", "liverArrayConfig.csv")
+
+
+def package_dir(name: str) -> str | None:
+    """Directory of the top-level package ``name`` as this interpreter would import it, without importing it.
+
+    :param name: top-level package name
+    :type name: str
+    :returns: the package directory; None if the package is not importable
+    :rtype: str or None
+    """
+    try:
+        spec = importlib.util.find_spec(name)
+    except (ImportError, ValueError):
+        return None
+    if spec is None or not spec.submodule_search_locations:
+        return None
+    return os.path.realpath(list(spec.submodule_search_locations)[0])
+
+
+def checkout_of(path: str) -> str:
+    """Nearest directory at or above ``path`` holding ``.git`` (a directory, or a worktree's file).
+
+    :param path: a directory inside a checkout
+    :type path: str
+    :returns: the checkout root; ``path`` itself when no ``.git`` is found (an installed, non-git
+        copy, or a placeholder: git_info then reports no commit)
+    :rtype: str
+    """
+    if not os.path.isdir(path):
+        return path
+    d = path
+    while True:
+        if os.path.exists(os.path.join(d, ".git")):
+            return d
+        up = os.path.dirname(d)
+        if up == d:
+            return path
+        d = up
+
+
+HISTOTRIPSY_DIR     = package_dir("histotripsy") or "<histotripsy not importable>"   # placeholder fails at first use, not at import
+SUKESCHIP_REPO      = checkout_of(HISTOTRIPSY_DIR)                    # the checkout histotripsy imports from, worktree included
+ARMCTL_REPO         = checkout_of(package_dir("armctl") or "<armctl not importable>")   # run file's git record only
+LIVER_CONFIG_CSV    = os.path.join(HISTOTRIPSY_DIR, "config_file_gen", "array_conf_files", "liverArrayConfig.csv")
 
 # ---- acoustics / array -------------------------------------------------------------
 SOUND_SPEED_M_S     = 1482.0                                          # m/s, Transducer.setSoundSpeed default (SC server/arrayServer.py:2575)

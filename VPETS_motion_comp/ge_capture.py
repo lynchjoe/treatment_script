@@ -3,8 +3,9 @@
 One clip per hand-set probe angle (DESIGN.md S2), or a short still clip of the cavitation clouds
 (S1). Each take writes, side by side, with ``<stem> = <angle:03d>_<tag>``:
 
-* ``<stem>.mp4``      H.264 of the cartesian B-mode frames, the file pigMotion imports. pigMotion
-                      reads the probe angle from the leading number of the name
+* ``<stem>.mp4``      H.264 of the B-mode frames (cartesian level unless chosen otherwise,
+                      "Processing"), the file pigMotion imports. pigMotion reads the probe
+                      angle from the leading number of the name
                       (pigmotion/session.py:43 ``_LEADING_NUM``, ``parse_leading_number``).
 * ``<stem>.ge.json``  sidecar: geometry (mm per pixel, image origin), per-frame timestamps, probe
                       and stream metadata, angle, kind, the arm-run file the clip belongs to and,
@@ -33,10 +34,11 @@ into one pigMotion session makes the filename angles non-unique, and pigMotion t
 back to fixed spacing (session.py ``apply_filename_angles``). Import one take per angle.
 
 Why PyAppAPI's ``Session`` directly, not labModules' ``openScanner("ge")``. ``GEScanner._connect``
-(labModules/ultrasound/ge.py:129-158) always builds an ``AuthProvider``; on macOS that connect is
-refused up front (``SecureStreamingUnsupported``: the macOS HostLoader has no TLS network loader,
-PyAppAPI README "A segfault the binding refuses to trigger"), so it cannot reach the scanner from
-this machine at all, and it has no ``auth=False`` switch. It also needs the ``labModules`` package
+(labModules/ultrasound/ge.py:129-158) always builds an ``AuthProvider`` and has no ``auth=False``
+switch. On macOS that connect is refused up front (``SecureStreamingUnsupported``: the macOS
+HostLoader has no TLS network loader, PyAppAPI FINDINGS 2 and README "A segfault the binding
+refuses to trigger"), so from a Mac it cannot reach the scanner at all; the Linux and Windows
+HostLoaders have TLS, so there it can, but only with a login. It also needs the ``labModules`` package
 importable, which this venv does not have. What GEScanner learned on the rig is kept here:
 the cartesian stream (no overlays, exact bounding box), poll the frame index before fetching
 pixels (ge.py:181-206: fetching every check lost up to 5 % of frames at 46 fps), release each
@@ -60,6 +62,19 @@ mp4 is always in probe coordinates whatever the scanner display shows. On a live
 carries the same greyscale content as RGBA and the same bounding box (FINDINGS 12), and channel 0 is
 taken, as GEScanner does. ``movie_kind`` in the sidecar says which one was used.
 
+Processing. Takes are recorded from the cartesian level by default; ``--processing rendered``
+records the rendered level instead (sidecar ``scanner.processing``). The reason to: on Linux the
+cartesian level of ACQUIRED data comes back as one constant value, with no error (PyAppAPI
+FINDINGS 1); synthetic data is correct on both levels, so a dry run cannot show it, and hw_ge.py's
+content step is what does. The rendered level is opened through ``GetStream`` at the requested
+size, which matches the bounding box; the host's own ``GetDefaultStream`` does not (FINDINGS 12),
+and PyAppAPI falls back to it silently when a custom size is refused. A frame size other than the
+one requested is therefore that fallback, and the sidecar says so (``scanner.stream_size_as_requested``
+False: mm per pixel is then not trustworthy). The rendered stream's geometry is checked against
+ground truth only by H6 (docs/hardware_tests.md). Live frames are always read with
+``GetCurrentFrame`` (``GetFrame(index)`` faults on a live rendered stream, FINDINGS 9); the
+synthetic movie is stepped with ``GetFrame(index)``, which works on synthetic rendered streams.
+
 Timing. pigMotion treats frames as uniform in time at the container's fps (pigmotion/video.py:100,
 fusion lam = smoothing * fps^4). Every received frame is written once, at the median scanner
 frame interval; the true per-frame times are in the sidecar (``host_time_s`` = ``time.time()``
@@ -68,7 +83,7 @@ at receipt, comparable with other processes' logs; ``host_perf_s``; ``scanner_ti
 scanner seeing a frame and its receipt here is NOT measured (labModules ultrasound README
 "Latency"); it only matters if clips are aligned to the arm log by time.
 
-mp4 encoding goes through the ``ffmpeg`` executable on PATH (Homebrew), fed raw grey frames on
+mp4 encoding goes through the ``ffmpeg`` executable on PATH (pacman or Homebrew), fed raw grey frames on
 stdin, so this module needs no cv2/imageio/av in the venv. Encoding matches what pigMotion was
 measured on (pigmotion/video.py docstring: H.264, no B-frames): libx264, yuv420p, ``-bf 0``, a
 keyframe every KEYFRAME_S so pigMotion's seeks decode little. Odd sizes are padded right/bottom
@@ -109,7 +124,7 @@ from common import config as C  # noqa: E402
 
 # ---- scanner -----------------------------------------------------------------------
 GE_HOST             = "192.168.1.201:6542"                # host:port, PLACEHOLDER (labModules ultrasound README example)
-APPAPI_DIR          = os.environ.get("APPAPI_DIR", "/Users/joel/research/AppAPI/host/PyAppAPI")
+APPAPI_DIR          = os.environ.get("APPAPI_DIR", os.path.expanduser("~/research/AppAPI/host/PyAppAPI"))
 CONNECT_TIMEOUT_S   = 30.0                                # s, LoadNetworkStream answer (it cannot be cancelled)
 SETTLE_S            = 8.0                                 # s, wait for frames to advance after connect (session.wait_until_streaming)
 REACH_TIMEOUT_S     = 4.0                                 # s, TCP probe before the uncancellable connect
@@ -117,6 +132,9 @@ FIRST_FRAME_S       = 5.0                                 # s, first frame after
 MAX_PIXELS          = 768                                 # px, longest image side; square pixels (ge.py:105-112)
 SYNTH_FPS           = 50.0                                # Hz, synthetic stepping = the synthetic movie's 0.02 s frame spacing
 GEOMETRY_RTOL       = 1e-6                                # relative box change between stream open and a take that refuses the take
+PROCESSING_LEVELS   = ("cartesian", "rendered")           # stream levels a take can be recorded from (module docstring, "Processing")
+BLANK_FRAC_MAX      = 0.5                                 # constant-frame fraction above which a take is blank (hw_ge FAIL, targets refusal)
+CONSTANT_PTP_MAX    = 2                                   # grey levels, a frame whose max - min is at most this counts as constant
 
 # ---- takes -------------------------------------------------------------------------
 CLIP_S              = 12.0                                # s, S2 clip: 3 breaths of D10's 4 s period, PLACEHOLDER
@@ -128,7 +146,8 @@ NATIVE_MARGIN_S     = 5.0                                 # s, scanner ring buff
 ANGLE_STEP_DEG      = 0.1                                 # deg, angles must be multiples of this (filename label = sidecar value)
 
 # ---- mp4 ---------------------------------------------------------------------------
-FFMPEG              = shutil.which("ffmpeg") or "/opt/homebrew/bin/ffmpeg"
+FFMPEG_BREW         = "/opt/homebrew/bin/ffmpeg"                 # macOS Homebrew, for a PATH without it (GUI launch)
+FFMPEG              = shutil.which("ffmpeg") or (FFMPEG_BREW if os.path.exists(FFMPEG_BREW) else None)   # None: not installed
 MP4_CRF             = 12                                  # x264 quality, visually lossless
 MP4_PRESET          = "medium"
 KEYFRAME_S          = 1.0                                 # s between keyframes
@@ -137,8 +156,8 @@ SCHEMA              = "VPETS_motion_comp/ge_clip/1"
 ANISOTROPY_WARN     = 0.01                                # relative row/column pixel-size difference flagged
 
 # ---- pigMotion (re-open check) ----------------------------------------------------
-PIGMOTION_REPO      = "/Users/joel/research/pigMotion"
-PIGMOTION_PYTHON    = "/Users/joel/.venvs/pigMotion/bin/python"   # has cv2; this venv does not
+PIGMOTION_REPO      = os.environ.get("PIGMOTION_REPO", os.path.expanduser("~/research/pigMotion"))
+PIGMOTION_PYTHON    = os.environ.get("PIGMOTION_PYTHON", os.path.expanduser("~/.venvs/pigMotion/bin/python"))   # has cv2; this venv does not
 
 TAG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9+\-]*$")
 
@@ -260,7 +279,7 @@ def secure_streaming_supported(appapi_dir: str = APPAPI_DIR) -> bool:
 
     :param appapi_dir: the PyAppAPI directory
     :type appapi_dir: str
-    :returns: False on macOS builds (no TLS network loader)
+    :returns: False on macOS builds (no TLS network loader, PyAppAPI FINDINGS 2); True on Linux and Windows
     :rtype: bool
     """
     _api, rt, _sess = _import_appapi(appapi_dir)
@@ -291,21 +310,24 @@ def reachable(host_port: str, timeout_s: float = REACH_TIMEOUT_S) -> None:
 
 
 class GEStream:
-    """Live cartesian B-mode from the GE (or PyAppAPI's synthetic movie), polled for new frames.
+    """Live B-mode from the GE (or PyAppAPI's synthetic movie), cartesian or rendered, polled for new frames.
 
-    ``auth=False`` (default) connects unencrypted, the only route from macOS; ``auth=True`` builds an
-    AuthProvider from user / password / PIN (``$GE_PASSWORD``, ``$GE_PIN``) and is refused on a
-    HostLoader without TLS with a GEConnectError that says so, before anything reaches the host.
+    ``auth=False`` (default) connects unencrypted: every HostLoader has that loader, and it is the
+    only route from macOS. ``auth=True`` builds an AuthProvider from user / password / PIN
+    (``$GE_PASSWORD``, ``$GE_PIN``); it needs a HostLoader with TLS (Linux, Windows; PyAppAPI
+    FINDINGS 2) and on one without (macOS) is refused with a GEConnectError that says so, before
+    anything reaches the host.
     """
 
     def __init__(self, host: str = GE_HOST, auth: bool = False, synthetic: bool = False, user: str = "",
                  password: str | None = None, pin: int | None = None, max_pixels: int = MAX_PIXELS,
-                 connect_timeout_s: float = CONNECT_TIMEOUT_S, appapi_dir: str = APPAPI_DIR) -> None:
+                 connect_timeout_s: float = CONNECT_TIMEOUT_S, appapi_dir: str = APPAPI_DIR,
+                 processing: str = "cartesian") -> None:
         """Connect and open the stream; raises GEConnectError with what to check on failure.
 
         :param host: "address:port" of the scanner's streaming port
         :type host: str
-        :param auth: authenticated (TLS) connect; impossible on macOS
+        :param auth: authenticated (TLS) connect; Linux / Windows only (no TLS loader on macOS)
         :type auth: bool
         :param synthetic: PyAppAPI's generated movie instead of a scanner
         :type synthetic: bool
@@ -321,9 +343,13 @@ class GEStream:
         :type connect_timeout_s: float, s
         :param appapi_dir: the PyAppAPI directory
         :type appapi_dir: str
+        :param processing: stream level, one of PROCESSING_LEVELS (module docstring, "Processing")
+        :type processing: str
         :rtype: None
         """
-        self.host, self.auth, self.synthetic = host, bool(auth), bool(synthetic)
+        if processing not in PROCESSING_LEVELS:
+            raise ValueError(f"processing {processing!r} not in {PROCESSING_LEVELS}")
+        self.host, self.auth, self.synthetic, self.processing = host, bool(auth), bool(synthetic), processing
         self.api, self.rt, self.sess = _import_appapi(appapi_dir)
         self.appapi_dir = appapi_dir
         self._last_index = None
@@ -334,8 +360,8 @@ class GEStream:
         if self.auth and not self.synthetic and not self.rt.secure_streaming_supported():
             raise GEConnectError(
                 "authenticated connect is impossible from this machine: its AppAPI HostLoader has no TLS "
-                "network loader (PyAppAPI SecureStreamingUnsupported; every macOS build). Use auth=False "
-                "(unencrypted; the scanner must allow it) or capture from a Linux/Windows machine")
+                "network loader (PyAppAPI SecureStreamingUnsupported, FINDINGS 2; every macOS build). Use "
+                "auth=False (unencrypted; the scanner must allow it) or capture from a Linux/Windows machine")
         self.session = self.sess.Session()
         try:
             if self.synthetic:
@@ -370,14 +396,15 @@ class GEStream:
         self.connect_s = time.perf_counter() - t0
 
     def _open_stream(self, max_pixels: int) -> None:
-        """Cartesian stream at square, even-sized pixels; waits for the first frame.
+        """Stream at ``self.processing``, square even-sized pixels; waits for the first frame.
 
         :rtype: None
         """
         api = self.api
-        kind, movie = self.session.displayable_movie(0, api.PROCESSING_CARTESIAN)
+        level = {"cartesian": api.PROCESSING_CARTESIAN, "rendered": api.PROCESSING_RENDERED}[self.processing]
+        kind, movie = self.session.displayable_movie(0, level)
         if movie is None:
-            raise GEConnectError("the scanner offers no cartesian 2D movie (is it in B-mode, and unfrozen?)")
+            raise GEConnectError(f"the scanner offers no {self.processing} 2D movie (is it in B-mode, and unfrozen?)")
         self.movie, self.movie_kind = movie, int(kind)
         box = self._box()
         width_mm = float(np.linalg.norm(box["dir1"])) * 1e3
@@ -385,9 +412,9 @@ class GEStream:
         px_mm = max(width_mm, depth_mm) / max_pixels
         W = 2 * max(1, int(round(width_mm / px_mm / 2)))
         H = 2 * max(1, int(round(depth_mm / px_mm / 2)))
-        self.stream, _g, _k = self.session.open_stream(0, api.PROCESSING_CARTESIAN, (W, H))
+        self.stream, _g, _k = self.session.open_stream(0, level, (W, H))
         if self.stream is None:
-            raise GEConnectError("open_stream returned no stream for the cartesian movie")
+            raise GEConnectError(f"open_stream returned no stream for the {self.processing} movie")
         first, deadline = None, time.perf_counter() + FIRST_FRAME_S
         while first is None and time.perf_counter() < deadline:
             first = self.poll()
@@ -396,6 +423,7 @@ class GEStream:
         if first is None:
             raise GEConnectError(f"stream opened but sent no frame in {FIRST_FRAME_S:.0f} s (scanner frozen?)")
         H1, W1 = first[0].shape
+        self.size_as_requested = (W1, H1) == (W, H)       # False: host default stream, box not its geometry (FINDINGS 12)
         self._geometry = geometry_from_box(box["origin"], box["dir1"], box["dir2"], W1, H1)
 
     def _box(self) -> dict:
@@ -485,7 +513,8 @@ class GEStream:
         :rtype: dict
         """
         return {"source": "synthetic" if self.synthetic else "live", "host": None if self.synthetic else self.host,
-                "auth": self.auth, "movie_kind": self.movie_kind,
+                "auth": self.auth, "processing": self.processing, "stream_size_as_requested": self.size_as_requested,
+                "movie_kind": self.movie_kind,
                 "movie_kind_name": {self.api.IMAGE_MOVIE_2D: "cartesian 2D",
                                     self.api.IMAGE_MOVIE_RENDERED: "rendered"}.get(self.movie_kind, "?"),
                 "probe": self.session.movie_metadata(self.movie), "stream": self.session.stream_metadata(self.stream),
@@ -574,6 +603,29 @@ def record(source, duration_s: float, native: bool = False) -> Clip:
                 host_time_s=np.array([r[1] for r in rows]), host_perf_s=np.array([r[2] for r in rows]),
                 scanner_time_s=np.array([r[3] for r in rows]), scanner_index=np.array([r[4] for r in rows], np.int64),
                 geometry=source.geometry(), meta=source.describe(), native=raw)
+
+
+def pixel_stats(frames: np.ndarray, ptp_max: int = CONSTANT_PTP_MAX) -> dict:
+    """Pixel content of a take: whether frames hold an image or one value (PyAppAPI FINDINGS 1).
+
+    :param frames: the take's frames as received
+    :type frames: np.ndarray, (n_frame, H, W) uint8
+    :param ptp_max: a frame whose max - min is at most this counts as constant
+    :type ptp_max: int, grey levels
+    :returns: ``first`` / ``middle`` / ``last``: {"index", "min", "max", "mean", "std"} over that
+        frame's pixels; ``constant_fraction``: fraction of frames that are constant; ``all_constant``
+    :rtype: dict
+    """
+    f = np.asarray(frames)
+    if f.ndim != 3 or not len(f):
+        raise ValueError(f"frames must be (n_frame, H, W) with n_frame >= 1, got {f.shape}")
+    flat = f.reshape(len(f), -1)                                            # (n_frame, H * W)
+    ptp = flat.max(axis=1).astype(int) - flat.min(axis=1).astype(int)       # (n_frame,)
+    const = ptp <= ptp_max                                                  # (n_frame,)
+    one = lambda i: {"index": int(i), "min": int(flat[i].min()), "max": int(flat[i].max()),
+                     "mean": float(flat[i].mean()), "std": float(flat[i].std())}
+    return {"first": one(0), "middle": one(len(f) // 2), "last": one(len(f) - 1),
+            "constant_fraction": float(const.mean()), "all_constant": bool(const.all()), "ptp_max": int(ptp_max)}
 
 
 def nominal_fps(clip: Clip) -> float:
@@ -857,7 +909,8 @@ def _encode_mp4(frames: np.ndarray, fps: float, path: str) -> str:
     :rtype: str
     """
     if not (FFMPEG and os.path.exists(FFMPEG)):
-        raise FileNotFoundError("ffmpeg executable not found (brew install ffmpeg); it writes the mp4")
+        raise FileNotFoundError("ffmpeg executable not found on PATH (Arch: pacman -S ffmpeg; macOS: brew install "
+                                "ffmpeg); it writes the mp4")
     n, H, W = frames.shape
     tmp = _tmp_name(path, ".mp4")
     cmd = [FFMPEG, "-hide_banner", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "gray",
@@ -932,7 +985,7 @@ def build_sidecar(clip: Clip, angle_deg: float, tag: str, kind: str, stem: str, 
         "timing": timing,
         "timestamps": {"host_time_s": clip.host_time_s, "host_perf_s": clip.host_perf_s,
                        "scanner_time_s": clip.scanner_time_s, "scanner_index": clip.scanner_index},
-        "scanner": clip.meta, "encoder": {"ffmpeg": FFMPEG, "crf": MP4_CRF, "preset": MP4_PRESET,
+        "content": pixel_stats(clip.frames), "scanner": clip.meta, "encoder": {"ffmpeg": FFMPEG, "crf": MP4_CRF, "preset": MP4_PRESET,
                                           "keyframe_s": KEYFRAME_S, "bframes": 0, "pix_fmt": "yuv420p"},
     }
 
@@ -994,6 +1047,9 @@ def write_take(clip: Clip, out_dir: str, angle_deg: float, tag: str, kind: str =
         run_path = resolve_arm_run(arm_run, out_dir)
         arm = arm_run_breathing(run_path) if run_path else None
         side = build_sidecar(clip, angle_deg, tag, kind, stem, arm_run, note, duration_s, written, arm, arm_link)
+        if side["content"]["constant_fraction"] > BLANK_FRAC_MAX:
+            print(f"WARNING {stem}: {side['content']['constant_fraction']:.0%} of frames are one value (blank, PyAppAPI "
+                  "FINDINGS 1); targets.py refuses it. Retake with --processing rendered", flush=True)
         tmps["sidecar"] = _tmp_name(paths["sidecar"], ".json")
         with open(tmps["sidecar"], "x") as fh:
             json.dump(side, fh, indent=1, default=_json_default)
@@ -1201,10 +1257,12 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--tags", nargs="+", default=None, help="one take per tag per angle (default: the name)")
     ap.add_argument("--seconds", type=float, default=None, help=f"take length (default {CLIP_S} / {STILL_S} s)")
     ap.add_argument("--host", default=GE_HOST, help="scanner host:port")
-    ap.add_argument("--auth", action="store_true", help="authenticated connect (impossible on macOS)")
+    ap.add_argument("--auth", action="store_true", help="authenticated (TLS) connect; Linux/Windows only")
     ap.add_argument("--user", default="", help="user for --auth (password/PIN from $GE_PASSWORD / $GE_PIN)")
     ap.add_argument("--synthetic", action="store_true", help="PyAppAPI synthetic movie, no scanner")
     ap.add_argument("--max-pixels", type=int, default=MAX_PIXELS, help="longest image side, px")
+    ap.add_argument("--processing", choices=PROCESSING_LEVELS, default="cartesian",
+                    help="stream level (rendered: Linux cartesian is blank on live data, PyAppAPI FINDINGS 1)")
     ap.add_argument("--no-npz", action="store_true", help="skip the lossless npz")
     a = ap.parse_args(argv)
     kind = "clip" if a.mode == "clips" else "still"
@@ -1213,13 +1271,15 @@ def main(argv: list[str] | None = None) -> int:
           f"takes to {out_dir}")
     duration_s = a.seconds if a.seconds is not None else (CLIP_S if kind == "clip" else STILL_S)
     try:
-        src = GEStream(a.host, auth=a.auth, synthetic=a.synthetic, user=a.user, max_pixels=a.max_pixels)
+        src = GEStream(a.host, auth=a.auth, synthetic=a.synthetic, user=a.user, max_pixels=a.max_pixels,
+                       processing=a.processing)
     except GEConnectError as exc:
         print(f"GE: {exc}")
         return 2
     with src:
         g = src.geometry()
-        print(f"GE {'synthetic' if a.synthetic else a.host}: {g['image_size_px'][0]}x{g['image_size_px'][1]} px, "
+        print(f"GE {'synthetic' if a.synthetic else a.host} ({a.processing}): "
+              f"{g['image_size_px'][0]}x{g['image_size_px'][1]} px, "
               f"{g['mm_per_px_mean']:.4f} mm/px (anisotropy {g['pixel_anisotropy']:.2%})")
         capture_session(src, out_dir, kind, a.tags or [a.name], duration_s, save_raw=not a.no_npz)
     return 0

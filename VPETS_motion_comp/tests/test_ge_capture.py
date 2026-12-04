@@ -213,6 +213,8 @@ def test_hw_ge_synthetic_end_to_end(tmp_path):
         assert any(line.split()[:1] == ["PASS"] and step in line for line in r.stdout.splitlines()), r.stdout
     side = G.read_sidecar(str(tmp_path / "hw" / "000_hwcheck.mp4"))
     assert side["scanner"]["source"] == "synthetic" and side["scanner"]["auth"] is False
+    assert side["scanner"]["processing"] == "cartesian" and side["scanner"]["stream_size_as_requested"] is True
+    assert any(line.split()[:2] == ["PASS", "content"] for line in r.stdout.splitlines()), r.stdout
     assert side["geometry"]["axis_x_px"] == pytest.approx(side["geometry"]["image_size_px"][0] / 2, abs=0.5)
 
 
@@ -269,3 +271,73 @@ def test_sidecar_records_arm_breathing(tmp_path):
     assert side["arm_breathing"]["breath_variation"] is False and side["arm_breathing"]["move_s"] == 2.4
     side = G.read_sidecar(G.write_take(clip, str(tmp_path / "ge_s"), 30, "s", "clip", arm_run="missing.h5")["mp4"])
     assert side["arm_breathing"] is None and side["arm_run"] == "missing.h5"
+
+
+class BlankSource(FakeSource):
+    """FakeSource whose frames are all one value (PyAppAPI FINDINGS 1), shaped like a GEStream."""
+
+    connect_s = 0.0
+
+    def poll(self):
+        r = super().poll()
+        return None if r is None else (np.ones_like(r[0]),) + r[1:]
+
+    def describe(self):
+        return {"source": "fake", "movie_kind_name": "cartesian 2D", "stream_size_as_requested": True,
+                "probe": None, "view_settings_flip_lr_ud": [False, False]}
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        pass
+
+
+def test_pixel_stats_and_content_step():
+    import hw_ge
+    blank = np.ones((5, 20, 30), np.uint8)
+    st = G.pixel_stats(blank)
+    assert st["all_constant"] and st["constant_fraction"] == 1.0 and st["middle"] == {
+        "index": 2, "min": 1, "max": 1, "mean": 1.0, "std": 0.0}
+    status, detail = hw_ge.content(blank)
+    assert status == "FAIL" and "FINDINGS 1" in detail and "--processing rendered" in detail
+    status, detail = hw_ge.content(blank, "rendered")
+    assert status == "FAIL" and "--processing rendered" not in detail and "blank as well" in detail
+    clip = G.record(FakeSource(), 0.1)
+    assert hw_ge.content(clip.frames)[0] == "PASS" and not G.pixel_stats(clip.frames)["all_constant"]
+    mixed = np.concatenate([clip.frames, np.full((1,) + clip.frames.shape[1:], 7, np.uint8)])
+    assert hw_ge.content(mixed)[0] == "WARN"
+
+
+def test_content_fails_on_a_mostly_blank_clip():
+    """Over BLANK_FAIL_FRAC constant frames FAILs even when some frames carry an image; a few WARN."""
+    import hw_ge
+    rng = np.random.default_rng(0)
+    img = rng.integers(0, 255, (10, 8, 8), dtype=np.uint8)                       # (n_frame, H, W)
+    mostly = img.copy(); mostly[:9] = 1
+    few = img.copy(); few[:2] = 1
+    assert hw_ge.content(mostly)[0] == "FAIL" and "BLANK" in hw_ge.content(mostly)[1]
+    assert hw_ge.content(few)[0] == "WARN"
+
+
+def test_hw_ge_reports_blank_clip_as_blank(tmp_path, monkeypatch):
+    import hw_ge
+    monkeypatch.setattr(G, "secure_streaming_supported", lambda *a: False)
+    monkeypatch.setattr(G, "GEStream", lambda *a, **k: BlankSource())
+    ck = hw_ge.run("", True, False, str(tmp_path / "hw"), clip_s=0.2)
+    rows = {step: (status, detail) for step, status, detail in ck.rows}
+    assert ck.failed and rows["content"][0] == "FAIL" and "FINDINGS 1" in rows["content"][1]
+    if HAVE_PIGMOTION:
+        assert rows["reopen"][0] == "PASS" and "not judged: blank" in rows["reopen"][1]
+
+
+@pytest.mark.skipif(not HAVE_SDK, reason="AppAPI SDK not extracted")
+def test_hw_ge_synthetic_rendered(tmp_path):
+    r = _run_hw(["--synthetic", "--seconds", "1", "--processing", "rendered"], tmp_path)
+    if "no rendered 2D movie" in r.stdout or "no stream for the rendered" in r.stdout:
+        pytest.skip("synthetic rendered stream unavailable on this host")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert any(line.split()[:2] == ["PASS", "content"] for line in r.stdout.splitlines()), r.stdout
+    side = G.read_sidecar(str(tmp_path / "hw" / "000_hwcheck.mp4"))
+    assert side["scanner"]["processing"] == "rendered" and side["scanner"]["stream_size_as_requested"] is True
+    assert side["scanner"]["movie_kind_name"] == "rendered"

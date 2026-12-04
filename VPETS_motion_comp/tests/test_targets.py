@@ -29,7 +29,7 @@ export(s, r, sys.argv[3])
 print(json.dumps({"L": s.common_length(), "complete": s.complete_videos()}))
 """
 
-pytestmark = pytest.mark.skipif(not TR.HAVE_PIGMOTION, reason="pigMotion venv (its fusion/export) missing")
+needs_pigmotion = pytest.mark.skipif(not TR.HAVE_PIGMOTION, reason="pigMotion venv (its fusion/export) missing")
 
 
 def truth_disp_m(k):
@@ -64,6 +64,7 @@ def registration_file(tmp_path, T, x_positive="left", flip_y=True):
     return REG.write_registration(reg, str(tmp_path / "reg"))
 
 
+@needs_pigmotion
 def test_targets_match_truth_through_pigmotion(tmp_path):
     T = TR.true_T(1.0)
     csv = site_export(tmp_path)
@@ -86,6 +87,7 @@ def test_targets_match_truth_through_pigmotion(tmp_path):
     assert back["registration_rms_m"] < 1e-9 and len(back["source"]["clips"]) == len(TR.ANGLES)
 
 
+@needs_pigmotion
 def test_I1_reads_the_same_in_references(tmp_path):
     """The I1 consumer already written (references.read_targets / target_at) agrees with this file."""
     references = pytest.importorskip("references")
@@ -98,6 +100,7 @@ def test_I1_reads_the_same_in_references(tmp_path):
     np.testing.assert_array_equal(theirs["home_A_m"], mine["home_A_m"])
 
 
+@needs_pigmotion
 def test_refusals_and_scale_check(tmp_path):
     T = TR.true_T(0.0)
     reg = registration_file(tmp_path, T)
@@ -112,17 +115,23 @@ def test_refusals_and_scale_check(tmp_path):
     np.testing.assert_allclose(tg["target_A_m"], REG.apply_T(T, HOME_W_M + truth_disp_m(np.arange(L))), atol=2e-6)
 
 
-def arm_run_file(path, breath_variation, move_s, angle_deg=None, aborted=False):
+def arm_run_file(path, breath_variation, move_s, angle_deg=None, aborted=False, arm_log=None, cycles=3,
+                 settle_t1=None):
     """A minimal run file with one resp phase (common/runfile.py layout: phases/<name> attr
-    trajectory_meta), its root ``aborted`` and, when given, the probe angle in its params."""
+    trajectory_meta), its root ``aborted`` and, when given, the probe angle in its params, an
+    ``arm_log`` (host_t (n,), p_m (n, 3)) and the phase's settle end."""
     import h5py
-    with h5py.File(path, "w") as fh:
+    with h5py.File(path, "x") as fh:
         fh.attrs["aborted"] = aborted
         if angle_deg is not None:
             fh.attrs["params"] = json.dumps({"s2": {"angle_deg": angle_deg}})
         g = fh.create_group("phases/armonly")
         g.attrs["trajectory_meta"] = json.dumps({"kind": "resp", "breath_variation": breath_variation,
-                                                 "move_s": move_s, "period_s": 4.0, "dwell_s": 1.6, "cycles": 3})
+                                                 "move_s": move_s, "period_s": 4.0, "dwell_s": 1.6, "cycles": cycles})
+        if settle_t1 is not None:
+            g.attrs["settle"] = json.dumps({"settle_s": 1.0, "t0": settle_t1 - 1.0, "t1": settle_t1})
+        if arm_log is not None:
+            fh["arm_log/host_t"], fh["arm_log/p_m"] = arm_log
     return str(path)
 
 
@@ -134,6 +143,7 @@ def arm_runs(d, stem, breath_variation, move_s, angle_shift=0.0, aborted=False):
     return stem + "_{a:g}.h5"
 
 
+@needs_pigmotion
 def test_dropped_frames_in_breath_refused(tmp_path):
     reg = registration_file(tmp_path, TR.true_T(0.0))
     csv = site_export(tmp_path, skip_at=10, name="drop")
@@ -143,6 +153,7 @@ def test_dropped_frames_in_breath_refused(tmp_path):
     assert tg["allow_dropped"] and any("dropped" in w for w in tg["warnings"])
 
 
+@needs_pigmotion
 def test_arm_run_breathing_checked(tmp_path):
     reg = registration_file(tmp_path, TR.true_T(0.0))
     name = arm_runs(tmp_path / "ge_var", "run_var", True, 1.0)
@@ -165,6 +176,7 @@ def test_arm_run_breathing_checked(tmp_path):
     assert any("NOT checked" in w for w in tg["warnings"])
 
 
+@needs_pigmotion
 def test_read_targets_schema_and_no_move_advice(tmp_path):
     reg = registration_file(tmp_path, TR.true_T(0.0))
     tg = TG.build_targets("a", site_export(tmp_path, name="sch"), reg)
@@ -181,6 +193,7 @@ def test_read_targets_schema_and_no_move_advice(tmp_path):
         TG.read_targets(str(bad))
 
 
+@needs_pigmotion
 def test_mirrored_I2_refused(tmp_path):
     reg = registration_file(tmp_path, TR.true_T(0.0))
     d = json.load(open(reg))
@@ -189,3 +202,204 @@ def test_mirrored_I2_refused(tmp_path):
     bad.write_text(json.dumps(d))
     with pytest.raises(ValueError, match="mirrored"):
         TG.build_targets("a", site_export(tmp_path), str(bad))
+
+
+# ---- H6: against the arm (no pigMotion needed except the end-to-end test) ----------------------
+RATE_HZ = 125.0
+
+
+def arm_log_of(excursion_m, move_s, cycles, dwell_s=1.2, lead_s=2.0, t0_s=100.0, noise_m=10e-6, seed=0,
+               approach_m=None):
+    """Synthetic arm log: lead dwell, then ``cycles`` x (excursion, dwell); excursion_m(phase) -> (n, 3) m.
+    ``approach_m``: the log starts away from home and moves there first (before any settle)."""
+    def seg(n):
+        return np.arange(n) / RATE_HZ
+    n_move, n_dwell, n_lead = int(round(move_s * RATE_HZ)), int(round(dwell_s * RATE_HZ)), int(round(lead_s * RATE_HZ))
+    parts = [np.zeros((n_lead, 3))]
+    starts = []
+    for c in range(cycles):
+        starts.append(sum(len(x) for x in parts) / RATE_HZ)
+        parts += [excursion_m(np.arange(n_move) / n_move), np.zeros((n_dwell, 3))]
+    p = np.concatenate(parts)                                                         # (n, 3) m
+    if approach_m is not None:
+        ramp = np.linspace(1.0, 0.0, int(RATE_HZ))[:, None] * np.asarray(approach_m)[None]
+        p = np.concatenate([ramp, p])
+        starts = [s + 1.0 for s in starts]
+    p = p + np.random.default_rng(seed).normal(0.0, noise_m, p.shape)
+    t = t0_s + np.arange(len(p)) / RATE_HZ                                            # (n,) s
+    return t, p, t0_s + np.array(starts)
+
+
+def test_excursions_split_on_the_nominal_breath():
+    import breathing as BR
+    move_s = BR.imaging_trajectory_no_variation(1).meta["move_s"]
+    t, p, starts = arm_log_of(BR.excursion_pose, move_s, cycles=4)
+    ex = TG.arm_excursions(t, p, move_s)
+    assert ex["d_m"].shape == (4, TG.N_PHASE, 3)
+    np.testing.assert_allclose(ex["window_s"][:, 0], starts, atol=0.012)            # departure within ~1.5 samples
+    truth = BR.excursion_pose(ex["phase"])                                           # (n_phase, 3) m, on 8 ms samples
+    err = np.linalg.norm(ex["d_m"].mean(0) - truth, axis=1)                          # (n_phase,) m
+    assert np.sqrt(np.mean(err ** 2)) < 0.06e-3 and err.max() < 0.2e-3
+    assert np.all(ex["crossing_s"][:, 0] > ex["window_s"][:, 0])                     # crossings lag departure
+    with pytest.raises(ValueError, match="runs past the end|excursion at"):           # log cut mid-breath
+        TG.arm_excursions(t[:len(t) - int(2.0 * RATE_HZ)], p[:len(t) - int(2.0 * RATE_HZ)], move_s)
+    with pytest.raises(ValueError, match="merged, stopped or partial"):               # a breath half the path's length
+        TG.arm_excursions(*arm_log_of(BR.excursion_pose, 0.5 * move_s, 3)[:2], move_s)
+
+
+def test_fit_recovers_rotation_scale_and_shift():
+    import breathing as BR
+    R0 = TR.rot("z", 37.0) @ TR.rot("x", 12.0) @ TR.rot("y", -5.0)
+    s0, delta0, L = 1.04, 0.03, 41
+    psi = np.arange(L) / (L - 1)
+    d_W = BR.excursion_pose(psi - delta0) @ R0 / s0                                  # (L, 3) m: R0^T d_A / s0
+    d_W[psi - delta0 < 0] = 0.0
+    d_W += np.random.default_rng(1).normal(0.0, 20e-6, d_W.shape)
+    phase = np.linspace(0, 1, TG.N_PHASE)
+    d_A = BR.excursion_pose(phase)                                                   # (n, 3) m
+    f = TG.fit_arm(phase, d_A, psi, d_W)
+    assert TG.rotation_angle_deg(f["R"], R0) < 0.5
+    assert f["scale"] == pytest.approx(s0, rel=0.01)
+    assert f["delta"] == pytest.approx(delta0, abs=0.003)
+    assert f["rms_m"] < 0.1e-3 and not f["delta_at_edge"]
+    assert np.linalg.det(f["R"]) == pytest.approx(1.0)
+    g = TG.fit_arm(phase, d_A, psi, d_W, fixed_scale=True)
+    assert g["scale"] == 1.0 and g["rms_m"] > f["rms_m"]
+    np.testing.assert_allclose(g["R"], f["R"], atol=0.02)
+    assert TG.fit_arm(phase, d_A, psi, d_W, delta_max=0.01)["delta_at_edge"]
+
+
+def test_arm_displacement_averages_runs_and_refuses_mismatch(tmp_path):
+    import breathing as BR
+    move_s = BR.imaging_trajectory_no_variation(1).meta["move_s"]
+    paths = []
+    for i in range(2):
+        t, p, _ = arm_log_of(BR.excursion_pose, move_s, cycles=3, seed=i, approach_m=[3e-3, 0, 0])
+        paths.append(arm_run_file(tmp_path / f"r{i}.h5", False, move_s, 30.0, arm_log=(t, p), cycles=3,
+                                  settle_t1=t[0] + 1.5))                     # approach before the settle end
+    arm = TG.arm_displacement(paths)
+    assert arm["n_excursions"] == 6 and [r["n_excursions"] for r in arm["runs"]] == [3, 3]
+    assert np.max(np.linalg.norm(arm["d_A_m"] - BR.excursion_pose(arm["phase"]), axis=1)) < 0.2e-3
+    assert all(r["rms_from_mean_m"] < 0.03e-3 for r in arm["runs"])                    # re-timed: noise only
+    assert all(np.all(np.abs(r["align_s"]) < 0.02) for r in arm["runs"])
+    t, p, _ = arm_log_of(BR.excursion_pose, move_s, cycles=3, approach_m=[3e-3, 0, 0])
+    no_settle = arm_run_file(tmp_path / "ns.h5", False, move_s, 30.0, arm_log=(t, p), cycles=3)
+    with pytest.raises(ValueError, match="excursion"):                                 # the approach counts as motion
+        TG.arm_displacement([no_settle])
+    short = arm_run_file(tmp_path / "c.h5", False, move_s, 30.0, arm_log=(t, p), cycles=5, settle_t1=t[0] + 1.5)
+    with pytest.raises(ValueError, match="the path has 5 breaths"):
+        TG.arm_displacement([short])
+    other = arm_run_file(tmp_path / "m.h5", False, 2.0, 30.0, arm_log=(t, p), cycles=3, settle_t1=t[0] + 1.5)
+    with pytest.raises(ValueError, match="different excursion lengths"):
+        TG.arm_displacement([paths[0], other])
+    with pytest.raises(ValueError, match="no arm_log"):
+        TG.arm_displacement([arm_run_file(tmp_path / "nolog.h5", False, move_s, 30.0)])
+    with pytest.raises(ValueError, match="no S2 arm-run file"):
+        TG.arm_displacement([])
+
+
+def test_rotation_angle():
+    assert TG.rotation_angle_deg(TR.rot("z", 10.0), TR.rot("z", 13.5)) == pytest.approx(3.5)
+    assert TG.rotation_angle_deg(TR.rot("x", 40.0), TR.rot("x", 40.0)) == pytest.approx(0.0, abs=1e-6)
+
+
+@needs_pigmotion
+def test_arm_check_end_to_end(tmp_path, capsys):
+    """pigMotion's export of a known W trajectory + arm runs whose logs carry R_true of it: the fit
+    returns R_true, s = 1, delta = 0, and the I2 file of the same rotation agrees with it."""
+    T = TR.true_T(1.0)
+    R_true, move_s = T[:3, :3], 1.0                                                   # L = 41 frames at 25 ms
+    exc = lambda ph: truth_disp_m(np.asarray(ph) * (L - 1)) @ R_true.T
+    d = tmp_path / "ge_arm"
+    os.makedirs(d)
+    for a in TR.ANGLES:
+        t, p, _ = arm_log_of(exc, move_s, cycles=3, seed=int(a))
+        arm_run_file(os.path.join(d, f"s2_{a:g}.h5"), False, move_s, a, arm_log=(t, p), cycles=3)
+    csv = site_export(tmp_path, name="arm", arm_run="s2_{a:g}.h5")
+    reg = registration_file(tmp_path, T)
+    res = TG.compare_with_arm("site1", csv, registration_path=reg)
+    f = res["fit"]
+    assert TG.rotation_angle_deg(f["R"], R_true) < 0.3
+    assert f["scale"] == pytest.approx(1.0, abs=0.01) and abs(f["delta_phase"]) <= 0.005
+    assert f["rms_m"] < 0.1e-3 and res["n_excursions"] == 3 * len(TR.ANGLES)
+    assert res["registration"]["angle_to_T_AW_deg"] < 0.3
+    assert res["as_used"]["rms_m"] < 0.1e-3 and res["as_used"]["max_m"] < 0.3e-3
+    assert not [w for w in res["warnings"] if "NOT checked" not in w]
+    assert res["fit_scale_1"]["scale"] == 1.0
+    out = str(tmp_path / "out")
+    assert TG.main(["arm-check", "--site", "site1", "--csv", csv, "--registration", reg, "--out-dir", out]) == 0
+    js = json.load(open(os.path.join(out, "site1_arm_check.json")))
+    assert js["schema"] == TG.ARM_CHECK_SCHEMA and os.path.exists(os.path.join(out, "site1_arm_check.png"))
+    np.testing.assert_allclose(js["fit"]["R"], f["R"], atol=1e-9)
+    with pytest.raises(FileExistsError):
+        TG.main(["arm-check", "--site", "site1", "--csv", csv, "--out-dir", out])
+    other = registration_file(tmp_path / "o", T, "right", False)
+    with pytest.raises(ValueError, match="relabel"):
+        TG.compare_with_arm("site1", csv, registration_path=other)
+    import matplotlib.pyplot as plt
+    fig = TG.arm_check_figure(res)
+    assert len(fig.axes) == 4
+    plt.close(fig)
+
+
+def _judged(delta0=0.0, s0=1.0, R_err=np.eye(3)):
+    """Nominal breath through a known R0; pigMotion's d_W with a start frame delta0 early and scale
+    1/s0; T_AW's rotation R0 @ R_err. Returns (free fit, as-used error, warnings)."""
+    import breathing as BR
+    R0 = TR.rot("z", 37.0) @ TR.rot("x", 12.0)
+    move_s = BR.imaging_trajectory_no_variation(1).meta["move_s"]
+    psi = np.arange(81) / 80
+    d_W = BR.excursion_pose(psi - delta0) @ R0 / s0                                  # (L, 3) m
+    d_W[psi - delta0 < 0] = 0.0
+    phase = np.linspace(0, 1, TG.N_PHASE)
+    d_A = BR.excursion_pose(phase)                                                   # (n, 3) m
+    speed = float(np.max(np.linalg.norm(np.diff(d_A, axis=0), axis=1)) / (np.diff(phase)[0] * move_s))
+    f = TG.fit_arm(phase, d_A, psi, d_W)
+    R_AW = R0 @ R_err
+    au = TG.as_used_error(phase, d_A, psi, d_W, R_AW)
+    return f, au, TG.judge(f, move_s, speed, au, TG.rotation_angle_deg(f["R"], R_AW))
+
+
+def test_judge_clean_path_is_quiet():
+    f, au, warn = _judged()
+    assert au["rms_m"] < 0.1e-3 and warn == []
+
+
+def test_early_start_frame_is_caught_although_the_fit_absorbs_it():
+    f, au, warn = _judged(delta0=0.05)                                               # 120 ms early on a 2.4 s excursion
+    assert f["rms_m"] < 0.1e-3                                                       # the free fit hides it
+    assert au["rms_m"] > TG.AS_USED_WARN_M
+    assert any(w.startswith("AS USED") for w in warn) and any("phase shift" in w for w in warn)
+
+
+def test_wrong_scale_is_caught():
+    f, au, warn = _judged(s0=1.15)
+    assert f["scale"] == pytest.approx(1.15, rel=0.01) and f["rms_m"] < 0.1e-3
+    assert any("scale 1.15" in w for w in warn)                                     # warned on its own:
+    assert 0.5e-3 < au["rms_m"] < TG.AS_USED_WARN_M                                  # ~0.94 mm RMS, under half a cloud
+
+
+def test_wrong_T_AW_rotation_is_caught():
+    f, au, warn = _judged(R_err=TR.rot("y", 10.0))
+    assert f["rms_m"] < 0.1e-3
+    assert any("differ by 10.0" in w for w in warn)
+    assert au["rms_m"] > TG.AS_USED_WARN_M and any(w.startswith("AS USED") for w in warn)
+
+
+@needs_pigmotion
+@pytest.mark.parametrize("patch, match", [({"scanner": {"stream_size_as_requested": False}}, "default-size stream"),
+                                          ({"content": {"constant_fraction": 0.9}}, "blank take")])
+def test_untrusted_or_blank_takes_refused(tmp_path, monkeypatch, patch, match):
+    """A take on the host's fallback-size stream (FINDINGS 12) or a blank one (FINDINGS 1) never reaches I1."""
+    reg = registration_file(tmp_path, TR.true_T(0.0))
+    csv = site_export(tmp_path, name="untrusted")
+    read = G.read_sidecar
+
+    def patched(path):
+        side = read(path)
+        for k, v in patch.items():
+            side.setdefault(k, {}).update(v)
+        return side
+    monkeypatch.setattr(G, "read_sidecar", patched)
+    with pytest.raises(ValueError, match=match):
+        TG.build_targets("a", csv, reg)

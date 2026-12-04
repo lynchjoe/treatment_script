@@ -38,9 +38,20 @@ Supply steps follow treatment_script CLAUDE.md 2.1: Joseph's permission for ever
 |---|---|---|---|---|
 | H1 | Does board op 8 return f[0..K-1] in slot order, computed from the right slot? (DESIGN.md 8, `references.py:39`) | `hw_refs.py --array --k 8` | `finite`, `duplicate` and `recompute` per board; what f[K..9] hold | Pass: nothing. Fail: mref's layout assumption is wrong; stop |
 | H2 | Do the boards clear FIRE after a `clear_user_flag_after` sync? | `hw_oneshot.py --array --out-dir <abs>` | `confirmed` on every board | Required for any cavitating run (treat.py refuses without it) |
-| H3 | Does the loop's plumbing run on every board, and how fast does the Linux host turn a frame around? | `hw_loop.py --array --variant partition`, then `--variant offset`, K = 8, fake refs (**needs N4**) | Stamp present every frame on every board; partition or offset carried; achieved frame rate against `CAV_FRAME_PRF_HZ` (100 Hz); largest result gap against `MAX_FRAME_GAP_S`; decision latency (`array_io.py:230` assumes ~2 ms, untested) | `CAV_FRAME_PRF_HZ`, `MAX_FRAME_GAP_S`; **partition or offset** (DESIGN.md S5, chosen on the bench) |
+| H3 | Does the loop's plumbing run on every board, and how fast does the Linux host turn a frame around? | `hw_loop.py --calibration cal.json --fake-refs 8 --array --variant partition`, then `--variant offset` (N4) | Board side: stamp present, `stamp_count` = frame + 1 and `stamp_loop_idx` = location on every board, every frame; host side only (`host_` fields): fired and withheld frames, slot switches. Achieved frame rate against `CAV_FRAME_PRF_HZ` (100 Hz); largest result gap against `MAX_FRAME_GAP_S`; decision latency (`array_io.py:230` assumes ~2 ms, untested) | `CAV_FRAME_PRF_HZ`, `MAX_FRAME_GAP_S`; **partition or offset** (DESIGN.md S5, chosen on the bench) |
 
 H1-H3 can run while H4 is set up: the GE does not touch the array.
+
+**What H3 cannot show.** No board reports back the FIRE value it applied or the location it
+steered to. The 60-byte stamp overlays the result header's commanded location, and the loop saves
+no bulk records. So H3 shows that the host commands the right partition or offset and that every
+board answers every frame, **not that the boards obeyed**. Cold, nothing else can show it either.
+Options:
+- **(a)** Accept it. Steering is first seen physically, in H7's marks and H11's lesion position.
+- **(b)** In the cold hw_loop only, give the treatment command a receive and save its bulk record:
+  the bulk preamble still carries `acq_steering_locs`, the location the board actually used.
+
+This is a design decision for Joseph, and it is not built.
 
 ## 2. The GE on Linux (no array)
 
@@ -48,22 +59,40 @@ H1-H3 can run while H4 is set up: the GE does not touch the array.
 |---|---|---|---|---|
 | H4 | Does the live scanner stream real pixels to Linux, with or without TLS, at what rate? | `hw_ge.py --host <ip:port>`, then `--auth` if refused | Connect with `auth=False` or `--auth`; **pixel content** (PyAppAPI FINDINGS 1: on Linux, `PROCESSING_CARTESIAN` of acquired data is a constant; no error); movie kind (FINDINGS 8); fps and dropped frames; mm per pixel | `GE_HOST`, auth default; whether the cartesian stream is usable; `CLIP_S` |
 
-Today `hw_ge.py` has no pixel-content check. A blank clip would most likely fail step 8, but
-by accident: a constant frame equals its own mirror, so `mad_first < mad_first_mirrored`
-fails, and the report reads as a decode or mirroring problem. N1 makes the check direct and
-lets the rendered stream be recorded in the same session for comparison.
+`hw_ge.py` step 7 ("content", N1) FAILs as BLANK when over half the frames are one value, and step 9
+(reopen) then does not judge the mirror and seek tests, which a constant clip would fail for the wrong
+reason. If cartesian is blank, rerun with `--processing rendered`. Its geometry is then checked by
+H6, and a stream that comes back at the host's default size (FINDINGS 12) is a WARN in step 5.
+
+If H4 settles on rendered, set `GE_PROCESSING = "rendered"` in `run_motion_comp.py`; every GE child gets it.
+Every take records its pixel statistics in its sidecar, and `ge_capture` warns at the take. `targets.py` refuses
+a blank take, and any take on the host's default-size stream, whose mm per pixel is not trusted.
 
 ## 3. Arm and GE, no supply: the imaging chain against the arm
 
 | ID | Question | Run | Read off | What it changes |
 |---|---|---|---|---|
 | H5 | Does the UR5 follow the breathing path with the phantom loaded? | `motion_runs.py s2` at one angle | Arm-log tracking lag and peak error (`arm_io.tracking_report`). The fake arm assumes ~115 ms; `DWELL_STOP_MARGIN_S` assumes ~0.12 s | Breath extents and period (D10); `DWELL_STOP_MARGIN_S` |
-| H6 | **How accurate are comp's targets?** pigMotion's trajectory against the motion the arm actually made | S2 at every `S2_ANGLES_DEG` on a sacrificial fiducial; pigMotion clicks; **N2** | Fit of pigMotion's displacement d_W(phase) to the arm's logged displacement in A over the same breath: rotation, **scale** (should be 1: checks mm per pixel), RMS residual, time offset | `S2_ANGLES_DEG`, `CLIP_S`, `S2_BREATHS`. A residual near the cloud size (2 mm) means comp cannot beat gated, whatever the boards do |
+| H6 | **How accurate are comp's targets?** pigMotion's trajectory against the motion the arm actually made | S2 at every `S2_ANGLES_DEG` on a sacrificial fiducial; pigMotion clicks; **N2** | **As-used error** (headline, needs the I2 file from H7): d_A_arm − R_AW · d_W with no shift and s = 1, exactly what `build_targets` gives comp. Diagnostics: a free fit's rotation, **scale** (should be 1: checks mm per pixel), start-frame shift δ, and shape residual | `S2_ANGLES_DEG`, `CLIP_S`, `S2_BREATHS`; the pigMotion start frame. An as-used error near the cloud size (2 mm) means comp cannot beat gated, whatever the boards do |
 
-H6 is the only place in the plan where comp's targets meet ground truth. The residual
-includes everything: hand-set probe angles, pigMotion's fusion, GE scaling, and gel that does
-not move rigidly with the arm. H6 also gives a rotation for T_AW **without clouds**, which H7
-cross-checks.
+H6 is the only place in the plan where comp's targets meet ground truth.
+
+The free fit absorbs a wrong start frame, a wrong scale and a wrong rotation, so its residual is
+**shape error only**: pigMotion's fusion, the clicks, hand-set probe angles, and gel that does
+not move rigidly with the arm. A start frame 120 ms early leaves a 0.06 mm residual but a 1.8 mm
+as-used error.
+
+The as-used error includes all of those, so run `arm-check` again with `--registration` once H7
+has produced I2. Warnings (PLACEHOLDER tolerances):
+- as-used RMS above 1 mm;
+- |s − 1| above 2 %;
+- start-frame shift above 0.5 mm at peak speed;
+- I2 rotation more than 2° from the arm-fitted rotation.
+
+**H6 alone cannot catch a mirrored image frame.** The breathing path is nearly planar
+(0.74 mm off its best-fit line), so a mirrored W fits as well as the true one with a proper
+rotation. Only the comparison with the cloud registration (H7) catches it, and the rotation
+about the path's long axis is weakly determined.
 
 ## 4. Supply on (permission each run)
 
@@ -78,13 +107,13 @@ pulse itself (`INTERROG_CT_S`, `INTERROG_GAIN_DB`) transmits in H8-H11 as well.
 | H8 | Do the references separate on this phantom? | `motion_runs.py s3` + `references.py` on a sacrificial site; then `hw_loop.py --array --power-supply` on the staircase | Dwell fraction (D9 refuses under 20 %); rest threshold against the motion distances; fraction selected == k at each held pose (the confusion between neighbouring references) | K, `REF_K_THR`, `S3_BREATHS`, `INTERROG_CT_S`, `INTERROG_GAIN_DB` |
 | H9 | Do the references survive the arm leaving and coming back, and the wait between S3 and S6? | After H8's S3: arm to another site's home and back, wait the planned S3 → S6 interval, then `treat.py --params no_cavitate` (the capture phase is enough) | Substitution distances against `make_match`'s limit. treat.py already stores them | `SUB_MAX_SEP_FRAC`, `CAPTURE_BREATHS`; whether S3 must run right before its S6 |
 | H10 | Dress rehearsal below cavitation: where would each arm have fired? | `treat.py --params no_cavitate` for `none`, `gated` and `comp`, breathing path; **N3** | Per frame: the phantom point from the arm log against the selected reference's target (comp's targeting error, and gated's); fire fraction per arm; projected treatment time; frame gaps | `DUTY_GUESS`, `TIME_MARGIN`. **Go/no-go for comp:** its error must sit well inside the cloud |
-| H11 | **What does the treatment do to the speckle?** | `treat.py --params cavitate`, arms `none` and `gated`, sacrificial site; **N3** | (a) distance to the rest reference on dwell frames against cumulative fires (references going stale as the lesion forms); (b) dwell frames right after a fire against those after none (residual bubbles, 1 / FRAME_PRF later); (c) interrogation amplitude after treatment pulses (supply droop) | `CAV_FRAME_PRF_HZ`, `CAV_PULSES_PER_LOC`. If (a) drifts past threshold, gated and comp starve: that is a **design** change (refresh references during the run), not a parameter |
+| H11 | **What does the treatment do to the speckle?** | `treat.py --params cavitate`, arms `none` and `gated`, sacrificial site; **N3** | (a) distance to the rest reference on dwell frames against cumulative fires (references going stale as the lesion forms); (b) dwell frames right after a fire against those after none (residual bubbles, 1 / FRAME_PRF later); (c) interrogation amplitude after treatment pulses (supply droop): **not recorded** by treat.py (no interrogation waveforms kept in the treat phase), so N3 reports it unavailable | `CAV_FRAME_PRF_HZ`, `CAV_PULSES_PER_LOC`. If (a) drifts past threshold, gated and comp starve: that is a **design** change (refresh references during the run), not a parameter |
 | H12 | Can the lesion be read out? | S7 on H11's site: B-mode volume and sectioning | Lesion visible and segmentable | `PRESCRIBED_PAD_MM`; D6 |
 
 H11 is the test most likely to change the design. Nothing upstream of it can predict how a
 lesion forming in the interrogation's own field changes the waveform it is compared against.
 
-## 5. Code these tests need (proposed, not built)
+## 5. Code these tests needed (built December 2026)
 
 | | What | Size |
 |---|---|---|
@@ -94,7 +123,25 @@ lesion forming in the interrogation's own field changes the waveform it is compa
 | N4 | `hw_loop.py` cannot run cold on the real array today, though its docstring says it can: `--fake-refs` is refused with `--array` (`hw_loop.py:199`), no I3 file exists before the supply is on, and cold noise never passes `make_match`'s substitution limit (`treat.py:244`), so the run stops before the frame loop. Fix: allow `--fake-refs K` on the array **without** the supply, loading K distinct captured noise pulses into the slots with no substitution check (as `hw_refs.py` does) and nominal thresholds. Selection is meaningless cold; stamps, partition and offset switches, flags and frame rate are not | small |
 | C1 | `config.SUKESCHIP_REPO` is `~/research/sukesChip` (`common/config.py:17`). The element table should come from the **imported** `histotripsy` package instead, so the table always matches the code that runs. `ge_capture.py:112` and `:140-141` (AppAPI, pigMotion) are `/Users/joel` paths | small |
 
-The rest of the plan runs on scripts that exist today.
+Usage:
+
+```bash
+python hw_ge.py --host <ip:port> [--auth] [--processing rendered]
+```
+
+```bash
+python hw_loop.py --calibration cal.json --fake-refs 8 --array --variant partition
+```
+
+```bash
+python targets.py arm-check --site site1 --csv path/site1.csv [--registration <I2>]
+```
+
+```bash
+python rehearsal.py analyse RUN.h5 [RUN.h5 ...] [--figures]
+```
+
+In `run_motion_comp.py`, `hw_loop(..., fake_k=K)` is allowed on the real array only with `USE_POWER_SUPPLY` off.
 
 ## 6. Linux environment (from the Arch container, December 2026)
 
@@ -111,5 +158,8 @@ The rest of the plan runs on scripts that exist today.
   On hardware, that same failure is what H3 and H10 measure (path length is sized from
   `DUTY_GUESS` and the frame rate). pigMotion 177 passed (skips: example videos not copied).
   PyAppAPI 38 passed: the Linux HostLoader loads, has TLS, and decodes a synthetic frame.
+- After N1-N4 and C1: Mac 247 passed. Arch container (`VPETS_TEST_CLOCK=1`): 231 passed, 14 skipped
+  (pigMotion's own venv is not in the container). The 2 `hw_ge` subprocess tests need a display for Qt
+  and pass under `xvfb-run`; the Linux machine's desktop provides one.
 - S0 runs `../vpets_in_vitro_2026/session_calibration.py`, so the Linux machine needs that
   directory beside this one, not just `VPETS_motion_comp/`.

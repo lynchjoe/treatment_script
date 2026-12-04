@@ -219,8 +219,12 @@ def test_ambiguous_or_missing_inputs_stop(root, monkeypatch):
     with pytest.raises(SystemExit):
         RM.hw_loop("offset", "nosite")
     monkeypatch.setattr(RM, "REAL_ARRAY", True)
-    with pytest.raises(SystemExit, match="synthetic"):
+    cmd = RM.command(RM.hw_loop("offset", "s1", fake_k=3), root)       # cold array: allowed
+    assert "--array" in cmd and "--fake-refs" in cmd and "--power-supply" not in cmd
+    monkeypatch.setattr(RM, "USE_POWER_SUPPLY", True)
+    with pytest.raises(SystemExit, match="only cold"):
         RM.command(RM.hw_loop("offset", "s1", fake_k=3), root)
+    monkeypatch.setattr(RM, "USE_POWER_SUPPLY", False)
     with pytest.raises(SystemExit, match="SAVE_ROOT"):
         RM.main([], ask=lambda _: "q", runs=[])                      # SAVE_ROOT is PLACEHOLDER
 
@@ -324,3 +328,10 @@ def test_treat_out_dir_is_where_the_summary_looks(root, monkeypatch):
     for e in (RM.hw_loop("offset", "s1"), RM.hw_refs(4)):                 # bench checks: checkout/<day>, as given
         c = RM.command(e, root)
         assert c[c.index("--out-dir") + 1] == os.path.join(root, "checkout", RM._today())
+
+
+def test_ge_processing_reaches_every_ge_child(monkeypatch):
+    """GE_PROCESSING is passed to hw_ge and ge_capture, so a blank Linux cartesian stream is fixed in one place."""
+    assert RM._ge_flags()[-2:] == ["--processing", "cartesian"]
+    monkeypatch.setattr(RM, "GE_PROCESSING", "rendered")
+    assert RM._ge_flags()[-2:] == ["--processing", "rendered"]

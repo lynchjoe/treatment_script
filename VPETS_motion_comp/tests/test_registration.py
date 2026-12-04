@@ -45,7 +45,8 @@ def make_clips(out_dir, tag, angles=ANGLES, n_frame=2, dt_s=0.025, skip_at=None,
     paths = {}
     idx = np.arange(n_frame) + (0 if skip_at is None else (np.arange(n_frame) > skip_at))
     for a in angles:
-        clip = G.Clip(frames=np.zeros((n_frame, 16, 16), np.uint8), host_time_s=np.arange(n_frame) * dt_s,
+        frames = np.tile(np.arange(16, dtype=np.uint8) * 8, (n_frame, 16, 1))   # (n_frame, 16, 16) a ramp: not blank
+        clip = G.Clip(frames=frames, host_time_s=np.arange(n_frame) * dt_s,
                       host_perf_s=np.arange(n_frame) * dt_s, scanner_time_s=idx * dt_s,
                       scanner_index=idx, geometry=G.geometry_from_box(*BOX, IMG_W, IMG_H), meta={"source": "test"})
         run = arm_run.format(a=a) if arm_run else None                   # "{a:g}" names one arm run per angle

@@ -49,6 +49,7 @@ USE_POWER_SUPPLY    = False                                # needs REAL_ARRAY, P
 REAL_GE             = False                                # False = ge_capture / hw_ge on PyAppAPI's synthetic movie
 ROBOT_HOST          = "192.168.1.12"
 GE_HOST             = "192.168.1.201:6542"                 # host:port, PLACEHOLDER (ge_capture.GE_HOST)
+GE_PROCESSING       = "cartesian"                          # ge_capture / hw_ge --processing; "rendered" if cartesian is blank (Linux, PyAppAPI FINDINGS 1)
 PS_VOLTAGE          = None                                 # V, no default
 PS_CURRENT          = None                                 # A, no default
 ALLOW_HIGH_CT       = False                                # True permits 2-3 us charge times (never >= 3 us)
@@ -124,9 +125,9 @@ def RUNS():
         # ---- bench checks (DESIGN.md 6), each on its own ----
         # hw_ge(),                                      # GE alone
         # hw_refs(4),                                   # array; the supply only with USE_POWER_SUPPLY
-        # hw_loop("offset", "site1", fake_k=4),         # dry only: K synthetic references
+        # hw_loop("offset", "site1", fake_k=4),         # K fake references: synthetic, or the real array cold
         # hw_oneshot(),                                 # array, cold: boards clear FIRE? treat refuses cavitate without it (today)
-        # partitions: /Users/joel/research/sukesChip-partitions/tools/diagnostics/steering_partition_check.py
+        # partitions: sukesChip tools/diagnostics/steering_partition_check.py
         #   (worktree branch vpets-motion-partitions, not on sukesChip main), run by hand from that worktree
         # ---- S1 registration (once per session; arm at CLOUD_POSITION, typed confirmation, arm still) ----
         # fire_clouds("no_cavitate"),                   # sequence check below cavitation
@@ -274,7 +275,7 @@ def hw_oneshot() -> Entry:
 
 
 def hw_loop(variant: str, site: str, fake_k: int | None = None) -> Entry:
-    """Closed loop without a dose (hw_loop.py) on site's calibration; fake_k = synthetic references (dry only)."""
+    """Closed loop without a dose (hw_loop.py) on site's calibration; fake_k = fake references (synthetic, or the real array cold)."""
     return Entry(f"hw_loop {variant} {site}" + (f" fake K={fake_k}" if fake_k else ""), "hw_loop", "hw_loop.py",
                  ["--variant", variant], "checkout", _site(site), arm=True, array=True, extra={"fake_k": fake_k})
 
@@ -487,7 +488,7 @@ def _dry_channels() -> list:
 
 
 def _ge_flags() -> list:
-    return ["--host", GE_HOST] if REAL_GE else ["--synthetic"]
+    return (["--host", GE_HOST] if REAL_GE else ["--synthetic"]) + ["--processing", GE_PROCESSING]
 
 
 def _session_dev(e: Entry, root: str) -> list:
@@ -526,8 +527,8 @@ def command(e: Entry, root: str) -> list:
                 "--out-dir", out_dir(root, e)]
     if k == "hw_loop":
         fk = e.extra.get("fake_k")
-        if fk and REAL_ARRAY:
-            raise SystemExit(f"{e.label}: fake references are for the synthetic array only")
+        if fk and REAL_ARRAY and USE_POWER_SUPPLY:
+            raise SystemExit(f"{e.label}: fake references on the real array only cold (hw_loop.py N4); USE_POWER_SUPPLY is on")
         refs = ["--fake-refs", str(int(fk)), *_dry_channels()] if fk else ["--refs", _refs_path(root, e.site)]
         return [PY, script, *e.args, *refs, *_session_dev(e, root), "--out-dir", out_dir(root, e)]
     if k == "fire_clouds":
