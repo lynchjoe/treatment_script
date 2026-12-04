@@ -38,20 +38,35 @@ Supply steps follow treatment_script CLAUDE.md 2.1: Joseph's permission for ever
 |---|---|---|---|---|
 | H1 | Does board op 8 return f[0..K-1] in slot order, computed from the right slot? (DESIGN.md 8, `references.py:39`) | `hw_refs.py --array --k 8` | `finite`, `duplicate` and `recompute` per board; what f[K..9] hold | Pass: nothing. Fail: mref's layout assumption is wrong; stop |
 | H2 | Do the boards clear FIRE after a `clear_user_flag_after` sync? | `hw_oneshot.py --array --out-dir <abs>` | `confirmed` on every board | Required for any cavitating run (treat.py refuses without it) |
-| H3 | Does the loop's plumbing run on every board, and how fast does the Linux host turn a frame around? | `hw_loop.py --calibration cal.json --fake-refs 8 --array --variant partition`, then `--variant offset` (N4) | Board side: stamp present, `stamp_count` = frame + 1 and `stamp_loop_idx` = location on every board, every frame; host side only (`host_` fields): fired and withheld frames, slot switches. Achieved frame rate against `CAV_FRAME_PRF_HZ` (100 Hz); largest result gap against `MAX_FRAME_GAP_S`; decision latency (`array_io.py:230` assumes ~2 ms, untested) | `CAV_FRAME_PRF_HZ`, `MAX_FRAME_GAP_S`; **partition or offset** (DESIGN.md S5, chosen on the bench) |
+| H3 | Does the loop's plumbing run on every board, and how fast does the Linux host turn a frame around? | `hw_loop.py --calibration cal.json --fake-refs 8 --array --variant partition`, then `--variant offset` (N4) | Board side: stamp present, `stamp_count` = frame + 1 and `stamp_loop_idx` = location on every board, every frame; board readback: every board fired the selected slot's location (`board_slots_agree`, `board_slot_eq_selected`, `board_loc_eq_loc`, the `STEER READBACK:` line); host side (`host_` fields): fired and withheld frames, slot switches. Achieved frame rate against `CAV_FRAME_PRF_HZ` (100 Hz); largest result gap against `MAX_FRAME_GAP_S`; decision latency (`array_io.py:230` assumes ~2 ms, untested) | `CAV_FRAME_PRF_HZ`, `MAX_FRAME_GAP_S`; **partition or offset** (DESIGN.md S5, chosen on the bench) |
 
 H1-H3 can run while H4 is set up: the GE does not touch the array.
 
-**What H3 cannot show.** No board reports back the FIRE value it applied or the location it
-steered to. The 60-byte stamp overlays the result header's commanded location, and the loop saves
-no bulk records. So H3 shows that the host commands the right partition or offset and that every
-board answers every frame, **not that the boards obeyed**. Cold, nothing else can show it either.
-Options:
-- **(a)** Accept it. Steering is first seen physically, in H7's marks and H11's lesion position.
-- **(b)** In the cold hw_loop only, give the treatment command a receive and save its bulk record:
-  the bulk preamble still carries `acq_steering_locs`, the location the board actually used.
+**Board steering readback (H3).** Option (b) was chosen (December 2026): steering is read back from
+the boards.
+- With `--steer-readback` (on by default in the cold hw_loop; `treat.py STEER_READBACK = False`), the
+  treatment pulse gets a 2-sample receive, and each board returns a bulk record per fire. The record
+  carries the steering row it fired from (`steering_idx` = location + partition × N) and the location
+  in metres, live offset included.
+- The host aligns each board's records to frames by time and by the fired/withheld pattern, never by
+  location or slot, fitting each board's clock offset and drift rate.
+- It reports from board data:
+  - `board_slots_agree`: every board fired the same reference slot;
+  - `board_slot_eq_selected`: the host's selected slot;
+  - `board_loc_eq_loc`: the expected location;
+  - completeness, and records on withheld frames.
+- It prints a `STEER READBACK:` verdict line.
+- Off, the treat program is byte-identical to the pre-readback build (tested against a recorded call list).
 
-**Decided (December 2026): (a).** No board readback of steering is built; steering is first verified physically, in H7 and H11.
+Limits:
+- Pattern alignment needs withheld frames. A run where nearly every frame fires (gated/none dwells)
+  makes every board ambiguous and the verdict NOT JUDGED. The cold hw_loop fires about half the
+  frames, which is the run to judge it on.
+- Host-side jitter in the frame times (about 3 ms in a probe) can misplace a few rows without a flag.
+  The bench run shows whether that matters.
+- Untested until the bench: the end-of-loop bulk page arriving (10 s wait, recorded as
+  `page_timeout`), real board clock drift, and the receive passing the client's `max_t_nuc` check.
+- `READBACK_MIN_MARGIN` (3 rows) and `READBACK_MAX_RESID_FRAC` (0.2 frame) are PLACEHOLDERs.
 
 ## 2. The GE on Linux (no array)
 

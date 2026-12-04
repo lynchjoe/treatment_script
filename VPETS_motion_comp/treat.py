@@ -44,6 +44,15 @@ Dry run (fake arm, synthetic array, references built from the synthetic phantom)
     ~/.venvs/vpets_in_vitro/bin/python treat.py --calibration /tmp/cal_dry.json --refs <I3.npz> --arm gated \\
         --variant partition --params cavitate --plan
 
+Steering readback (STEER_READBACK / --steer-readback, off by default; common/mref.py docstring):
+every fired frame's treatment pulse also records, on one element per board, the steering row and
+location that board fired at; steer_readback_report matches them to the frames and says whether
+all boards fired the same slot and the host's, at the frame's location. Records are placed by
+time and the fire pattern only, so an arm that fires nearly every frame (none, gated, or comp
+through a long dwell) leaves the boards ambiguous and the verdicts not judged ("STEER READBACK:"
+line); hw_loop.py's cold run, which fires about half the frames, is the check for that. Off, the program and the
+run file are those without it; on, params["steer_readback"] records it and summarize reports it.
+
 Hardware needs --array and --robot-host with a real calibration; the HV supply only through
 --power-supply --ps-voltage --ps-current and the typed ENABLE inside the run
 (treatment_script CLAUDE.md 2.1: ask Joseph first, every run). A parameter set whose ``chosen`` is
@@ -107,6 +116,17 @@ SETTLE_S            = 2.0                                             # s, arm s
 MAX_FRAME_GAP_S     = 0.5                                             # s, longer between results: the backend may have replayed the last
                                                                       #   resume (client resume timeout >= 2 s, common/mref.py); the run ends, PLACEHOLDER
 INTERROG_MARGIN_S   = 20e-6                                           # s, interrogation command = the event's minimum + this, PLACEHOLDER
+
+# ---- steering readback (common/mref.py docstring) ----------------------------------------------
+STEER_READBACK      = False                                           # record each board's applied steering per fired frame (--steer-readback)
+STEER_TOL_M         = 50e-6                                           # m, readback location vs the commanded one: live offsets travel in
+                                                                      #   10 um steps (SC client control_struct_modifiers.h:1227), float32 on the board
+READBACK_SHOW       = 5                                               # disagreeing frames listed in the report
+READBACK_MAX_RESID_FRAC = 0.2                                         # of the frame period: a board's post-fit clock residual (p95) above
+                                                                      #   this is flagged (readback_match), PLACEHOLDER
+READBACK_SCORE_ROWS = 2000                                            # rows per board scored per candidate offset (readback_match)
+READBACK_MIN_MARGIN = 3                                               # rows, alignment score of a board's best clock offset over the
+                                                                      #   runner-up below this: ambiguous (readback_match), PLACEHOLDER
 
 DRY_ARM_NOISE_M     = 10e-6                                           # m, fake-arm pose noise
 FAKE_REF_K_THR      = 3.0                                             # --fake-refs: threshold = mean + this x std
@@ -695,7 +715,7 @@ def treat_breaths(arm: str, ps: dict, n_locs: int, period_s: float = BR.RESP_PER
 def build_phases(refs: dict, arm: str, variant: str, ps: dict, expected_boards: np.ndarray,
                  breaths: int | None = None, cube_m: np.ndarray | None = None, rule: str = DECISION_RULE,
                  initial_counts: np.ndarray | None = None, one_shot: bool | None = None,
-                 boards_confirmed: bool = False, stamp: bool | None = None
+                 boards_confirmed: bool = False, stamp: bool | None = None, readback_elements: tuple = ()
                  ) -> tuple[list[session.PhaseSpec], dict, Controller]:
     """The capture and treatment phases for one arm, plus params for the run file.
 
@@ -724,6 +744,9 @@ def build_phases(refs: dict, arm: str, variant: str, ps: dict, expected_boards: 
     :param stamp: board-stamped interrogation (None: mref.stamp_supported(); an old client then
         refuses at the build, sukesChip CLIENT_FEATURE_DPROC_STAMP)
     :type stamp: bool or None
+    :param readback_elements: steering readback on these elements, one per board (readback_elements());
+        () = off: no readback receive and no params entry
+    :type readback_elements: tuple of int
     :returns: (phases, params, controller)
     :rtype: tuple
     """
@@ -749,6 +772,8 @@ def build_phases(refs: dict, arm: str, variant: str, ps: dict, expected_boards: 
                              locs_per_partition=lay.n_locs if variant == "partition" else None,
                              one_shot=mref.one_shot_supported() if one_shot is None else bool(one_shot),
                              stamp=stamp)
+    if readback_elements:
+        prog.readback_elements, prog.steer_table_m = tuple(map(int, readback_elements)), np.asarray(lay.locs_m, float)
     phases = [session.PhaseSpec("capture", "reference", cap_tr, [ev], CAPTURE_PRF_HZ, mode=C.MODE_MREF,
                                 settle_s=SETTLE_S, program=mref.CaptureProgram(refs["K"], make_match(refs))),
               session.PhaseSpec("treat", "test", tr, [ev], ps["frame_prf_hz"], reference_phase="capture",
@@ -769,7 +794,257 @@ def build_phases(refs: dict, arm: str, variant: str, ps: dict, expected_boards: 
                         "stamp": stamp, "location_source": ctrl.summary()["location_source"]},
               "resp": {k: tr.meta[k] for k in ("extent_m", "sign", "lag_rad", "period_s", "dwell_frac",
                                                "amp_scale_range", "period_scale_range")}}
+    if readback_elements:
+        params["steer_readback"] = readback_params(prog)
     return phases, params, ctrl
+
+
+# ---- steering readback ------------------------------------------------------------------------------
+def readback_file_info(rf: runfile.RunFile, phase: str) -> dict | None:
+    """:param rf: open run file
+    :type rf: runfile.RunFile
+    :param phase: treatment phase
+    :type phase: str
+    :returns: the phase's steer_readback attr "info" (mref.readback_info), None if absent
+    :rtype: dict or None
+    """
+    if phase not in rf.phase_names or "steer_readback" not in rf.phase(phase).g:
+        return None
+    a = rf.phase(phase).g["steer_readback"].attrs
+    return json.loads(a["info"]) if "info" in a else None
+
+
+def readback_elements(channels: array_io.ChannelMap) -> tuple:
+    """:param channels: stored channels
+    :type channels: ChannelMap
+    :returns: one readback element per board: its first stored channel, in board order
+    :rtype: tuple of int
+    """
+    return tuple(int(channels.element[np.flatnonzero(channels.board == b)[0]]) for b in np.unique(channels.board))
+
+
+def readback_params(prog: mref.TreatProgram) -> dict:
+    """:param prog: treatment program with readback_elements set
+    :type prog: mref.TreatProgram
+    :returns: the run file's params["steer_readback"]: elements, receive length and start, the
+        uploaded table (m) the report maps rows back through, tolerance
+    :rtype: dict
+    """
+    return {"elements": list(prog.readback_elements), "reclen": mref.READBACK_RECLEN, "at_s": mref.READBACK_AT_S,
+            "wait_s": mref.READBACK_WAIT_S, "table_m": np.asarray(prog.steer_table_m, float).tolist(),
+            "tol_m": STEER_TOL_M}
+
+
+def readback_slots(rb: dict, params: dict) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Each readback row's location index and reference slot, from what the board fired at.
+    Partition: row = partition x N + location (SC client program_execution_handler.h:1144), slot =
+    the partition; the fired location must be that table row. Offset: row = location, slot = the
+    offsets_mm entry nearest the fired location minus the row. Residual over params tol_m: slot -1.
+
+    :param rb: readback rows (array_io.readback_rows)
+    :type rb: dict
+    :param params: the run's treat params (steering, steer_readback)
+    :type params: dict
+    :returns: loc (n,) (-1: not a table row), slot (n,) (-1: unresolved), residual (n,) m
+    :rtype: tuple
+    """
+    table = np.asarray(params["steer_readback"]["table_m"], float).reshape(-1, 3)      # (rows, 3) m
+    tol = float(params["steer_readback"]["tol_m"])
+    N = int(params["steering"]["n_locs"])
+    idx = np.asarray(rb["steering_idx"], np.int64)
+    m = np.asarray(rb["steering_m"], float).reshape(-1, 3)
+    ok = (idx >= 0) & (idx < len(table))
+    loc, slot, res = np.full(len(idx), -1), np.full(len(idx), -1), np.full(len(idx), np.inf)
+    d = m[ok] - table[idx[ok]]                                                            # (n_ok, 3) m
+    if params["variant"] == "partition":
+        loc[ok], slot[ok], res[ok] = idx[ok] % N, idx[ok] // N, np.linalg.norm(d, axis=1)
+    else:
+        off = np.asarray(params["steering"]["offsets_mm"], float) * 1e-3                 # (K, 3) m
+        e = np.linalg.norm(d[:, None] - off[None], axis=2)                                # (n_ok, K) m
+        loc[ok], slot[ok], res[ok] = idx[ok], e.argmin(axis=1), e.min(axis=1)
+    slot[res > tol] = -1
+    return loc, slot, res
+
+
+def readback_match(fr: dict, rb: dict) -> tuple[np.ndarray, dict]:
+    """Each readback row's frame, by time on its own board's clock. The bulk preamble has no
+    board-side frame counter (SC client structure_defs.h:575-629: timestamp, steering row and
+    location, gain), so the only anchor is time plus the fired/withheld pattern. Board time is the
+    board's CLOCK_MONOTONIC (SC client rcv_funcs.h:133), host time perf_counter, so the map is
+    board_t = a + (1 + r) decide_t, with r the clocks' rate difference (ppm: a 100 ppm drift is
+    a full 10 ms frame after 100 s).
+
+    Alignment, per board, in two steps. (1) The offset a, known only modulo the frame spacing, is
+    chosen among the candidates (one of the board's first rows) - (one of the first fired frames)
+    by score = rows of the first READBACK_SCORE_ROWS landing, nearest in time, on distinct fired
+    frames minus rows landing on withheld frames; ties go to the candidate that puts the first row
+    on the first fired frame. margin = best score minus the best score of an offset at least half
+    a frame away. (2) a and r are fitted by least squares over the rows on fired frames, the
+    fitted span doubling from READBACK_SCORE_ROWS rows until it covers the board's rows, re-matching
+    under the current fit each time, then twice more over all rows. Location and slot take no
+    part, so a board at the wrong location or slot shows as a mismatch instead of shifting the
+    alignment. A row is its nearest frame if within half the median frame period, else -1.
+
+    Flags. "ambiguous": margin < READBACK_MIN_MARGIN. A run where nearly every frame fires (gated
+    or none arms, long dwells of the comp arm) has no pattern to align by: every one-frame shift
+    scores the same, and a board that missed its first fire would be read one frame off. Such a
+    board's verdicts are not judged (steer_readback_report); to check the boards' steering, run the
+    cold hw_loop, which fires about half the frames. "drift": the post-fit residual (95th
+    percentile of |board_t - fit|) exceeds READBACK_MAX_RESID_FRAC of the frame period (clock not
+    linear over the run, or host jitter that large), so rows may sit on a neighbouring frame.
+
+    :param fr: frames (Controller.table)
+    :type fr: dict
+    :param rb: readback rows
+    :type rb: dict
+    :returns: frame per row (n,) (-1 = unmatched); per board {"offset_s", "rate_ppm", "resid_p95_s",
+        "score", "margin" (None: one candidate shift only), "ambiguous", "drift"}
+    :rtype: tuple
+    """
+    ht = np.asarray(fr["decide_t"], float)                                                # (n_fr,) host s
+    fire = np.asarray(fr["fire"], bool)
+    fired = np.flatnonzero(fire)
+    out = np.full(len(rb["board"]), -1, np.int64)
+    align: dict = {}
+    if len(ht) < 2 or not fired.size:
+        return out, align
+    period = float(np.median(np.diff(ht)))
+    half = 0.5 * period
+
+    def nearest(t: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        j = np.clip(np.searchsorted(ht, t), 1, len(ht) - 1)
+        j = np.where(np.abs(ht[j - 1] - t) <= np.abs(ht[j] - t), j - 1, j)
+        return j, np.abs(ht[j] - t) <= half
+
+    def fit(bt: np.ndarray, a: float, g: float) -> tuple[float, float]:
+        """Least-squares board_t = a + g * host_t over rows matched to fired frames under (a, g)."""
+        j, near = nearest((bt - a) / g)
+        on = near & fire[j]
+        if on.sum() < 2:
+            return a, g
+        g1, a1 = np.polyfit(ht[j[on]] - ht[0], bt[on], 1)
+        return float(a1 - g1 * ht[0]), float(g1)
+
+    for b in np.unique(rb["board"]):
+        r = np.flatnonzero(rb["board"] == b)
+        bt = np.asarray(rb["board_t"], float)[r]
+        bs = bt[:READBACK_SCORE_ROWS]                                                     # scoring subset
+        tried = []                                                                        # (score, first_ok, offset)
+        for c in (bt[:5, None] - ht[fired[:50]][None]).ravel():
+            j, near = nearest(bs - c)
+            on = near & fire[j]
+            off = float(np.median(bs[on] - ht[j[on]])) if on.any() else float(c)
+            j, near = nearest(bs - off)
+            on = near & fire[j]
+            score = len(np.unique(j[on])) - int((near & ~fire[j]).sum())
+            tried.append((score, bool(near[0] and j[0] == fired[0]), off))
+        best = max(tried, key=lambda x: (x[0], x[1]))
+        others = [x[0] for x in tried if abs(x[2] - best[2]) > half]
+        margin = best[0] - max(others) if others else None
+        a, g = best[2], 1.0
+        n_fit = READBACK_SCORE_ROWS
+        while True:
+            a, g = fit(bt[:n_fit], a, g)
+            if n_fit >= len(bt):
+                break
+            n_fit *= 2
+        a, g = fit(bt, *fit(bt, a, g))
+        j, near = nearest((bt - a) / g)
+        on = near & fire[j]
+        resid = float(np.percentile(np.abs(bt[on] - (a + g * ht[j[on]])), 95)) if on.any() else None
+        out[r] = np.where(near, j, -1)
+        align[int(b)] = {"offset_s": a, "rate_ppm": (g - 1.0) * 1e6, "resid_p95_s": resid,
+                         "score": int(best[0]), "margin": margin,
+                         "ambiguous": margin is not None and margin < READBACK_MIN_MARGIN,
+                         "drift": resid is not None and resid > READBACK_MAX_RESID_FRAC * period}
+    return out, align
+
+
+def steer_readback_report(fr: dict, rb: dict, params: dict, info: dict | None = None) -> dict:
+    """What the boards fired at, per fired frame, against the host's log: board_slots_agree (every
+    board with a record fired the same slot), board_slot_eq_selected (and it is the frame's
+    stamped slot), board_loc_eq_loc (every board at the frame's location: the stamp's when
+    stamped, else f mod N), complete (a record from every expected board). Fractions are over
+    fired frames with at least one record; records on withheld frames mean a board fired when the
+    host withheld. Frames are found by readback_match (time and fire pattern, offset and clock
+    rate per board); its per-board alignment is reported. The three verdicts count only rows of
+    boards whose alignment is not ambiguous (None if no board qualifies; n_ambiguous beside them),
+    and "verdict" says in one line whether they were judged. With ``info`` "partial" (page timeout
+    or abort) missing records are not the boards' doing.
+
+    :param fr: frames (Controller.table)
+    :type fr: dict
+    :param rb: readback rows (run file phases/<phase>/steer_readback)
+    :type rb: dict
+    :param params: the run's treat params
+    :type params: dict
+    :param info: the run file's steer_readback attr "info" (mref.readback_info); None = not recorded
+    :type info: dict or None
+    :returns: JSON-able report
+    :rtype: dict
+    """
+    n_fr = len(fr["frame"])
+    fire = np.asarray(fr["fire"], bool)
+    exp = np.asarray(params["expected_boards"], int)
+    loc_r, slot_r, res = readback_slots(rb, params)
+    f_r, align = readback_match(fr, rb)
+    b_r = np.asarray(rb["board"], np.int64)
+    amb = sorted(b for b, a in align.items() if a["ambiguous"])
+    m = f_r >= 0
+    judged = m & ~np.isin(b_r, amb)                                                       # rows the verdicts count
+    n_rec = np.bincount(f_r[m], minlength=n_fr)                                           # (n_fr,)
+    agree = np.ones(n_fr, bool)
+    eq_sel = np.ones(n_fr, bool)
+    eq_loc = np.ones(n_fr, bool)
+    complete = np.zeros(n_fr, bool)
+    dup = 0
+    slots_of: dict = {}
+    locs_of: dict = {}
+    n_judged = np.bincount(f_r[judged], minlength=n_fr)                                   # (n_fr,)
+    for f in np.unique(f_r[m]):
+        rr = np.flatnonzero(f_r == f)
+        bb = b_r[rr]
+        dup += len(bb) - len(np.unique(bb))
+        complete[f] = np.isin(exp, bb).all()
+        rr = rr[judged[rr]]
+        if not rr.size:
+            continue
+        sl, bb = slot_r[rr], b_r[rr]
+        slots_of[int(f)] = {int(b): int(x) for b, x in zip(bb, sl)}
+        locs_of[int(f)] = {int(b): int(x) for b, x in zip(bb, loc_r[rr])}
+        agree[f] = sl.min() >= 0 and np.all(sl == sl[0])
+        eq_sel[f] = agree[f] and sl[0] == fr["slot"][f]
+        eq_loc[f] = bool(np.all(loc_r[rr] == fr["loc"][f]))
+    has = fire & (n_judged > 0)
+    bad = np.flatnonzero(has & ~(agree & eq_sel & eq_loc))
+    frac = (lambda x: float(x[has].mean()) if has.any() else None)
+    info = info or {}
+    n_b = len(align)
+    if n_b and len(amb) == n_b:
+        verdict = (f"NOT JUDGED: every board's alignment is ambiguous ({n_b} boards; nearly every frame fired, so "
+                   "the fire pattern cannot place the records). Run the cold hw_loop (about half the frames fire).")
+    elif amb:
+        verdict = f"judged on {n_b - len(amb)} of {n_b} boards; NOT judged on ambiguous boards {amb}"
+    else:
+        verdict = f"judged on all {n_b} boards" if n_b else "no readback records"
+    drift = sorted(b for b, a in align.items() if a["drift"])
+    if drift:
+        verdict += f"; clock residual over {READBACK_MAX_RESID_FRAC:g} frame on boards {drift}"
+    return {"verdict": verdict, "n_ambiguous": len(amb), "records": int(len(b_r)), "records_expected": info.get("expected"),
+            "page_timeout": info.get("page_timeout"), "aborted": info.get("aborted"),
+            "partial": info.get("partial"), "fired_frames": int(fire.sum()),
+            "fired_with_records": int(has.sum()),
+            "complete_fraction": float(complete[fire].mean()) if fire.any() else None,
+            "board_slots_agree": frac(agree), "board_slot_eq_selected": frac(eq_sel),
+            "board_loc_eq_loc": frac(eq_loc), "drift_boards": drift,
+            "records_on_withheld": int((m & ~fire[np.clip(f_r, 0, None)]).sum()) if n_fr else 0,
+            "records_unmatched": int((~m).sum()), "records_duplicate": int(dup),
+            "records_not_table_row": int((loc_r < 0).sum()),
+            "residual_max_m": float(res[np.isfinite(res)].max()) if np.isfinite(res).any() else None,
+            "ambiguous_boards": amb, "alignment": align,
+            "first_disagreeing": [{"frame": int(f), "host_slot": int(fr["slot"][f]), "loc": int(fr["loc"][f]),
+                                   "board_slots": slots_of.get(int(f), {}), "board_locs": locs_of.get(int(f), {})}
+                                  for f in bad[:READBACK_SHOW]]}
 
 
 RESUME_MATCH_KEYS = ("site", "arm", "variant", "param_set")                  # must equal the previous run's
@@ -890,6 +1165,8 @@ def summarize(path: str) -> dict:
     """
     with runfile.RunFile(path) as rf:
         fr = rf.phase("treat").frames if "treat" in rf.phase_names else {}
+        rb = rf.phase("treat").table("steer_readback") if "treat" in rf.phase_names else {}
+        rb_info = readback_file_info(rf, "treat")
         aborted = bool(rf.attrs.get("aborted"))
         params = json.loads(rf.attrs["params"])[EXPERIMENT]
     out = {"path": path, "aborted": aborted, "frames": int(len(fr.get("frame", [])))}
@@ -910,6 +1187,10 @@ def summarize(path: str) -> dict:
     if out["dose_complete"]:
         last = int(np.flatnonzero(fire)[-1])
         out["treatment_time_s"] = float(fr["host_t"][last] - fr["host_t"][0])
+    if "steer_readback" in params:
+        out["steer_readback"] = steer_readback_report(fr, rb or {"board": np.zeros(0, int), "steering_idx": np.zeros(0, int),
+                                                                 "steering_m": np.zeros((0, 3)), "board_t": np.zeros(0)},
+                                                      params, rb_info)
     return out
 
 
@@ -964,6 +1245,8 @@ def main(argv: list[str] | None = None) -> str | None:
                     help="hw_oneshot.py record to use (default: newest in SAVE_DIR/checkout/<day> or SAVE_DIR/<day>)")
     ap.add_argument("--resume-from", default=None, metavar="RUN",
                     help="continue a stopped run: seed the per-location counts from its fire log (resume_counts)")
+    ap.add_argument("--steer-readback", action=argparse.BooleanOptionalAction, default=STEER_READBACK,
+                    help="record the steering each board fired at, per fired frame (STEER_READBACK)")
     args = ap.parse_args(argv)
     if (args.refs is None) == (args.fake_refs is None):
         ap.error("give exactly one of --refs and --fake-refs")
@@ -1027,7 +1310,8 @@ def main(argv: list[str] | None = None) -> str | None:
         print(f"resuming {args.resume_from}: {int(seed.sum())} fires already given "
               f"({resume['prev_suspect_fires']} on suspect frames)", flush=True)
     phases, params, ctrl = build_phases(refs, args.arm, args.variant, ps, np.unique(channels.board), args.breaths,
-                                        initial_counts=seed, boards_confirmed=probe["confirmed"])
+                                        initial_counts=seed, boards_confirmed=probe["confirmed"],
+                                        readback_elements=readback_elements(channels) if args.steer_readback else ())
     params.update(site=args.site, param_set=args.params, one_shot_probe=probe)
     if resume is not None:
         params["resume"] = resume
@@ -1045,6 +1329,8 @@ def main(argv: list[str] | None = None) -> str | None:
     path = session.run(EXPERIMENT, phases, devices, args.calibration, out, params={EXPERIMENT: params})
     s = {**ctrl.summary(), **summarize(path)}
     print(json.dumps(s, indent=1, default=str), flush=True)
+    if "steer_readback" in s:
+        print(f"STEER READBACK: {s['steer_readback']['verdict']}", flush=True)
     return path
 
 

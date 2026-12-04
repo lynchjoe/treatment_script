@@ -53,6 +53,8 @@ GE_PROCESSING       = "cartesian"                          # ge_capture / hw_ge 
 PS_VOLTAGE          = None                                 # V, no default
 PS_CURRENT          = None                                 # A, no default
 ALLOW_HIGH_CT       = False                                # True permits 2-3 us charge times (never >= 3 us)
+STEER_READBACK      = False                                # True passes --steer-readback to treat / hw_loop (each board's applied
+                                                           #   steering per fired frame; hw_loop's cold --fake-refs run has it anyway)
 DRY_CHANNELS        = 32                                   # synthetic stored channels in a dry run (None = all); ignored on the real array
 
 # ---- paths ----
@@ -502,6 +504,13 @@ def _session_dev(e: Entry, root: str) -> list:
     return dev
 
 
+def _readback() -> list:
+    """:returns: ["--steer-readback"] when STEER_READBACK, else [] (the scripts' own defaults)
+    :rtype: list of str
+    """
+    return ["--steer-readback"] if STEER_READBACK else []
+
+
 def command(e: Entry, root: str) -> list:
     """The child's command line (each branch matches that child's argparse). No hardware flag when
     the corresponding device constant is False."""
@@ -530,7 +539,7 @@ def command(e: Entry, root: str) -> list:
         if fk and REAL_ARRAY and USE_POWER_SUPPLY:
             raise SystemExit(f"{e.label}: fake references on the real array only cold (hw_loop.py N4); USE_POWER_SUPPLY is on")
         refs = ["--fake-refs", str(int(fk)), *_dry_channels()] if fk else ["--refs", _refs_path(root, e.site)]
-        return [PY, script, *e.args, *refs, *_session_dev(e, root), "--out-dir", out_dir(root, e)]
+        return [PY, script, *e.args, *refs, *_session_dev(e, root), *_readback(), "--out-dir", out_dir(root, e)]
     if k == "fire_clouds":
         dev = _array_flags() if REAL_ARRAY else ["--yes"]
         return [PY, script, *e.args, *dev, "--out-dir", day]
@@ -554,7 +563,7 @@ def command(e: Entry, root: str) -> list:
         else:
             print(f"  DRY RUN: {refs} does not exist; synthetic references (--fake-refs {REF_K})")
             src = ["--fake-refs", str(int(REF_K)), *_dry_channels()]
-        return [PY, script, *e.args, *src, *_session_dev(e, root), "--out-dir", day]    # used as given (treat.py new_run_path directory=)
+        return [PY, script, *e.args, *src, *_session_dev(e, root), *_readback(), "--out-dir", day]   # used as given (treat.py new_run_path directory=)
     if k == "readout_bmode":
         return [PY, script, *e.args, "--stills", os.path.join(day, f"ge_{e.site}-post"),
                 "--targets", _targets_path(root, e.site), "--out-dir", day]

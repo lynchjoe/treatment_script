@@ -824,6 +824,7 @@ def _make_recorder_class():
                     "reclen": np.asarray(dp.reclens)[el, :n].T.copy(),
                     "gain_db": np.asarray(dp.acq_adc_gain_db)[el, :n].T.copy(),
                     "steering_m": np.asarray(dp.acq_steering_locs)[el, :n].transpose(1, 0, 2).copy(),
+                    "steering_idx": np.asarray(dp.acq_steering_idx, np.int64)[el, :n].T.copy(),
                     "board_t": np.array(np.asarray(dp.acq_timestamps)[el, :n].T, np.float64),   # (n, n_ch)
                     "rcv_missing": np.setdiff1d(el, np.asarray(dp.rcvIdx))}
             if self.sink is not None:
@@ -867,6 +868,36 @@ def _make_recorder_class():
                 stamp.apply(self.feedback)
             return True
     return BulkRecorder
+
+
+def readback_rows(pages: list, channels: ChannelMap, elements: tuple) -> dict:
+    """The steering readback's records (common/mref.py docstring) as rows, one per board and pulse
+    in transfer order; a record of reclen 0 (no receive on that pulse) is skipped.
+
+    :param pages: BulkRecorder pages ("reclen", "steering_idx", "steering_m", "board_t", (n, n_ch))
+    :type pages: list of dict
+    :param channels: stored channels (the pages' columns)
+    :type channels: ChannelMap
+    :param elements: readback elements, one per board
+    :type elements: tuple of int
+    :returns: board, pulse (index in that board's records), steering_idx (raw table row, or a
+        BULK_STEERING_IDX sentinel), steering_m (3,) m, board_t (board clock, s), each (n,)
+    :rtype: dict
+    """
+    out: dict = {"board": [], "pulse": [], "steering_idx": [], "steering_m": [], "board_t": []}
+    cols = [int(np.flatnonzero(channels.element == e)[0]) for e in elements if np.any(channels.element == e)]
+    for j in cols:
+        b = int(channels.board[j])
+        rl = np.concatenate([p["reclen"][:, j] for p in pages]) if pages else np.zeros(0)
+        ok = np.flatnonzero(rl > 0)
+        if not ok.size:
+            continue
+        for key, src in (("steering_idx", "steering_idx"), ("steering_m", "steering_m"), ("board_t", "board_t")):
+            out[key].append(np.concatenate([p[src][:, j] for p in pages])[ok])
+        out["board"].append(np.full(ok.size, b, np.int64))
+        out["pulse"].append(np.arange(ok.size, dtype=np.int64))
+    shapes = {"steering_m": (0, 3)}
+    return {k: np.concatenate(v) if v else np.zeros(shapes.get(k, (0,))) for k, v in out.items()}
 
 
 class LoopStallLog:
@@ -1123,6 +1154,16 @@ class TransducerSource:
             live_sink({**ch, "host_t_before": h0, "host_t_after": h1})
             live["n"] = n
 
+        readback = kind == "comp" and bool(program.readback_elements)
+        t_completed: list = []
+        rb_state = {"timeout": False}
+
+        def readback_live(aborted: bool) -> dict:
+            rows = readback_rows(rec.pages, self.channels, program.readback_elements)
+            from .mref import readback_info
+            exp = program.controller.n_fired * len(program.readback_elements)
+            return {"steer_readback": rows,
+                    "steer_readback_info": readback_info(len(rows["board"]), exp, rb_state["timeout"], aborted)}
         stalls = self.loop_stalls
         stalls.begin()
         try:
@@ -1140,6 +1181,14 @@ class TransducerSource:
                     done = rec.n_bulk >= n_iter and not more and rec.live_ref is not None
                 elif kind == "comp":
                     done = True                                                      # ends on the RUN flag / pass cap
+                    if readback and t.completed:                                     # + the readback's after_loop page
+                        from .mref import READBACK_WAIT_S
+                        t_completed = t_completed or [time.perf_counter()]
+                        rb_state["timeout"] = time.perf_counter() - t_completed[0] > READBACK_WAIT_S
+                        done = (bool(rec.pages) and not more) or rb_state["timeout"]
+                        if rb_state["timeout"]:
+                            logger.error("%s: no complete steering readback page %.0f s after the loop", name,
+                                         READBACK_WAIT_S)
                 else:
                     done = len(rec.results) >= n_iter
                 if t.completed and done:                                                     # bridge:392
@@ -1155,6 +1204,8 @@ class TransducerSource:
             self.abort()
             try:
                 flush_live()                                  # results up to the abort, incl. those pumped by abort()
+                if readback and live_sink is not None:
+                    live_sink(readback_live(True))            # rows that arrived before the abort, marked partial
             except Exception:
                 logger.exception("writing the live results of the aborted segment failed")
             raise
@@ -1165,6 +1216,8 @@ class TransducerSource:
         if kind == "comp":
             seg = self._assemble_live(name, events, len(rec.results), h0, h1, h2)
             seg.live = {"frames": program.controller.table(), "controller_errors": list(rec.controller_errors)}
+            if readback:
+                seg.live.update(readback_live(False))
             return seg
         seg = self._assemble(name, events, n_iter, h0, h1, h2, streamed=sink is not None and kind == "raw")
         if kind == "live_ref":

@@ -37,12 +37,28 @@ loop phase starts; the I3 dict's thresholds (1.0) only pass check_refs and decid
 file records ``hw_loop.cold_fake_refs`` in params and the thresholds used under
 phases/capture/mref_reference. Board-side, from the result headers: the K loads (finite
 distances), the stamps (stamp_flags bit 0, stamp_loop_idx == the location, stamp_count == frame + 1).
-Host-side only, from the host's own frame log (the ``host_`` fields of ``loop_plumbing``): the FIRE
-value and the partition or offset written on each resume, and the switches between them. No board
-reports the FIRE flag it applied or the location it steered to (the stamp overlays the result
-header's steering_loc, common/mref.py; the loop saves no bulk records), so a cold run shows the
-host commands them and the boards answer every frame, not that the boards obeyed. Also measured:
-frame rate, gaps, decision latency. Not judged: selection. Which slot is nearest depends on the noise; a single slot that
+Host-side, from the host's own frame log (the ``host_`` fields of ``loop_plumbing``): the FIRE
+value and the partition or offset written on each resume, and the switches between them. The
+result header cannot say what a board applied (the stamp overlays its steering_loc,
+common/mref.py), so with the steering readback (--steer-readback, ON by default for the cold
+fake-refs run, off with --no-steer-readback, allowed with the supply) every fired frame's treatment
+pulse also records, on one element per board, the table row and location that board fired at
+(common/mref.py docstring). ``analyse``'s "steer_readback" (treat.steer_readback_report) then says
+from BOARD data whether every board fired the same slot, whether it is the host's, and whether at
+the frame's location, plus how many fired frames have a record from every board; a board that
+fires on a withheld frame shows as a record on a withheld frame, one that skips a FIRE as an
+incomplete frame. The readback adds a 2-sample receive inside the treatment slot, so the frame
+period is unchanged. The client's inter-command budget grows from 58 to 80 us when a command
+receives, but it runs inside the commanded period of any command longer than it (SC
+utils/domain/estimate.py:59-79), and the treatment slot is ~9.8 ms at 100 Hz; no build-time check
+refuses on it. ``loop_plumbing`` reports the median frame period after fired and after withheld
+frames to measure what is left. Records are placed on frames by time and the fire pattern, with
+each board's clock offset and rate fitted (treat.readback_match); a board whose placement is
+ambiguous is not judged, and the printout's "STEER READBACK:" line says so. A run where nearly
+every frame fires cannot be placed by pattern; this cold run, which fires about half the frames,
+is the one that checks the boards' steering. A readback page that timed out or an aborted run is
+reported "partial". Also measured: frame rate,
+gaps, decision latency. Not judged: selection. Which slot is nearest depends on the noise; a single slot that
 is always nearest (e.g. one loaded pulse of much lower energy) would leave the switches untested,
 and the chooser's ``nearest_fraction`` (the capture's own prediction) shows it before the loop.
 
@@ -52,11 +68,14 @@ here: mref.one_shot_supported() checks only the host, and an older client ignore
 
     ~/.venvs/vpets_in_vitro/bin/python hw_loop.py --calibration /tmp/cal_dry.json --fake-refs 4 --variant partition
     ~/.venvs/vpets_in_vitro/bin/python hw_loop.py --calibration cal.json --fake-refs 4 --variant partition --array
+    ~/.venvs/vpets_in_vitro/bin/python hw_loop.py --calibration cal.json --fake-refs 4 --variant offset --array \\
+        --no-steer-readback
     ~/.venvs/vpets_in_vitro/bin/python hw_loop.py --calibration cal.json --refs I3.npz --variant offset \\
         --robot-host <ur> --array --power-supply --ps-voltage <V> --ps-current <A>
 
 The first is the synthetic dry run (synthetic references, selection judged against the phantom);
-the second the cold array run (fake arm unless --robot-host); the third the run with the supply.
+the second the cold array run (fake arm unless --robot-host; steering readback on), the third the
+same without the readback, the last the run with the supply (add --steer-readback for the readback).
 """
 
 from __future__ import annotations
@@ -207,8 +226,8 @@ def param_gate(use_power_supply: bool) -> None:
                          "--power-supply runs cold and does not need it (treatment_script CLAUDE.md 2.2)")
 
 
-def build_phases(refs: dict, variant: str, expected_boards: np.ndarray,
-                 cold: bool = False) -> tuple[list, dict, treat.Controller]:
+def build_phases(refs: dict, variant: str, expected_boards: np.ndarray, cold: bool = False,
+                 readback_elements: tuple = ()) -> tuple[list, dict, treat.Controller]:
     """Capture (treat.py's, or cold_match's) and the staircase loop phase.
 
     :param refs: I3 dict
@@ -220,6 +239,9 @@ def build_phases(refs: dict, variant: str, expected_boards: np.ndarray,
     :param cold: cold array run (refs from cold_references): the capture loads noise via cold_match,
         which also sets the thresholds
     :type cold: bool
+    :param readback_elements: steering readback on these elements, one per board
+        (treat.readback_elements); () = off
+    :type readback_elements: tuple of int
     :returns: (phases, params, controller)
     :rtype: tuple
     """
@@ -237,11 +259,15 @@ def build_phases(refs: dict, variant: str, expected_boards: np.ndarray,
                              poll=treat.make_poll(ctrl, path, stop_arm_at_dose=False),
                              meta={"arm": "comp", "variant": variant, "hw_loop": True},
                              locs_per_partition=lay.n_locs if variant == "partition" else None,
-                             one_shot=mref.one_shot_supported(), stamp=stamp)
+                             one_shot=mref.one_shot_supported(), stamp=stamp,
+                             readback_elements=tuple(map(int, readback_elements)),
+                             steer_table_m=np.asarray(lay.locs_m, float) if readback_elements else None)
     loop = session.PhaseSpec("loop", "test", path, [array_io.interrogation_event()], ps["frame_prf_hz"],
                              reference_phase="capture", mode=C.MODE_MREF, settle_s=treat.SETTLE_S, program=prog)
     params.update(hw_loop={"holds": path.meta["holds"], "hold_tol_m": HOLD_TOL_M, "pulses_per_loc": PULSES_PER_LOC,
                            "cold_fake_refs": bool(cold)})
+    if readback_elements:
+        params["steer_readback"] = treat.readback_params(prog)
     cap = phases[0]
     if cold:
         cap = dataclasses.replace(cap, program=mref.CaptureProgram(refs["K"], cold_match(refs["K"], ctrl)))
@@ -264,6 +290,8 @@ def analyse(path: str) -> dict:
     with runfile.RunFile(path) as rf:
         params = json.loads(rf.attrs["params"])[treat.EXPERIMENT]
         fr = rf.phase("loop").frames if "loop" in rf.phase_names else {}
+        rb = rf.phase("loop").table("steer_readback") if "loop" in rf.phase_names else {}
+        rb_info = treat.readback_file_info(rf, "loop")
         arm = rf.arm_log()
         g = rf.phase("capture").g if "capture" in rf.phase_names else {}
         thr = g["mref_reference"]["threshold"][()].tolist() if "mref_reference" in g and \
@@ -279,6 +307,10 @@ def analyse(path: str) -> dict:
     if not n:
         return out
     out["loop"] = loop_plumbing(fr, params)
+    if "steer_readback" in params:
+        out["steer_readback"] = treat.steer_readback_report(fr, rb or {
+            "board": np.zeros(0, int), "steering_idx": np.zeros(0, int), "steering_m": np.zeros((0, 3)),
+            "board_t": np.zeros(0)}, params, rb_info)
     if not arm:
         return out
     ht = fr["host_t"]
@@ -314,9 +346,10 @@ def analyse(path: str) -> dict:
 
 def loop_plumbing(fr: dict, params: dict) -> dict:
     """What the loop's frames say about the plumbing, whatever the distances: fired / withheld,
-    selected slots, board stamps, decision latency. ``host_`` fields come from the host's own log
-    (the FIRE value and steering it wrote on the resume, and the switches); no board reports what it
-    applied, so they cannot show that the boards obeyed (module docstring).
+    selected slots, board stamps, decision latency, median frame period after fired and after
+    withheld frames (the readback receive runs on fired frames only). ``host_`` fields come from the
+    host's own log (the FIRE value and steering it wrote on the resume, and the switches); what the
+    boards applied is analyse's "steer_readback" (module docstring).
 
     :param fr: loop frames (treat.Controller.table), n >= 1 rows
     :type fr: dict
@@ -337,7 +370,10 @@ def loop_plumbing(fr: dict, params: dict) -> dict:
         carried = float(np.all(np.abs(fr["offset_mm"][fire] - off[slot[fire]]) < 1e-9, axis=1).mean())
     stamped = bool(params.get("flags", {}).get("stamp", False))
     lat = fr["decide_t"] - fr["host_t"]
-    return {"fired": int(fire.sum()), "withheld": int((~fire).sum()),
+    per = np.diff(fr["host_t"])                                                           # (n - 1,) s
+    after = fire[:-1]
+    return {"frame_period_after_fired_median_s": float(np.median(per[after])) if after.any() else None,
+            "frame_period_after_withheld_median_s": float(np.median(per[~after])) if (~after).any() else None,"fired": int(fire.sum()), "withheld": int((~fire).sum()),
             "selected_counts": np.bincount(sel[sel >= 0], minlength=K).tolist(),
             "selected_slots": int(np.count_nonzero(np.bincount(sel[sel >= 0], minlength=K))),
             "selected_none": int((sel < 0).sum()),
@@ -366,6 +402,8 @@ def main(argv: list[str] | None = None) -> str:
                     help="synthetic dry run, or with --array the cold run (no --power-supply)")
     ap.add_argument("--variant", choices=steering.VARIANTS, required=True)
     ap.add_argument("--out-dir", default=None)
+    ap.add_argument("--steer-readback", action=argparse.BooleanOptionalAction, default=None,
+                    help="record the steering each board fired at (default: on for the cold --fake-refs run only)")
     a = ap.parse_args(argv)
     if (a.refs is None) == (a.fake_refs is None):
         ap.error("give exactly one of --refs and --fake-refs")
@@ -400,7 +438,9 @@ def main(argv: list[str] | None = None) -> str:
             devices.synthetic_model = SyntheticModel(channels.xyz_m, channels.sync_lag, el_t["xyz_m"], ok,
                                                      seed=devices.seed, scale_event=array_io.interrogation_event())
         refs = treat.fake_references(devices.synthetic_model, channels, a.fake_refs, seed=devices.seed)
-    phases, params, ctrl = build_phases(refs, a.variant, np.unique(channels.board), cold=cold)
+    readback = cold if a.steer_readback is None else a.steer_readback
+    phases, params, ctrl = build_phases(refs, a.variant, np.unique(channels.board), cold=cold,
+                                        readback_elements=treat.readback_elements(channels) if readback else ())
     err = session.out_dir_error(os.path.dirname(a.out) if a.out else a.out_dir)
     if err:
         ap.error(err)
@@ -411,7 +451,10 @@ def main(argv: list[str] | None = None) -> str:
     params["out_dir"] = os.path.dirname(os.path.abspath(out))
     print(f"[out] {params['out_dir']}", flush=True)
     path = session.run(EXPERIMENT, phases, devices, a.calibration, out, params={treat.EXPERIMENT: params})
-    print(json.dumps(analyse(path), indent=1, default=str), flush=True)
+    rep = analyse(path)
+    print(json.dumps(rep, indent=1, default=str), flush=True)
+    if "steer_readback" in rep:
+        print(f"STEER READBACK: {rep['steer_readback']['verdict']}", flush=True)
     return path
 
 

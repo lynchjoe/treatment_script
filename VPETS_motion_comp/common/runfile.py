@@ -70,6 +70,10 @@ Layout (all times s, lengths m, angles rad; waveforms int16 ADC counts)::
                               the segment runs; attrs streamed, n_flushed, complete, controller_errors
         board_fires/          synthetic treatment phases: what the emulated boards fired (frame, loc,
                               partition, offset_mm, host_t), kept apart from the controller's log
+        steer_readback/       MODE_MREF treatment phases with the steering readback (common/mref.py):
+                              board, pulse, steering_idx, steering_m (n, 3) m, board_t per record
+                              (synthetic: also syn_frame, the frame it fired on); attr info (JSON:
+                              records, expected, page_timeout, aborted, partial; mref.readback_info)
                               DRIFT phases (role "drift", mode "live", config.ROLE_DRIFT): laid
                               out as a raw phase (wfs/<event>, board_t, ...), no live/; their
                               reference_phase names the live reference phase
@@ -568,6 +572,8 @@ class RunWriter:
                     bf = g.require_group("board_fires")
                     for key, val in seg.live["board_fires"].items():
                         _ext(bf, key, np.asarray(val))
+                if "steer_readback" in seg.live:
+                    self._write_readback(g, seg.live["steer_readback"], seg.live.get("steer_readback_info"))
             elif "reference" in seg.live:
                 self._write_live_reference(g, seg.live["reference"])
             else:
@@ -603,6 +609,14 @@ class RunWriter:
             else:
                 r.attrs[key] = json.dumps(val, default=_json_default)
 
+    def _write_readback(self, g: h5py.Group, rows: dict, info: dict | None) -> None:
+        """Steering readback rows (common/mref.py) under g/steer_readback; info as attr "info" (JSON)."""
+        rg = g.require_group("steer_readback")
+        for key, val in rows.items():
+            _ext(rg, key, np.asarray(val))
+        if info is not None:
+            rg.attrs["info"] = json.dumps(info)
+
     def frames_sink(self, phase: str):
         """A callable that appends treatment-frame rows to ``phase``/frames as they arrive, then
         flushes the file (live_sink's contract, for common/mref.py treatment phases).
@@ -610,7 +624,8 @@ class RunWriter:
         ``sink(chunk)``: chunk = {key: (n, ...) array} rows in frame order, continuing the phase,
         plus optionally the scalars "host_t_before", "host_t_after" and "retro_suspect" (row
         indices already written whose "suspect" is set in place: the controller marks the row
-        before a detected fault after that row was streamed; treat.Controller).
+        before a detected fault after that row was streamed; treat.Controller), and, after an
+        aborted segment, "steer_readback" rows with "steer_readback_info" (_write_readback).
 
         :param phase: phase name
         :type phase: str
@@ -632,6 +647,11 @@ class RunWriter:
                 if key == "retro_suspect":
                     for i in np.asarray(val, np.int64):
                         fg["suspect"][int(i)] = True
+                    continue
+                if key == "steer_readback":
+                    self._write_readback(g, val, chunk.get("steer_readback_info"))
+                    continue
+                if key == "steer_readback_info":
                     continue
                 arr = np.asarray(val)
                 _ext(fg, key, arr, chunk_rows=256)

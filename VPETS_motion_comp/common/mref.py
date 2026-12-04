@@ -92,6 +92,21 @@ location f mod N is assumed and only the gap stop bounds a shift. No sync built 
 modified: on the boards modifySyncCmd(clear_all=1) would drop stamp_loop and
 clear_user_flag_after, and sukesChip refuses it on such a sync.
 
+Steering readback (``TreatProgram.readback_elements``, off by default; treat.STEER_READBACK,
+hw_loop.py). The treatment sync gets a READBACK_RECLEN-sample receive on one element per board,
+buffered (``transfer_data='after_loop'`` tied to the master loop) and fetched once the loop ends.
+Each record's bulk preamble (BULKPulsePreamble_t, SC client/structure_defs.h:595-629) carries
+steering_idx, the table row the pulse was steered from (loop counter + partition offset, SC client
+program_execution_handler.h:1144, :1516-1520), and steering_loc, where it fired in metres, live
+offset included (:1506-1513), written when the pulse is armed (rcv_funcs.h:143-144). Only a fired
+frame runs the treatment sync, so a withheld frame leaves no record. The host gets them per page
+as dataProc.acq_steering_idx / acq_steering_locs (SC utils/plotting/dataProcessor.py:1235-1238);
+array_io keeps them as rows (board, pulse, steering_idx, steering_m, board_t) in
+``steer_readback``; treat.steer_readback_report matches each row to its frame. If the page has
+not arrived READBACK_WAIT_S after the loop completes, or the segment is aborted, the rows that did
+arrive are kept and readback_info marks them partial (page_timeout / aborted), so missing rows are
+not read as boards that skipped fires. Off, nothing here differs from the program without it.
+
 Untested on hardware: everything here. See DESIGN.md 8 and hw_refs.py / hw_loop.py.
 """
 
@@ -107,6 +122,29 @@ import numpy as np
 from . import config as C
 from .array_io import (N_DPROC_F, ChannelMap, EventSpec, SegmentData, _emit_event,
                        build_live_reference_program, build_live_test_program)
+
+
+READBACK_RECLEN = 2                         # samples, steering readback: odd rounds up, 0 drops the receiver (SC client
+                                            #   control_struct_modifiers.h:537-543), so 2 is the shortest record
+READBACK_AT_S   = 50e-6                     # s, readback receive start after the treatment fire (inside the treat slot)
+READBACK_WAIT_S = 10.0                      # s, after the loop completes, for the readback's after_loop page
+
+
+def readback_info(records: int, expected: int, page_timeout: bool, aborted: bool) -> dict:
+    """:param records: readback rows received
+    :type records: int
+    :param expected: host-counted fires x boards with a readback element
+    :type expected: int
+    :param page_timeout: READBACK_WAIT_S ran out before the after_loop page arrived
+    :type page_timeout: bool
+    :param aborted: the segment was aborted; the rows are those that arrived before
+    :type aborted: bool
+    :returns: the run file's steer_readback attrs; "partial" when rows may be missing for a reason
+        other than the boards (page timeout or abort)
+    :rtype: dict
+    """
+    return {"records": int(records), "expected": int(expected), "page_timeout": bool(page_timeout),
+            "aborted": bool(aborted), "partial": bool(page_timeout or aborted)}
 
 
 # ---- board arithmetic (emulation) and the host's combination --------------------------------
@@ -250,6 +288,9 @@ class TreatProgram:
     :ivar locs_per_partition: variant "partition": the N given to setSteeringLocPartitionParams;
         the location loop's endVal must equal it (nothing on the boards bounds a longer loop,
         which reads into the next partition). None: no partitions.
+    :ivar readback_elements: steering readback (module docstring): one receive element per board;
+        () = off, and the program is the one without readback
+    :ivar steer_table_m: the uploaded steering table, (rows, 3) m; the synthetic boards' readback only
     """
     interrogation: EventSpec
     n_locs: int
@@ -266,6 +307,8 @@ class TreatProgram:
     locs_per_partition: int | None = None
     one_shot: bool = False
     stamp: bool = False
+    readback_elements: tuple = ()
+    steer_table_m: Any = None
 
     @property
     def interrog_slot_s(self) -> float:
@@ -314,6 +357,14 @@ class TreatProgram:
             raise ValueError("treatment ct must be > 0")
         if self.treat_ct_s >= C.CT_PERMISSION_S and not high_ct_allowed:
             raise ValueError(f"treatment ct {self.treat_ct_s} s >= {C.CT_PERMISSION_S} s needs --allow-high-ct")
+        if self.readback_elements:
+            rb = np.asarray(self.readback_elements, int)
+            if rb.min() < 0 or rb.max() >= n_elements or len(set(rb.tolist())) != rb.size:
+                raise ValueError("readback elements must be unique indices in 0..n_elements-1")
+            end = READBACK_AT_S + READBACK_RECLEN / self.interrogation.fs_hz + C.EVENT_GUARD_S
+            if end > self.treat_slot_s:
+                raise ValueError(f"steering readback needs {end * 1e6:.0f} us of the treat slot, "
+                                 f"it has {self.treat_slot_s * 1e6:.0f} us")
 
 
 # ---- programs on the real array -----------------------------------------------------------------
@@ -454,6 +505,11 @@ def build_treat_program(t, name: str, prog: TreatProgram, n_frames: int, high_ct
                         kw = {"live_offset": True} if prog.live_offset else {}
                         s.fireAt(loc=prog.loop_name, ct=float(prog.treat_ct_s),
                                  elements=np.asarray(prog.treat_elements, dtype=int), **kw)
+                        if prog.readback_elements:
+                            s.at_sec(READBACK_AT_S)
+                            s.beginDataAcq(reclen=READBACK_RECLEN, sampling_freq=ev.fs_hz, gain=ev.gain_db,
+                                           elements=list(map(int, prog.readback_elements)),
+                                           transfer_data="after_loop", loop_id=name)
                         s.at_sec(prog.treat_slot_s)
                 with locs.beginElse(name=f"{name}_else_idle") as br:
                     with br.beginSyncCmd(name=f"{name}__idle", allow_bg_rcv_ops=0) as s:
@@ -507,7 +563,13 @@ def run_comp_synthetic(src, name: str, prog: TreatProgram, n_frames: int, rng: n
 
     Resumes are a FIFO: each frame's hold consumes the oldest unconsumed stamp. Faults, from
     ``prog.meta["syn_faults"]`` = {"lose": frames, "duplicate": frames, "late_resume": frames}
-    (board frame indices), "stamp_lag", "stamp_stale" and "stamp_unflagged" {board: frame} (_syn_stamps).
+    (board frame indices), "stamp_lag", "stamp_stale" and "stamp_unflagged" {board: frame} (_syn_stamps);
+    with ``prog.readback_elements``, "readback_stale" {board: frame} (from that frame the board fires
+    with the partition or offset of its previous fire, at its own current location, as if it
+    applied one resume late), "readback_skip" {board: frame} (the board does not fire its first
+    fire at or after that frame), "readback_loc_ahead" {board: frame} (from that frame the board
+    fires one location ahead, (s + 1) mod N) and "readback_extra" {board: frame} (the board fires on
+    its first withheld frame at or after that frame).
     A late resume: the result reaches the controller on time but its stamp
     is held up past the timeout, so the replay releases that frame (levels unchanged) and the stamp
     lands on the next frame's hold, as does every later one.
@@ -537,7 +599,8 @@ def run_comp_synthetic(src, name: str, prog: TreatProgram, n_frames: int, rng: n
     :type poll: callable
     :param live_sink: frames_sink(chunk) at most every config.LIVE_FLUSH_S and after an abort
     :type live_sink: callable or None
-    :returns: segment; live = {"frames": controller table, "board_fires": emulated board fires}
+    :returns: segment; live = {"frames": controller table, "board_fires": emulated board fires
+        [, "steer_readback": rows as array_io's, plus "syn_frame", the frame each row fired on]}
     :rtype: SegmentData
     """
     refs = getattr(src, "_ref_wfs", None)
@@ -571,6 +634,32 @@ def run_comp_synthetic(src, name: str, prog: TreatProgram, n_frames: int, rng: n
     bare = {int(b): int(f0) for b, f0 in (faults.get("stamp_unflagged") or {}).items()}  # board -> at frame
     bcount: dict = {}
     pending: list = []
+    rb_on = bool(prog.readback_elements)
+    rb_boards = np.unique(src.channels.board) if rb_on else np.zeros(0, int)
+    rb_stale = {int(b): int(f0) for b, f0 in (faults.get("readback_stale") or {}).items()}
+    rb_skip = {int(b): int(f0) for b, f0 in (faults.get("readback_skip") or {}).items()}
+    rb_ahead = {int(b): int(f0) for b, f0 in (faults.get("readback_loc_ahead") or {}).items()}
+    rb_extra = {int(b): int(f0) for b, f0 in (faults.get("readback_extra") or {}).items()}
+    rb: dict = {"board": [], "pulse": [], "steering_idx": [], "steering_m": [], "board_t": [], "syn_frame": []}
+    rb_prev: dict = {}                                                    # board -> its previous fire's (partition, offset_mm)
+    rb_n: dict = {}                                                       # board -> records so far
+
+    def rb_emit(b: int, use: tuple, s: int, frame: int, t_b: float) -> None:
+        """One emulated readback record: board b fired at (partition, offset_mm) ``use``, location s."""
+        if b in rb_ahead and frame >= rb_ahead[b]:
+            s = (s + 1) % prog.n_locs
+        idx = use[0] * prog.n_locs + s if prog.locs_per_partition is not None else s
+        m = np.asarray(prog.steer_table_m, float)[idx] + np.asarray(use[1], float) * 1e-3   # (3,) m
+        for key, val in (("board", b), ("pulse", rb_n.get(b, 0)), ("steering_idx", idx), ("steering_m", m),
+                         ("board_t", t_b + 100.0 * (b + 1)), ("syn_frame", frame)):
+            rb[key].append(val)
+        rb_n[b] = rb_n.get(b, 0) + 1
+
+    def rb_live(aborted: bool) -> dict:
+        rows = {k: np.asarray(v, float if k in ("steering_m", "board_t") else np.int64) for k, v in rb.items()}
+        rows["steering_m"] = rows["steering_m"].reshape(-1, 3)
+        return {"steer_readback": rows,
+                "steer_readback_info": readback_info(len(rb["board"]), ctrl.n_fired * len(rb_boards), False, aborted)}
     stalls = src.loop_stalls
     stalls.begin()
     try:
@@ -609,8 +698,22 @@ def run_comp_synthetic(src, name: str, prog: TreatProgram, n_frames: int, rng: n
                     for key, val in (("frame", frame), ("loc", s), ("partition", part), ("offset_mm", off),
                                      ("host_t", t_free)):
                         fires[key].append(val)
+                    for b in rb_boards:
+                        b = int(b)
+                        if b in rb_skip and frame >= rb_skip[b]:
+                            del rb_skip[b]
+                            continue
+                        use = (part, off)
+                        if b in rb_stale and frame >= rb_stale[b]:
+                            use = rb_prev.get(b, use)
+                        rb_prev[b] = (part, off)
+                        rb_emit(b, use, s, frame, t_free)
                     if prog.one_shot:
                         flags[C.MREF_FIRE_FLAG] = 0                            # cleared after the pulse, board-side
+                else:
+                    for b in [b for b, f0 in rb_extra.items() if frame >= f0]:
+                        del rb_extra[b]
+                        rb_emit(b, (part, off), s, frame, t_free)
                 t_next = t_free + prog.treat_slot_s                        # treat or else-idle: one slot either way
                 frame_s.append(prog.interrog_slot_s + prog.treat_slot_s)
                 hold_s.append(t_free - prog.interrog_slot_s - (tf - first_tx))
@@ -626,6 +729,8 @@ def run_comp_synthetic(src, name: str, prog: TreatProgram, n_frames: int, rng: n
     except BaseException:
         stalls.end()
         flush()
+        if rb_on and live_sink is not None:
+            live_sink(rb_live(True))                                    # rows so far, marked partial
         raise
     stalls.end()
     h2 = time.perf_counter()
@@ -636,9 +741,11 @@ def run_comp_synthetic(src, name: str, prog: TreatProgram, n_frames: int, rng: n
     extra = {"true_host_fire_t": np.asarray(t_fire, float), "true_p": np.asarray(true_p, float).reshape(-1, 3),
              "true_R": np.asarray(true_R, float).reshape(-1, 3, 3), "board_frame_s": np.asarray(frame_s, float),
              "hold_s": np.asarray(hold_s, float)}
+    live = {"frames": ctrl.table(), "board_fires": board_fires}
+    if rb_on:
+        live.update(rb_live(False))
     return SegmentData(name, [ev.name], frame, {}, np.zeros((0, len(src.channels))), h0, h1, h2,
-                       np.zeros(0), np.zeros(0, np.int64), np.zeros((0, 2)), extra, True,
-                       {"frames": ctrl.table(), "board_fires": board_fires})
+                       np.zeros(0), np.zeros(0, np.int64), np.zeros((0, 2)), extra, True, live)
 
 
 def run_check_synthetic(src, name: str, ev: EventSpec, n_iter: int, prf_hz: float, rng: np.random.Generator,
