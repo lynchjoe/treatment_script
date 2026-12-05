@@ -31,8 +31,9 @@ same-host-sukesChip check in probe_status); which array answered (ICH and liver 
 treatment_script CLAUDE.md 2.3); a late replay making a supporting client read SET (a false
 "not_supported", the safe side).
 
-Writes ``hw_oneshot_<HHMMSS>.json`` (created exclusively, temp then link). treat.py refuses a
-cavitating run on the array unless probe_status finds a confirmed record.
+Writes ``hw_oneshot_<HHMMSS>.json`` (created exclusively, temp then link), also when the process
+exits from inside the Transducer (runfile.ExitRecord; ``aborted`` set, no ``confirmed``). treat.py
+refuses a cavitating run on the array unless probe_status finds a confirmed record.
 
     ~/.venvs/vpets_in_vitro/bin/python hw_oneshot.py --out-dir /abs/dir                    # emulated boards
     ~/.venvs/vpets_in_vitro/bin/python hw_oneshot.py --array --out-dir /abs/checkout/03Dec26  # boards, cold
@@ -337,6 +338,7 @@ def main(argv: list[str] | None = None, ask: Callable[[str], str] = input, src=N
                  "boards": [int(b) for b in boards], "n_iter": int(a.n_iter), "flag": C.MREF_FIRE_FLAG,
                  "tags": TAGS, "sukesChip": runfile.histotripsy_git(), "host_one_shot": mref.one_shot_supported(),
                  "out_dir": os.path.dirname(out), "supply_off_confirmed": False, "aborted": None}
+    record = runfile.ExitRecord(out, rec)
     guard = None
     try:
         if a.array:
@@ -363,7 +365,7 @@ def main(argv: list[str] | None = None, ask: Callable[[str], str] = input, src=N
         raise
     finally:
         try:
-            runfile.write_linked(out, lambda f: json.dump(rec, f, indent=1, default=str))
+            record.write()
         finally:
             if guard is not None:
                 guard.restore()

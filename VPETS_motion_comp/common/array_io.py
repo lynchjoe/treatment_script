@@ -688,13 +688,13 @@ def build_live_reference_program(t, name: str, event: EventSpec, prf_hz: float, 
 
 
 def build_live_test_program(t, name: str, event: EventSpec, prf_hz: float, n_iter: int,
-                            with_waveforms: bool = False, ch_ops: list | None = None, board_ops: list | None = None,
+                            ch_ops: list | None = None, board_ops: list | None = None,
                             host_op: int = C.LIVE_HOST_OP_SCORE) -> None:
     """Live mode, test part: the pig gate command TF:216-243 as a plain for loop (no while
     loop, no breakLoopIf): per pulse ch op 6 + board op 0 against long-term slot 0, numbers
     only (``return_data_type="ch_vals,board_val"``), host op = LIVE_HOST_OP_SCORE so the host
-    stamps every result. ``with_waveforms`` adds "raw_wf" (results AND waveforms realtime;
-    hw_checkout live check only; that return type has no script history: UNTESTED).
+    stamps every result. A realtime pulse returns distances or waveforms, never both: with
+    "raw_wf,ch_vals,board_val" every board's client exits (liver array, 2026-12-05).
 
     :param t: connected Transducer
     :type t: histotripsy Transducer
@@ -706,8 +706,6 @@ def build_live_test_program(t, name: str, event: EventSpec, prf_hz: float, n_ite
     :type prf_hz: float
     :param n_iter: pulses
     :type n_iter: int
-    :param with_waveforms: also return the waveforms
-    :type with_waveforms: bool
     :param ch_ops: per-channel ops (None: config.LIVE_CH_OPS; mref.build_check_program: MREF_CH_OPS)
     :type ch_ops: list of int or None
     :param board_ops: per-board ops (None: config.LIVE_BOARD_OPS)
@@ -718,7 +716,7 @@ def build_live_test_program(t, name: str, event: EventSpec, prf_hz: float, n_ite
     event.validate(int(t.nEls))
     ch_ops = list(C.LIVE_CH_OPS if ch_ops is None else ch_ops)
     board_ops = list(C.LIVE_BOARD_OPS if board_ops is None else board_ops)
-    rdt = "raw_wf,ch_vals,board_val" if with_waveforms else "ch_vals,board_val"
+    rdt = "ch_vals,board_val"
     with t.startLoop(name=name, endVal=int(n_iter)) as lp:
         with lp.beginSyncCmd(name=f"{name}__score") as s:                                     # TF:216
             _emit_event(s, event, {"transfer_data": "now", "ch_data_ops": ch_ops,              # TF:226-235
@@ -742,7 +740,8 @@ def _make_recorder_class():
         blocks (streamed raw mode) or kept (``keep``). Page contract: SC
         utils/plotting/base.py:569-597; the boards wait for onData.
         Live: identify pulse -> RGH:169-202 + the manual resume RGH:152-167; scores ->
-        onDataProcRes as RGH:299-313 (returns True: no waveforms).
+        onDataProcRes as RGH:299-313 (returns True: no waveforms; scored pulses never return
+        waveforms, build_live_test_program).
         Multi-reference (common/mref.py): the capture's load pulse (MREF_HOST_OP_LOAD) loads K slots
         and resumes by hand once; with a ``controller`` every result is handed to it and its Stamp
         rides that pulse's resume.
@@ -763,7 +762,6 @@ def _make_recorder_class():
             self.pages: list = []
             self.marks: list = []
             self.results: list = []          # (host_t, plsN, board f[] (n_boards, 10))
-            self.rt_wfs: list = []           # realtime waveforms (live check)
             self.live_ref = None
             self.n_bulk = 0
 
@@ -812,7 +810,7 @@ def _make_recorder_class():
                         and dp.checkIfServerReplyRequired()):
                     self._identify_multi()
                 elif op in (C.LIVE_HOST_OP_SCORE, C.MREF_HOST_OP_CHECK):
-                    self.rt_wfs.append((now, np.array(dp.data[self.elements, :self.n_samples], np.int16)))
+                    pass                                     # distances only, recorded by onDataProcRes
                 else:
                     self.marks.append((now, int(dp.plsN)))
                 return
@@ -968,8 +966,7 @@ class TransducerSource:
     pumpEvents on the main thread until ``t.completed``).
 
     Program kinds (``prepare(kind=)``): "raw" (build_program), "live_ref"
-    (build_live_reference_program; needs ``ref_chooser``), "live_test" (build_live_test_program),
-    "live_check" (live test returning waveforms too).
+    (build_live_reference_program; needs ``ref_chooser``), "live_test" (build_live_test_program).
 
     :param channels: stored channels
     :type channels: ChannelMap
@@ -1058,7 +1055,7 @@ class TransducerSource:
         :type prf_hz: float
         :param n_iter: iterations per execution (kind "comp": frame cap)
         :type n_iter: int
-        :param kind: "raw", "live_ref", "live_test", "live_check", or the multi-reference kinds
+        :param kind: "raw", "live_ref", "live_test", or the multi-reference kinds
             "mref_ref" (capture + load), "mref_check", "comp" (common/mref.py)
         :type kind: str
         :param program: kind "comp": mref.TreatProgram (its upload runs here, before the build)
@@ -1087,7 +1084,7 @@ class TransducerSource:
         elif kind == "live_ref":
             build_live_reference_program(self.t, name, events[0], prf_hz, n_iter)
         else:
-            build_live_test_program(self.t, name, events[0], prf_hz, n_iter, with_waveforms=kind == "live_check")
+            build_live_test_program(self.t, name, events[0], prf_hz, n_iter)
         self._events[name] = (list(events), prf_hz, n_iter, kind)
 
     def run_segment(self, name: str, poll: Callable[[], None], timeout_s: float | None = None,
@@ -1135,7 +1132,7 @@ class TransducerSource:
         h1 = self.seg_h1 = time.perf_counter()
         rec = self.rec
         live = {"n": 0, "t": h1}
-        if kind not in ("live_test", "live_check", "comp"):
+        if kind not in ("live_test", "comp"):
             live_sink = None
 
         def flush_live() -> None:
@@ -1211,7 +1208,7 @@ class TransducerSource:
             raise
         stalls.end()
         h2 = time.perf_counter()
-        if kind in ("live_test", "live_check", "mref_check"):
+        if kind in ("live_test", "mref_check"):
             return self._assemble_live(name, events, n_iter, h0, h1, h2)
         if kind == "comp":
             seg = self._assemble_live(name, events, len(rec.results), h0, h1, h2)
@@ -1259,8 +1256,6 @@ class TransducerSource:
         res = self.rec.results
         bv = np.stack([r[2] for r in res]) if res else np.zeros((0, 34, N_DPROC_F), np.float32)
         live = live_chunk(np.array([r[0] for r in res]), np.array([r[1] for r in res], np.int64), bv, self.channels)
-        if self.rec.rt_wfs:
-            live["check_wfs"] = np.stack([w for _, w in self.rec.rt_wfs])
         return SegmentData(name, [events[0].name], len(res), {}, np.zeros((0, len(self.channels))), h0, h1, h2,
                            np.zeros(0), np.zeros(0, np.int64), np.zeros((0, 2)), {}, len(res) == n_iter, live)
 
@@ -1324,7 +1319,7 @@ MREF_KINDS = ("mref_ref", "mref_check", "comp")     # multi-reference kinds (com
 
 
 def _check_kind(kind: str, events: list[EventSpec]) -> None:
-    if kind not in ("raw", "live_ref", "live_test", "live_check") + MREF_KINDS:
+    if kind not in ("raw", "live_ref", "live_test") + MREF_KINDS:
         raise ValueError(f"unknown program kind {kind!r}")
     if kind != "raw" and len(events) != 1:
         raise ValueError("live mode runs the interrogation event alone")
@@ -1460,9 +1455,8 @@ class SyntheticSource:
         self.seg_h1 = h1
         t_iter = h1 + self.start_latency_s + np.arange(n_iter) / prf
         t_fire = self.fire_times(events, prf, t_iter)
-        if self.realtime and kind in ("live_test", "live_check"):
-            return self._run_live_test_rt(name, events[0], n_iter, t_fire, h0, h1, rng, poll, kind == "live_check",
-                                          live_sink)
+        if self.realtime and kind == "live_test":
+            return self._run_live_test_rt(name, events[0], n_iter, t_fire, h0, h1, rng, poll, live_sink)
         if self.realtime:
             self.loop_stalls.begin()
             try:
@@ -1475,8 +1469,8 @@ class SyntheticSource:
                 self.loop_stalls.end()
         else:
             poll()
-        if kind in ("live_test", "live_check"):
-            seg = self._run_live_test(name, events[0], n_iter, t_fire, h0, h1, rng, poll, kind == "live_check")
+        if kind == "live_test":
+            seg = self._run_live_test(name, events[0], n_iter, t_fire, h0, h1, rng, poll)
         else:
             seg = self._run_raw(name, events, n_iter, t_fire, h0, h1, rng, poll, sink if kind == "raw" else None)
             if kind == "live_ref":
@@ -1534,10 +1528,10 @@ class SyntheticSource:
         return SegmentData(name, [e.name for e in events], n_iter, {}, np.zeros((0, len(self.channels))), h0, h1, h2,
                            np.array([h2]), np.array([len(t_fire)]), np.zeros((0, 2)), {"streamed": True}, True)
 
-    def _run_live_test(self, name, ev, n_iter, t_fire, h0, h1, rng, poll, keep_wfs) -> SegmentData:
+    def _run_live_test(self, name, ev, n_iter, t_fire, h0, h1, rng, poll) -> SegmentData:
         if self._ref_wf is None:
             raise RuntimeError("live test before a live reference was loaded")
-        bvs, true_p, true_R, wkeep = [], [], [], []
+        bvs, true_p, true_R = [], [], []
         for i0 in range(0, n_iter, C.WRITE_CHUNK_PULSES):
             sl = slice(i0, min(n_iter, i0 + C.WRITE_CHUNK_PULSES))
             p, R = self._states(t_fire[sl])
@@ -1545,28 +1539,24 @@ class SyntheticSource:
             bvs.append(board_norms(w, self._ref_wf, self.channels))
             true_p.append(p)
             true_R.append(R)
-            if keep_wfs:
-                wkeep.append(w)
             poll()
         bv = np.concatenate(bvs)
         live = {"host_t": t_fire + self.result_latency_s, "pls_n": np.arange(n_iter, dtype=np.int64),
                 "board_vals": bv, "ch_vals": live_ch_vals(bv, self.channels), "score": live_score(bv, np.unique(self.channels.board))}
-        if keep_wfs:
-            live["check_wfs"] = np.concatenate(wkeep)
         h2 = time.perf_counter() if self.realtime else t_fire[-1] + 0.05
         return SegmentData(name, [ev.name], n_iter, {}, np.zeros((0, len(self.channels))), h0, h1, h2,
                            np.zeros(0), np.zeros(0, np.int64), np.zeros((0, 2)),
                            {"true_host_fire_t": t_fire, "true_p": np.concatenate(true_p),
                             "true_R": np.concatenate(true_R)}, True, live)
 
-    def _run_live_test_rt(self, name, ev, n_iter, t_fire, h0, h1, rng, poll, keep_wfs, live_sink) -> SegmentData:
+    def _run_live_test_rt(self, name, ev, n_iter, t_fire, h0, h1, rng, poll, live_sink) -> SegmentData:
         """Realtime live test: results become available at fire + result latency, rendered in
         blocks as they fall due; ``live_sink`` gets them every LIVE_FLUSH_S and after an abort."""
         if self._ref_wf is None:
             raise RuntimeError("live test before a live reference was loaded")
         res_t = t_fire + self.result_latency_s
         st = {"done": 0, "flushed": 0, "blk": 0, "t_flush": time.perf_counter(), "t_render": time.perf_counter()}
-        bvs, true_p, true_R, wkeep = [], [], [], []
+        bvs, true_p, true_R = [], [], []
 
         def render_to(k: int) -> None:
             while st["done"] < k:
@@ -1576,8 +1566,6 @@ class SyntheticSource:
                 bvs.append(board_norms(w, self._ref_wf, self.channels))
                 true_p.append(p)
                 true_R.append(R)
-                if keep_wfs:
-                    wkeep.append(w)
                 st["done"] = sl.stop
 
         def flush() -> None:
@@ -1616,8 +1604,6 @@ class SyntheticSource:
         stalls.end()
         bv = np.concatenate(bvs)
         live = live_chunk(res_t, np.arange(n_iter), bv, self.channels)
-        if keep_wfs:
-            live["check_wfs"] = np.concatenate(wkeep)
         h2 = time.perf_counter()
         return SegmentData(name, [ev.name], n_iter, {}, np.zeros((0, len(self.channels))), h0, h1, h2,
                            np.zeros(0), np.zeros(0, np.int64), np.zeros((0, 2)),

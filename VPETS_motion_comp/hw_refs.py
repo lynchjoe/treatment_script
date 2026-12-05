@@ -7,19 +7,21 @@ path checked here except a meaningful distance:
 1. Capture N_CAPTURE interrogation pulses (after_loop) and load K slots from them with
    ``feedback.loadReferenceWaveform`` (mref.build_capture_program): slots 0..K-2 are distinct
    pulses spread over the capture, slot K-1 is the SAME pulse as slot 0.
-2. Run N_CHECK interrogation pulses with ch op 3 + board op 8, returning per pulse the raw
-   waveforms and every board's f[] (mref.build_check_program).
+2. Run N_CHECK interrogation pulses with ch op 3 + board op 8, returning per pulse every
+   board's f[] and no waveforms (mref.build_check_program: a realtime pulse returns distances or
+   waveforms, never both; the board client exits on "raw_wf,ch_vals,board_val").
 3. Check, per pulse and expected board:
    - ``finite``: f[0..K-1] all finite (K slots live: ref_wf_count = K reached the boards);
    - ``duplicate``: f[K-1] == f[0] exactly (slot K-1 holds slot 0's pulse; the same arithmetic on
-     the same data), so a slot loaded from the wrong pulse or not at all shows;
-   - ``recompute``: f[k] against the host's emulation (mref.board_multi_norms) of the returned
-     waveforms and the K loaded pulses, on boards whose every channel is stored; relative error
-     beyond RECOMPUTE_RTOL means the board summed other channels, other samples, or another slot;
+     the same data), so slot 0 or K-1 loaded from the wrong pulse or not at all shows;
+   - ``recompute`` (f[k] against the host's emulation of the same pulse) is not judged: it needs
+     the check pulses' waveforms. So a distinct slot 1..K-2 loaded from the wrong pulse, or a
+     board summing other channels or samples, is not caught here;
    - f[K..9] are reported, not judged (what op 8 leaves there is not documented).
 
-Writes ``hw_refs_<HHMMSS>.json`` (summary) and ``.npz`` (board_vals, check_wfs, loaded wf, indices),
-both created exclusively.
+Writes ``hw_refs_<HHMMSS>.json`` (summary) and ``.npz`` (board_vals, loaded wf, indices), both
+created exclusively. The summary is also written when the process exits from inside the
+Transducer (BACKEND LINK CLOSED; runfile.ExitRecord), with ``aborted`` and ``stage`` set.
 
     ~/.venvs/vpets_in_vitro/bin/python hw_refs.py --k 4 --channels 16          # synthetic dry run
     ~/.venvs/vpets_in_vitro/bin/python hw_refs.py --k 4 --array                # boards, cold
@@ -35,13 +37,13 @@ import sys
 
 import numpy as np
 
-from common import array_io, config as C, mref, runfile, session
-from common import vpets as V
+from common import array_io, config as C, runfile, session
 
 N_CAPTURE       = 200                       # pulses captured before the load
 N_CHECK         = 100                       # check pulses
 PRF_HZ          = 50.0                      # Hz, capture and check rate
-RECOMPUTE_RTOL  = 1e-5                      # float32 sums in another order: ~1e-7 relative per add, PLACEHOLDER
+
+RECOMPUTE_NOT_JUDGED = "not judged: check pulses return distances only"
 
 
 def choose_slots(K: int, n: int) -> np.ndarray:
@@ -62,37 +64,16 @@ def choose_slots(K: int, n: int) -> np.ndarray:
     return np.concatenate([idx, idx[:1]])
 
 
-def full_boards(channels: array_io.ChannelMap) -> np.ndarray:
-    """:param channels: stored channels
-    :type channels: ChannelMap
-    :returns: boards every channel of which is stored (host recompute is exact only there)
-    :rtype: ndarray
-    """
-    full = array_io.load_channel_map(tx_dead=channels.tx_dead)
-    b_all, n_all = np.unique(full.board, return_counts=True)
-    b, n = np.unique(channels.board, return_counts=True)
-    have = dict(zip(b.tolist(), n.tolist()))
-    return np.array([bb for bb, nn in zip(b_all.tolist(), n_all.tolist()) if have.get(bb, 0) == nn], int)
-
-
-def evaluate(board_vals: np.ndarray, check_wfs: np.ndarray, loaded: np.ndarray, channels: array_io.ChannelMap,
-             K: int, recompute_boards: np.ndarray | None = None) -> dict:
-    """The three checks of the module docstring.
+def evaluate(board_vals: np.ndarray, channels: array_io.ChannelMap, K: int) -> dict:
+    """The checks of the module docstring; ``recompute`` is reported as not judged.
 
     :param board_vals: (n, n_boards, 10) float32
     :type board_vals: ndarray
-    :param check_wfs: (n, n_ch, ns) int16, the same pulses
-    :type check_wfs: ndarray
-    :param loaded: (K, n_ch, ns) int16, the captured pulses loaded into the slots
-    :type loaded: ndarray
     :param channels: stored channels
     :type channels: ChannelMap
     :param K: slots
     :type K: int
-    :param recompute_boards: boards to recompute (None: full_boards; the synthetic boards sum only
-        the stored channels, so there every stored board qualifies)
-    :type recompute_boards: ndarray or None
-    :returns: JSON-able results; "pass" True when every check passed
+    :returns: JSON-able results; "pass" True when finite and duplicate passed
     :rtype: dict
     """
     bv = np.asarray(board_vals, np.float32)
@@ -103,21 +84,9 @@ def evaluate(board_vals: np.ndarray, check_wfs: np.ndarray, loaded: np.ndarray, 
     out = {"n_pulses": int(len(bv)), "K": int(K), "expected_boards": exp.tolist(),
            "finite_fraction": float(finite.mean()) if len(bv) else 0.0,
            "duplicate_max_abs": float(np.nanmax(dup)) if dup.size else None,
-           "tail_f_max_abs": float(np.nanmax(np.abs(bv[:, exp, K:]))) if K < bv.shape[2] and len(bv) else None}
-    fb = np.intersect1d(full_boards(channels) if recompute_boards is None else recompute_boards, exp)
-    if len(check_wfs) == len(bv) and fb.size:
-        host = mref.board_multi_norms(check_wfs, loaded, channels, n_boards=bv.shape[1])  # (n, n_boards, 10)
-        a, h = bv[:, fb, :K].astype(np.float64), host[:, fb, :K].astype(np.float64)
-        rel = np.abs(a - h) / np.maximum(np.abs(h), 1.0)                                  # (n, n_fb, K)
-        out.update(recompute_boards=fb.tolist(), recompute_rel_max=float(np.nanmax(rel)),
-                   recompute_bad_boards=fb[np.nanmax(rel, axis=(0, 2)) > RECOMPUTE_RTOL].tolist())
-        d_host = np.stack([V.sq_distance(check_wfs, loaded[k]) for k in range(K)], 1)     # (n, K) counts^2
-        d_brd = mref.mref_distances(bv, K, exp)
-        out["distance_rel_max_all_channels"] = float(np.nanmax(np.abs(d_brd - d_host) / np.maximum(d_host, 1.0)))
-    else:
-        out.update(recompute_boards=[], recompute_rel_max=None, recompute_bad_boards=[])
-    out["pass"] = bool(out["finite_fraction"] == 1.0 and out["duplicate_max_abs"] == 0.0
-                       and out["recompute_rel_max"] is not None and not out["recompute_bad_boards"])
+           "tail_f_max_abs": float(np.nanmax(np.abs(bv[:, exp, K:]))) if K < bv.shape[2] and len(bv) else None,
+           "recompute": RECOMPUTE_NOT_JUDGED}
+    out["pass"] = bool(out["finite_fraction"] == 1.0 and out["duplicate_max_abs"] == 0.0)
     return out
 
 
@@ -188,8 +157,9 @@ def main(argv: list[str] | None = None, ask=input) -> str:
     summary: dict = {"script": "hw_refs.py", "array": bool(a.array), "power_supply": bool(a.power_supply),
                      "ps_voltage": a.ps_voltage, "ps_current": a.ps_current,
                      "supply_off_confirmed": supply_off_confirmed, "K": K, "n_capture": a.n_capture,
-                     "n_check": a.n_check, "prf_hz": a.prf, "aborted": None,
+                     "n_check": a.n_check, "prf_hz": a.prf, "aborted": None, "stage": "connect",
                      "out_dir": os.path.dirname(os.path.abspath(js))}
+    record = runfile.ExitRecord(js, summary)
     try:
         summary["connect"] = src.connect()
         guard = session.SigintGuard(on_hard_exit=src.hv_off).install()          # after: Transducer() replaces SIGINT
@@ -198,35 +168,38 @@ def main(argv: list[str] | None = None, ask=input) -> str:
         if a.power_supply:
             session.require_word(ask, "Supply output on for the capture and the check segments.", C.ENABLE_WORD)
         poll = guard.check
+        summary["stage"] = "capture"
         src.hv_on()
         try:
             cap = src.run_segment("hwref_cap", poll)
         finally:
             src.hv_off()
+        summary["stage"] = "check"
         src.prepare("hwref_check", [ev], a.prf, a.n_check, kind="mref_check")
         src.hv_on()
         try:
             chk = src.run_segment("hwref_check", poll)
         finally:
             src.hv_off()
+        summary["stage"] = "evaluate"
         info = cap.live["mref_reference"]
-        bv, wfs = chk.live["board_vals"], chk.live.get("check_wfs", np.zeros((0,)))
+        bv = chk.live["board_vals"]
         summary["indices"] = np.asarray(info["indices"]).tolist()
-        summary["checks"] = evaluate(bv, wfs, loaded["wf"], channels, K,
-                                     None if src.real else np.unique(channels.board))
+        summary["checks"] = evaluate(bv, channels, K)
         host_t = chk.live["host_t"]
         summary["check_rate_hz"] = float((len(host_t) - 1) / (host_t[-1] - host_t[0])) if len(host_t) > 1 else None
         runfile.write_linked(npz, lambda f: np.savez(
-            f, board_vals=bv, check_wfs=wfs, loaded_wf=loaded["wf"], indices=np.asarray(info["indices"]),
+            f, board_vals=bv, loaded_wf=loaded["wf"], indices=np.asarray(info["indices"]),
             host_t=host_t, element=channels.element), binary=True)
         summary["npz"] = npz
+        summary["stage"] = "done"
     except BaseException as exc:
         summary["aborted"] = repr(exc)
         raise
     finally:
         src.hv_off()
         try:
-            runfile.write_linked(js, lambda f: json.dump(summary, f, indent=1, default=str))
+            record.write()
         finally:
             if guard is not None:
                 guard.restore()

@@ -388,8 +388,10 @@ def build_capture_program(t, name: str, event: EventSpec, prf_hz: float, n_cap: 
 
 
 def build_check_program(t, name: str, event: EventSpec, prf_hz: float, n_iter: int) -> None:
-    """Check pulses: ops 3 / 8 against the live slots, results AND waveforms realtime, host op
-    config.MREF_HOST_OP_CHECK (array_io.build_live_test_program's live_check form with these ops).
+    """Check pulses: ops 3 / 8 against the live slots, distances only (no waveforms), host op
+    config.MREF_HOST_OP_CHECK (array_io.build_live_test_program with these ops). A realtime pulse
+    returns distances or waveforms, never both: with "raw_wf,ch_vals,board_val" every board's
+    client exits (liver array, 2026-12-05).
 
     :param t: connected Transducer
     :type t: histotripsy Transducer
@@ -403,7 +405,7 @@ def build_check_program(t, name: str, event: EventSpec, prf_hz: float, n_iter: i
     :type n_iter: int
     :rtype: None
     """
-    build_live_test_program(t, name, event, prf_hz, n_iter, with_waveforms=True, ch_ops=C.MREF_CH_OPS,
+    build_live_test_program(t, name, event, prf_hz, n_iter, ch_ops=C.MREF_CH_OPS,
                             board_ops=C.MREF_BOARD_OPS, host_op=C.MREF_HOST_OP_CHECK)
 
 
@@ -751,7 +753,7 @@ def run_comp_synthetic(src, name: str, prog: TreatProgram, n_frames: int, rng: n
 def run_check_synthetic(src, name: str, ev: EventSpec, n_iter: int, prf_hz: float, rng: np.random.Generator,
                         poll: Callable[[], None]) -> SegmentData:
     """Check pulses on the synthetic source (not paced): rendered at the current pose, scored against
-    the loaded slots; returns the waveforms too, as the real check program does.
+    the loaded slots; distances only, as the real check program (build_check_program).
 
     :param src: synthetic source with ``_ref_wfs`` loaded
     :type src: array_io.SyntheticSource
@@ -767,7 +769,7 @@ def run_check_synthetic(src, name: str, ev: EventSpec, n_iter: int, prf_hz: floa
     :type rng: numpy Generator
     :param poll: called once per block
     :type poll: callable
-    :returns: segment; live = {"host_t", "pls_n", "board_vals", "check_wfs"}
+    :returns: segment; live = {"host_t", "pls_n", "board_vals"}
     :rtype: SegmentData
     """
     refs = getattr(src, "_ref_wfs", None)
@@ -779,8 +781,7 @@ def run_check_synthetic(src, name: str, ev: EventSpec, n_iter: int, prf_hz: floa
     w = src.model.render(ev, p, R, rng=rng)
     poll()
     bv = board_multi_norms(w, refs, src.channels)
-    live = {"host_t": t_fire + src.result_latency_s, "pls_n": np.arange(n_iter, dtype=np.int64), "board_vals": bv,
-            "check_wfs": w}
+    live = {"host_t": t_fire + src.result_latency_s, "pls_n": np.arange(n_iter, dtype=np.int64), "board_vals": bv}
     return SegmentData(name, [ev.name], n_iter, {}, np.zeros((0, len(src.channels))), h0, h1, time.perf_counter(),
                        np.zeros(0), np.zeros(0, np.int64), np.zeros((0, 2)),
                        {"true_host_fire_t": t_fire, "true_p": p, "true_R": R}, True, live)

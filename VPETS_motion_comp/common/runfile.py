@@ -92,6 +92,7 @@ The reference set of a test phase is the phase named in its ``reference_phase`` 
 
 from __future__ import annotations
 
+import atexit
 import datetime
 import errno
 import importlib.metadata
@@ -187,6 +188,50 @@ def write_linked(path: str, write, binary: bool = False) -> str:
         if os.path.exists(tmp):
             os.unlink(tmp)
     return path
+
+
+EXIT_ABORT_NOTE = ("process exited before the script's own cleanup ran (e.g. the Transducer's "
+                   "sys.exit inside a Qt slot after BACKEND LINK CLOSED); written by an atexit handler")
+
+
+class ExitRecord:
+    """A JSON record (write_linked, so never replacing a file) written exactly once: by
+    :meth:`write`, or at interpreter exit if that never ran.
+
+    The Transducer ends a run on a lost backend link from its command-completion QTimer slot
+    (SC server/arrayServer.py ``_pump_command_completion`` -> ``terminateProgram`` ->
+    ``sys.exit(1)``). A SystemExit raised inside a PySide6 slot exits the process from C++
+    (PyErr_Print): atexit handlers run, no ``finally`` in the script's frames does. The atexit
+    fallback sets ``rec["aborted"]`` (EXIT_ABORT_NOTE when still None) before writing.
+
+    :param path: final name
+    :type path: str
+    :param rec: the record, mutated by the caller until written
+    :type rec: dict
+    """
+
+    def __init__(self, path: str, rec: dict) -> None:
+        self.path, self.rec, self.written = path, rec, False
+        atexit.register(self._at_exit)
+
+    def write(self) -> str:
+        """Write the record now (no-op after the first call) and drop the atexit fallback.
+
+        :returns: path
+        :rtype: str
+        """
+        if not self.written:
+            self.written = True
+            atexit.unregister(self._at_exit)
+            write_linked(self.path, lambda f: json.dump(self.rec, f, indent=1, default=str))
+        return self.path
+
+    def _at_exit(self) -> None:
+        if not self.written:
+            if self.rec.get("aborted") is None:
+                self.rec["aborted"] = EXIT_ABORT_NOTE
+            self.write()
+            print(f"[exit] record written at exit: {self.path}", flush=True)
 
 
 def module_hashes(root: str = C.EXP_DIR) -> dict:
@@ -610,9 +655,9 @@ class RunWriter:
             else:
                 lg = g.require_group("live")
                 n0 = self._live_streamed.pop(phase, {"n": 0})["n"]       # rows the live sink already wrote
-                for key in ("host_t", "pls_n", "board_vals", "ch_vals", "score", "check_wfs"):
+                for key in ("host_t", "pls_n", "board_vals", "ch_vals", "score"):
                     if key in seg.live:
-                        arr = np.asarray(seg.live[key])[0 if key == "check_wfs" else n0:]
+                        arr = np.asarray(seg.live[key])[n0:]
                         if len(arr) or key not in lg:
                             _ext(lg, key, arr, chunk_rows=256)
                 lg.attrs["complete"] = bool(seg.complete)

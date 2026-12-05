@@ -290,17 +290,63 @@ def test_hw_refs_dry(tmp_path):
     js = hw_refs.main(["--k", "4", "--channels", "16", "--n-capture", "30", "--n-check", "10", "--out-dir", str(tmp_path)])
     s = json.load(open(js))
     assert s["checks"]["pass"] and s["indices"][-1] == s["indices"][0]
+    assert s["checks"]["recompute"] == hw_refs.RECOMPUTE_NOT_JUDGED and s["stage"] == "done" and s["aborted"] is None
+    assert "check_wfs" not in np.load(s["npz"]).files
 
 
-def test_hw_refs_evaluate_flags_a_wrong_slot(channels_small):
+def test_check_program_requests_distances_only():
+    """A realtime pulse returns distances or waveforms, never both (the board client exits on
+    "raw_wf,ch_vals,board_val")."""
+    t = fire_clouds.DryTransducer()
+    mref.build_check_program(t, "chk", array_io.interrogation_event(), 50.0, 3)
+    rdt = [k["return_data_type"] for _, n, _, k in t.calls if n == "beginDataAcq"]
+    assert rdt and set(rdt) == {"ch_vals,board_val"}
+
+
+def test_hw_refs_evaluate_flags_a_wrong_duplicate(channels_small):
+    """Without check waveforms only the duplicate slot's pulse is checked: a wrong slot K-1 fails,
+    a wrong distinct slot (1..K-2) passes, and recompute says it was not judged."""
     rng = np.random.default_rng(0)
     w = rng.integers(-500, 500, (5, len(channels_small), 64)).astype(np.int16)
-    loaded = w[[0, 1, 2, 0]]
-    bv = mref.board_multi_norms(w, loaded, channels_small)
-    bv_bad = mref.board_multi_norms(w, w[[0, 1, 3, 0]], channels_small)
-    b = np.unique(channels_small.board)
-    assert hw_refs.evaluate(bv, w, loaded, channels_small, 4, b)["pass"]
-    assert not hw_refs.evaluate(bv_bad, w, loaded, channels_small, 4, b)["pass"]
+    bv = mref.board_multi_norms(w, w[[0, 1, 2, 0]], channels_small)
+    bv_bad_dup = mref.board_multi_norms(w, w[[0, 1, 2, 3]], channels_small)
+    bv_bad_mid = mref.board_multi_norms(w, w[[0, 1, 3, 0]], channels_small)
+    ok = hw_refs.evaluate(bv, channels_small, 4)
+    assert ok["pass"] and ok["recompute"] == hw_refs.RECOMPUTE_NOT_JUDGED
+    assert not hw_refs.evaluate(bv_bad_dup, channels_small, 4)["pass"]
+    assert hw_refs.evaluate(bv_bad_mid, channels_small, 4)["pass"]          # not caught without waveforms
+
+
+def test_exit_record_written_when_a_qt_slot_exits(tmp_path):
+    """The Transducer's lost-link exit (sys.exit inside a PySide6 QTimer slot) skips the script's
+    finally blocks but runs atexit: runfile.ExitRecord still writes the record, marked aborted."""
+    import json
+    import subprocess
+    import sys
+    out = tmp_path / "rec.json"
+    code = f"""
+import sys, time
+sys.path.insert(0, {array_io.__file__.rsplit('/common/', 1)[0]!r})
+from PySide6 import QtCore
+from common import runfile
+app = QtCore.QCoreApplication([])
+rec = {{"aborted": None}}
+record = runfile.ExitRecord({str(out)!r}, rec)
+tm = QtCore.QTimer(); tm.setInterval(5); tm.timeout.connect(lambda: sys.exit(1)); tm.start()
+try:
+    t0 = time.time()
+    while time.time() - t0 < 5:
+        app.processEvents(QtCore.QEventLoop.AllEvents, 0)
+        time.sleep(0.002)
+finally:
+    rec["finally_ran"] = True
+    record.write()
+"""
+    r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=60,
+                       env={**__import__("os").environ, "QT_QPA_PLATFORM": "offscreen"})
+    assert r.returncode == 1, r.stderr
+    rec = json.load(open(out))
+    assert rec["aborted"] == runfile.EXIT_ABORT_NOTE and "finally_ran" not in rec
 
 
 def test_hw_loop_dry(small_run, monkeypatch, cal_path, tmp_path):
