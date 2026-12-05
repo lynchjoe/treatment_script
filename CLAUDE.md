@@ -141,6 +141,17 @@ import, which looks like a broken script rather than a wrong interpreter.
 carries the same packages; the two are interchangeable in practice, but when
 reproducing something from a shell use the one above.
 
+**`VPETS_motion_comp/` is the exception: use `~/.venvs/vpets_in_vitro/bin/python`** (Python
+3.14). It has `histotripsy`, `armctl`, `h5py`, `matplotlib`, PySide6 and pytest. The 3.12
+interpreter above has no `armctl`, so `common/arm_io.py` fails at import there. Its tests:
+
+```bash
+cd VPETS_motion_comp && VPETS_TEST_CLOCK=1 ~/.venvs/vpets_in_vitro/bin/python -m pytest tests -q
+```
+
+The full suite takes about 15 minutes (the `treat.py` tests run their loop in real time); run
+the affected test files while working and the whole suite once before a commit.
+
 Never run a treatment script to "see if it works." `__main__` in these files
 connects to the array, brings up the supply, and fires. Test a function by
 importing the module and calling that function.
