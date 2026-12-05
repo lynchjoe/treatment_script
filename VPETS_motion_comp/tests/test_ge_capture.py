@@ -218,11 +218,18 @@ def test_hw_ge_synthetic_end_to_end(tmp_path):
     assert side["geometry"]["axis_x_px"] == pytest.approx(side["geometry"]["image_size_px"][0] / 2, abs=0.5)
 
 
-@pytest.mark.skipif(not HAVE_SDK or sys.platform != "darwin", reason="macOS HostLoader check")
+@pytest.mark.skipif(not HAVE_SDK, reason="AppAPI SDK not extracted")
 def test_auth_refused_on_macos_before_any_connect(tmp_path):
+    """macOS: --auth refused before the network. Elsewhere (TLS present) it goes on to the TCP probe
+    of a closed local port, which fails before any SDK connect is attempted."""
     r = _run_hw(["--auth", "--host", "127.0.0.1:9"], tmp_path)
-    assert r.returncode == 1 and "no TLS" in r.stdout, r.stdout + r.stderr
-    assert "reach" not in r.stdout                         # refused before touching the network
+    if sys.platform == "darwin":
+        assert r.returncode == 1 and "no TLS" in r.stdout, r.stdout + r.stderr
+        assert "reach" not in r.stdout                     # refused before touching the network
+    else:
+        assert r.returncode == 1 and "TLS connect possible: True" in r.stdout, r.stdout + r.stderr
+        assert any(line.split()[:2] == ["FAIL", "reach"] for line in r.stdout.splitlines()), r.stdout
+        assert not any(line.split()[1:2] == ["connect"] for line in r.stdout.splitlines()), r.stdout
 
 
 def test_unreachable_host_fails_fast():
@@ -277,6 +284,7 @@ class BlankSource(FakeSource):
     """FakeSource whose frames are all one value (PyAppAPI FINDINGS 1), shaped like a GEStream."""
 
     connect_s = 0.0
+    auth = False
 
     def poll(self):
         r = super().poll()
@@ -341,3 +349,83 @@ def test_hw_ge_synthetic_rendered(tmp_path):
     side = G.read_sidecar(str(tmp_path / "hw" / "000_hwcheck.mp4"))
     assert side["scanner"]["processing"] == "rendered" and side["scanner"]["stream_size_as_requested"] is True
     assert side["scanner"]["movie_kind_name"] == "rendered"
+
+
+def test_appapi_dir_resolution(tmp_path):
+    a, b = str(tmp_path / "research"), str(tmp_path / "pymodules")
+    assert G.resolve_appapi_dir({"APPAPI_DIR": "/x"}, (a, b)) == "/x"            # the variable wins, even if missing
+    assert G.resolve_appapi_dir({}, (a, b)) == a                                  # none exists: the first, for the message
+    os.makedirs(b)
+    assert G.resolve_appapi_dir({"APPAPI_DIR": ""}, (a, b)) == b                  # first existing
+    os.makedirs(a)
+    assert G.resolve_appapi_dir({}, (a, b)) == a
+
+
+def test_prepare_environment(monkeypatch):
+    globs = {G.X11_SOCKET: [G.X11_SOCKET],
+             G.XWAYLAND_AUTH_GLOB.format(uid=os.getuid()): ["/run/user/1/.mutter-Xwaylandauth.B",
+                                                             "/run/user/1/.mutter-Xwaylandauth.A"]}
+    monkeypatch.setattr(G.glob, "glob", lambda pat: list(globs.get(pat, [])))
+    monkeypatch.setattr(G.sys, "platform", "linux")
+    env = {}
+    G.prepare_environment(env)                                                    # ssh: borrow the desktop display
+    assert env == {"DISPLAY": ":0", "XAUTHORITY": "/run/user/1/.mutter-Xwaylandauth.A", "QT_QPA_PLATFORM": "xcb"}
+    env = {"DISPLAY": ":1", "QT_QPA_PLATFORM": "wayland"}
+    G.prepare_environment(env)                                                    # an existing choice is kept
+    assert env == {"DISPLAY": ":1", "QT_QPA_PLATFORM": "wayland"}
+    env = {"XAUTHORITY": "/mine"}
+    G.prepare_environment(env)
+    assert env["DISPLAY"] == ":0" and env["XAUTHORITY"] == "/mine"
+    globs.clear()
+    env = {}
+    G.prepare_environment(env)                                                    # no X server: platform only
+    assert env == {"QT_QPA_PLATFORM": "xcb"}
+    monkeypatch.setattr(G.sys, "platform", "darwin")
+    env = {}
+    G.prepare_environment(env)
+    assert env == {}
+
+
+def test_auth_resolution():
+    assert G.resolve_auth(None, False, True) is True and G.resolve_auth(None, False, False) is False
+    assert G.resolve_auth(False, False, True) is False and G.resolve_auth(True, False, False) is True
+    assert G.resolve_auth(None, True, True) is False and G.resolve_auth(True, True, True) is False
+
+
+class _Tty:
+    def __init__(self, tty):
+        self.tty = tty
+
+    def isatty(self):
+        return self.tty
+
+
+def test_auth_prompts(monkeypatch, capsys):
+    def no_prompt(*_a, **_k):
+        raise AssertionError("prompted")
+    monkeypatch.setattr("builtins.input", no_prompt)
+    monkeypatch.setattr("getpass.getpass", no_prompt)
+    pw, pn = G.auth_prompts("ADM", environ={"GE_PASSWORD": "envpw", "GE_PIN": "1234"}, stdin=_Tty(True))
+    assert pw() == "envpw" and pn() == 1234
+    pw, pn = G.auth_prompts("ADM", "argpw", 42, environ={"GE_PASSWORD": "envpw", "GE_PIN": "1"}, stdin=_Tty(True))
+    assert pw() == "argpw" and pn() == 42                                         # explicit values win
+    pw, pn = G.auth_prompts("ADM", environ={}, stdin=_Tty(False))
+    assert pw() == ""                                                             # nobody typing: empty, no prompt
+    with pytest.raises(RuntimeError):
+        pn()
+    out = capsys.readouterr().out
+    assert "GE_PASSWORD" in out and "GE_PIN" in out
+    monkeypatch.setattr("builtins.input", lambda _p: " 77 ")
+    monkeypatch.setattr("getpass.getpass", lambda _p: "typed")
+    pw, pn = G.auth_prompts("ADM", environ={}, stdin=_Tty(True))
+    assert pw() == "typed" and pn() == 77
+    assert "typed" not in capsys.readouterr().out                                 # never echoed
+
+
+def test_auth_flags(monkeypatch):
+    import hw_ge
+    seen = []
+    monkeypatch.setattr(hw_ge, "run", lambda host, synthetic, auth, *a: seen.append(auth) or hw_ge.Checks())
+    for argv, want in (([], None), (["--auth"], True), (["--no-auth"], False)):
+        hw_ge.main(["--synthetic", "--out-dir", "unused", *argv])
+        assert seen[-1] is want
