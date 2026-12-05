@@ -456,7 +456,8 @@ def _json_default(o: object) -> object:
 
 
 def _write_linked(path: str, write, binary: bool = True) -> str:
-    """Write through ``write(fileobj)`` to a temp name next to ``path``, then os.link it into place.
+    """Write through ``write(fileobj)`` to a temp name next to ``path``, then common/runfile.py
+    link_into_place.
 
     :param path: final name; FileExistsError if it exists (never replaced)
     :type path: str
@@ -471,7 +472,8 @@ def _write_linked(path: str, write, binary: bool = True) -> str:
     try:
         with open(tmp, "xb" if binary else "x") as fh:
             write(fh)
-        os.link(tmp, path)
+        from common import runfile
+        runfile.link_into_place(tmp, path)
     finally:
         if os.path.exists(tmp):
             os.unlink(tmp)

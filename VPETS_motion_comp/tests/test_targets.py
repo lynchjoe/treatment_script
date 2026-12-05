@@ -403,3 +403,18 @@ def test_untrusted_or_blank_takes_refused(tmp_path, monkeypatch, patch, match):
     monkeypatch.setattr(G, "read_sidecar", patched)
     with pytest.raises(ValueError, match=match):
         TG.build_targets("a", csv, reg)
+
+
+def test_check_clips_reads_the_after_transfer_link(tmp_path):
+    """A clip captured unlinked on a clock 64 s ahead and linked after transfer: check_clips takes its
+    arm run from <stem>.link.json, and the arm checks (here the excursion length) apply to it."""
+    import test_ge_capture as TGC
+    t = 1.7e9
+    TGC.arm_file(tmp_path / "run.h5", 20.0, t, t + 30)                         # move_s 2.4 s
+    mp4 = TGC.unlinked_clip(tmp_path / "ge_a", t + 10 + 64.0, n=121)          # 2.4 s of frames
+    G.link_after_transfer(mp4, "run.h5", [TGC.clock_file(tmp_path / "c", 64.0, t)])
+    clips, warn = TG.check_clips({"videos": [{"path": mp4, "start": 0, "end": 120, "angle_deg": 20.0}]})
+    assert clips[0]["arm_run"] == "run.h5" and clips[0]["arm_breathing"]["move_s"] == 2.4
+    assert not any("NOT checked" in w for w in warn)
+    with pytest.raises(ValueError, match="ONE breath"):
+        TG.check_clips({"videos": [{"path": mp4, "start": 0, "end": 20, "angle_deg": 20.0}]})

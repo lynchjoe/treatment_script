@@ -225,8 +225,9 @@ def test_ambiguous_or_missing_inputs_stop(root, monkeypatch):
     with pytest.raises(SystemExit, match="only cold"):
         RM.command(RM.hw_loop("offset", "s1", fake_k=3), root)
     monkeypatch.setattr(RM, "USE_POWER_SUPPLY", False)
+    monkeypatch.setattr(RM, "SAVE_ROOT", "PLACEHOLDER")
     with pytest.raises(SystemExit, match="SAVE_ROOT"):
-        RM.main([], ask=lambda _: "q", runs=[])                      # SAVE_ROOT is PLACEHOLDER
+        RM.main([], ask=lambda _: "q", runs=[])
 
 
 def test_settings_file_and_print(root, monkeypatch, capsys):

@@ -676,6 +676,22 @@ def test_write_linked_never_replaces(tmp_path):
     assert open(p).read() == "1" and sorted(os.listdir(tmp_path)) == ["a.json"]
 
 
+def test_write_linked_without_hard_links(tmp_path, monkeypatch):
+    """exFAT: os.link raises ENOTSUP; the file is renamed into place and still never replaced."""
+    import errno
+    import os
+
+    def no_link(*_a):
+        raise OSError(errno.ENOTSUP, "Operation not supported")
+    monkeypatch.setattr(os, "link", no_link)
+    p = str(tmp_path / "a.json")
+    runfile.write_linked(p, lambda f: f.write("1"))
+    assert open(p).read() == "1" and sorted(os.listdir(tmp_path)) == ["a.json"]
+    with pytest.raises(FileExistsError):
+        runfile.write_linked(p, lambda f: f.write("2"))
+    assert open(p).read() == "1" and sorted(os.listdir(tmp_path)) == ["a.json"]
+
+
 def test_fault_margin_ignores_host_only_one_shot():
     """Late resume, D_{f-1} = 1, D_f = 0, host built the one-shot but the boards ignore it: frame f
     runs stamp f-1 and fires loc f unlogged, so loc f gets a margin as well as the detecting row's."""

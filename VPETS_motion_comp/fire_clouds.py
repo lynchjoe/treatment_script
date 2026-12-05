@@ -282,7 +282,7 @@ def _out_path(out_dir: str) -> str:
 
 
 def _write(path: str, rec: dict, first: bool) -> None:
-    """First write: temp then os.link (never replaces another file); later writes: temp then
+    """First write: temp then runfile.link_into_place (never replaces another file); later writes: temp then
     os.replace onto this run's own file. The final name is only ever a complete JSON."""
     if first:
         runfile.write_linked(path, lambda f: json.dump(rec, f, indent=1))

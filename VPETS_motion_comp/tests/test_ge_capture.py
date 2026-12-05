@@ -181,6 +181,27 @@ def test_check_arm_link_refusals(tmp_path):
     assert G.check_arm_link(p, later, 20.0)["window_utc_s"][1] > float(later.host_time_s[-1])
 
 
+@pytest.mark.parametrize("hard_links", [True, False])
+def test_link_into_place(tmp_path, monkeypatch, hard_links):
+    """With and without hard links (exFAT: ENOTSUP): lands whole, temp gone, never replaces."""
+    import errno
+    if not hard_links:
+        def no_link(*_a):
+            raise OSError(errno.ENOTSUP, "Operation not supported")
+        monkeypatch.setattr(os, "link", no_link)
+    final = str(tmp_path / "a.json")
+    for content in ("1", "2"):
+        tmp = G._tmp_name(final, ".json")
+        with open(tmp, "x") as fh:
+            fh.write(content)
+        if content == "1":
+            G._link_into_place(tmp, final)
+        else:
+            with pytest.raises(FileExistsError):
+                G._link_into_place(tmp, final)
+        assert open(final).read() == "1" and os.listdir(tmp_path) == ["a.json"]
+
+
 def test_take_never_leaves_mp4_without_sidecar(tmp_path, monkeypatch):
     clip = G.record(FakeSource(), 0.05)
     order = []
@@ -341,3 +362,80 @@ def test_hw_ge_synthetic_rendered(tmp_path):
     side = G.read_sidecar(str(tmp_path / "hw" / "000_hwcheck.mp4"))
     assert side["scanner"]["processing"] == "rendered" and side["scanner"]["stream_size_as_requested"] is True
     assert side["scanner"]["movie_kind_name"] == "rendered"
+
+
+# ---- after-transfer link -----------------------------------------------------------------------
+def test_clock_offset_arithmetic_and_file(tmp_path):
+    """A remote clock 64.38 s ahead with a 40 ms round trip read at its middle: the offset is
+    recovered with its sign (remote minus local), and the file is new each time."""
+    t = [1000.0]
+
+    def tick(remote_ahead_s=0.0):                       # every clock read takes 20 ms
+        t[0] += 0.02
+        return t[0] + remote_ahead_s
+    meas = G.measure_clock_offset(lambda: tick(64.38), n=5, local_now=tick)
+    assert meas["offset_s"] == pytest.approx(64.38) and meas["round_trip_s"] == pytest.approx([0.04] * 5)
+    behind = G.measure_clock_offset(lambda: tick(-3.0), n=3, local_now=tick)
+    assert behind["offset_s"] == pytest.approx(-3.0)
+    p = G.write_clock_offset(meas, "h", str(tmp_path))
+    assert os.path.basename(p).startswith("clock_offset_") and G.read_clock_offset(p)["offset_s"] == pytest.approx(64.38)
+    with pytest.raises(FileExistsError):
+        G.write_clock_offset(meas, "h", str(tmp_path))
+
+
+def clock_file(d, offset_s, local_time_s):
+    return G.write_clock_offset({"offset_s": offset_s, "offsets_s": [offset_s], "round_trip_s": [0.01],
+                                 "local_time_s": local_time_s}, "h", str(d))
+
+
+def unlinked_clip(d, t0, angle=20.0, n=20):
+    """An unlinked take (sidecar arm_run None) whose host_time_s start at t0, on the capture machine's clock."""
+    frames = np.tile(np.arange(16, dtype=np.uint8) * 8, (n, 16, 1))              # (n, 16, 16)
+    ts = np.arange(n) * 0.02
+    clip = G.Clip(frames=frames, host_time_s=t0 + ts, host_perf_s=ts, scanner_time_s=ts, scanner_index=np.arange(n),
+                  geometry=G.geometry_from_box(*GEOM_BOX, 16, 16))
+    return G.write_take(clip, str(d), angle, "s1", "clip", None, save_raw=False,
+                        arm_link={"checked": False, "how": "operator typed none"})["mp4"]
+
+
+def test_link_after_transfer(tmp_path):
+    t = 1.7e9
+    arm_file(tmp_path / "run.h5", 20.0, t, t + 30)
+    mp4 = unlinked_clip(tmp_path / "ge_a", t + 10 + 64.0)                      # capture clock 64 s ahead
+    zero, ahead = clock_file(tmp_path / "c0", 0.0, t), clock_file(tmp_path / "c1", 64.0, t)
+    with pytest.raises(ValueError, match="not recorded during"):
+        G.link_after_transfer(mp4, "run.h5", [zero])
+    assert not os.path.exists(G.link_path(mp4))
+    side_before = open(G.sidecar_path(mp4), "rb").read()
+    out = G.link_after_transfer(mp4, "run.h5", [ahead])
+    assert out == G.link_path(mp4) and open(G.sidecar_path(mp4), "rb").read() == side_before
+    d = G.read_link(mp4)
+    assert d["arm_run"] == "run.h5" and d["arm_breathing"]["angle_deg"] == 20.0 and d["arm_link"]["after_transfer"]
+    assert d["clock"]["offset_s"] == 64.0 and d["clock"]["files"] == [os.path.basename(ahead)]
+    assert G.arm_fields(mp4, G.read_sidecar(mp4)) == ("run.h5", d["arm_breathing"])
+    with pytest.raises(FileExistsError):
+        G.link_after_transfer(mp4, "run.h5", [ahead])
+    assert G.main(["link", mp4, "run.h5", "--clock-offset", ahead]) == 1
+
+
+def test_link_interpolates_two_offsets(tmp_path):
+    """Offsets 60 s at t and 70 s at t + 100 s: a clip at t + 50 s (local) is corrected by ~65 s (its median frame)."""
+    t = 1.7e9
+    arm_file(tmp_path / "run.h5", 20.0, t + 49.5, t + 51.0)
+    mp4 = unlinked_clip(tmp_path / "ge_a", t + 50 + 65.0)
+    c = [clock_file(tmp_path / "c0", 60.0, t), clock_file(tmp_path / "c1", 70.0, t + 100)]
+    assert G.offset_at(t + 50 + 65.0, [G.read_clock_offset(p) for p in c]) == pytest.approx(65.0)
+    G.link_after_transfer(mp4, "run.h5", c)
+    d = G.read_link(mp4)
+    assert d["clock"]["offset_s"] == pytest.approx(65.0, abs=0.05) and d["clock"]["measured_offsets_s"] == [60.0, 70.0]
+
+
+def test_linked_sidecar_and_link_file_is_ambiguous(tmp_path):
+    t = 1.7e9
+    arm_file(tmp_path / "run.h5", 20.0, t, t + 30)
+    mp4 = unlinked_clip(tmp_path / "ge_a", t + 10)
+    assert G.arm_fields(mp4, G.read_sidecar(mp4)) == (None, None)
+    G.link_after_transfer(mp4, "run.h5", [clock_file(tmp_path / "c", 0.0, t)])
+    side = {**G.read_sidecar(mp4), "arm_run": "other.h5"}                       # as if linked at capture too
+    with pytest.raises(ValueError, match="which arm run"):
+        G.arm_fields(mp4, side)

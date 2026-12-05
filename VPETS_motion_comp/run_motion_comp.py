@@ -58,7 +58,7 @@ STEER_READBACK      = False                                # True passes --steer
 DRY_CHANNELS        = 32                                   # synthetic stored channels in a dry run (None = all); ignored on the real array
 
 # ---- paths ----
-SAVE_ROOT           = "PLACEHOLDER"                        # absolute; <day>/, calibration/, checkout/<day>/. PLACEHOLDER: not chosen
+SAVE_ROOT           = "/Volumes/T7/VPETS_motion"           # absolute; <day>/, calibration/, checkout/<day>/. External T7 drive (exFAT), must be mounted
 CALIBRATION_FILES   = {"site1": None, "site2": None, "site3": None}   # per site; None = <SAVE_ROOT>/calibration/calibration_<site>_<ddMonyy>.json (today's)
 CAL_MOUNT           = "PLACEHOLDER: phantom, mount, fiducials"         # description stored in each calibration
 CAL_OFFSET_MM       = None                                 # mm (x, y, z), installed TCP -> phantom point (tool frame); None refused on the real arm

@@ -612,7 +612,8 @@ def write_references(path: str, refs: ReferenceSet, site: str, run_file: str, ta
 
 
 def _write_linked(path: str, write) -> None:
-    """Write through ``write(fileobj)`` to a temp name next to ``path``, then os.link it into place.
+    """Write through ``write(fileobj)`` to a temp name next to ``path``, then common/runfile.py
+    link_into_place.
 
     :param path: final name; FileExistsError if it exists (never replaced)
     :type path: str
@@ -623,7 +624,8 @@ def _write_linked(path: str, write) -> None:
     try:
         with open(tmp, "xb") as f:
             write(f)
-        os.link(tmp, path)
+        from common import runfile
+        runfile.link_into_place(tmp, path)
     finally:
         if os.path.exists(tmp):
             os.unlink(tmp)

@@ -93,6 +93,7 @@ The reference set of a test phase is the phase named in its ``reference_phase`` 
 from __future__ import annotations
 
 import datetime
+import errno
 import importlib.metadata
 import json
 import os
@@ -132,10 +133,40 @@ def git_info(repo: str) -> dict:
 NOT_CLOSED_REASON = "not closed (process ended before RunWriter.close)"   # abort_reason until close()
 
 
+_NO_HARD_LINKS = (errno.ENOTSUP, errno.EOPNOTSUPP, errno.EPERM)   # os.link on exFAT: macOS ENOTSUP, Linux EPERM
+
+
+def link_into_place(tmp: str, final: str) -> None:
+    """Give the finished file ``tmp`` the name ``final`` without ever replacing an existing file.
+
+    os.link refuses an existing ``final`` atomically and leaves ``tmp`` in place. ExFAT (the external
+    T7 data drive) has no hard links; there the fallback checks ``final`` is absent, then renames
+    ``tmp`` onto it, so ``tmp`` is gone afterwards. Check-then-rename is not atomic against a second
+    writer of the same name; acceptable because each final name has one writer.
+
+    :param tmp: finished temp file on the same filesystem as ``final``
+    :type tmp: str
+    :param final: final name
+    :type final: str
+    :rtype: None
+    :raises FileExistsError: ``final`` exists (``tmp`` is left in place)
+    """
+    try:
+        os.link(tmp, final)
+    except FileExistsError:
+        raise
+    except OSError as e:
+        if e.errno not in _NO_HARD_LINKS:
+            raise
+        if os.path.lexists(final):
+            raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), final) from None
+        os.rename(tmp, final)
+
+
 def write_linked(path: str, write, binary: bool = False) -> str:
-    """Write through ``write(fileobj)`` to a hidden temp name beside ``path``, then os.link it into
-    place: the final name appears only complete, and an existing file is never replaced (os.link
-    raises FileExistsError atomically). The temp name is removed either way.
+    """Write through ``write(fileobj)`` to a hidden temp name beside ``path``, then link_into_place:
+    the final name appears only complete, and an existing file is never replaced (FileExistsError).
+    The temp name is removed either way.
 
     :param path: final name
     :type path: str
@@ -151,7 +182,7 @@ def write_linked(path: str, write, binary: bool = False) -> str:
     try:
         with open(tmp, "xb" if binary else "x") as f:
             write(f)
-        os.link(tmp, path)
+        link_into_place(tmp, path)
     finally:
         if os.path.exists(tmp):
             os.unlink(tmp)

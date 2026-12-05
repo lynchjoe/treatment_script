@@ -32,7 +32,8 @@ and timing, i.e. the S2 arm path repeats exactly from clip to clip (DESIGN.md D1
   k / (L - 1) over frame index; ``allow_dropped`` overrides, recorded in the output;
 * every video has its GE sidecar (ge_capture.read_sidecar raises without one). pigMotion would
   import an mp4 without a sidecar; this is the check that refuses it (ge_capture links the mp4 last);
-* the arm-run file named in the clip's sidecar (``arm_breathing``, ge_capture.arm_run_breathing),
+* the arm-run file named in the clip's sidecar, or in its after-transfer ``<stem>.link.json``
+  (ge_capture.arm_fields; ``arm_breathing``, ge_capture.arm_run_breathing),
   when it was readable: not aborted, its recorded probe angle (motion_runs s2 ``--angle``) equal to
   the clip's sidecar angle (refused when it differs or is not recorded), per-breath variation off
   (refused otherwise), and the marked breath's
@@ -177,7 +178,7 @@ def check_clips(pm: dict, allow_dropped: bool = False) -> tuple[list[dict], list
         elif dropped:
             warn.append(f"{name}: {dropped} dropped frame(s) inside the marked breath (allowed)")
         marked_s = float(ts[b] - ts[a])
-        arm = side.get("arm_breathing")
+        run, arm = G.arm_fields(v["path"], side)
         if arm is not None:
             if arm.get("aborted") is not False:
                 refuse.append(f"{name}: its arm run {arm['path']} has aborted = {arm.get('aborted')}")
@@ -194,7 +195,7 @@ def check_clips(pm: dict, allow_dropped: bool = False) -> tuple[list[dict], list
                 refuse.append(f"{name}: marked breath {marked_s:.2f} s, the arm's excursion is {arm['move_s']:.2f} s: "
                               "start/end should be the first inhalation and last exhalation frame of ONE breath")
         clips.append({"video": v["path"], "sidecar": G.sidecar_path(v["path"]), "angle_deg": v["angle_deg"],
-                      "start": a, "end": b, "arm_run": side.get("arm_run"), "arm_breathing": arm,
+                      "start": a, "end": b, "arm_run": run, "arm_breathing": arm,
                       "marked_s": marked_s, "dropped_in_breath": dropped})
     if refuse:
         raise ValueError("targets refused:\n  " + "\n  ".join(refuse))
@@ -509,7 +510,7 @@ def arm_displacement(run_paths: list[str], n_phase: int = N_PHASE) -> dict:
     :raises ValueError: no run, runs of different paths, or a breath count that differs from the path's
     """
     if not run_paths:
-        raise ValueError("no S2 arm-run file: the clips' sidecars link none (arm_breathing)")
+        raise ValueError("no S2 arm-run file: the clips link none (sidecar or .link.json arm_breathing)")
     logs = [read_arm_log(p) for p in run_paths]
     move = sorted({float(lg["breathing"]["move_s"]) for lg in logs})
     if len(move) != 1:

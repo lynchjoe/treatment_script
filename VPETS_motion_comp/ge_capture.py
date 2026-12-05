@@ -18,8 +18,9 @@ One clip per hand-set probe angle (DESIGN.md S2), or a short still clip of the c
 
 Nothing is ever overwritten (treatment_script CLAUDE.md 3). If any file of ``<stem>`` exists the
 take is written as ``<stem>_r2`` (then ``_r3`` ...), and every file is written whole to a temp name
-and then ``os.link``-ed to its final one, so a race refuses rather than replaces and no final name
-ever holds a partial file. The sidecar is linked first and the mp4 last, so an mp4 never exists
+and then moved to its final one by runfile.link_into_place (a hard link; a check-then-rename on
+exFAT), so an existing file is refused rather than replaced and no final name ever holds a partial
+file. The sidecar is linked first and the mp4 last, so an mp4 never exists
 without its sidecar (targets.py and registration.py refuse an mp4 without one; pigMotion itself
 would import it regardless, so that refusal is the only guard).
 
@@ -32,6 +33,14 @@ or the file's mtime when the run file has no ``closed_utc``). A refused link is 
 keeps the angle as the leading number, so pigMotion parses it; importing both takes of one angle
 into one pigMotion session makes the filename angles non-unique, and pigMotion then silently falls
 back to fixed spacing (session.py ``apply_filename_angles``). Import one take per angle.
+
+A clip captured on another machine (the Linux capture box, whose clock is not synced to the Mac
+the arm runs are recorded on) is captured unlinked (``none``) and linked after transfer:
+``clock-offset`` measures that machine's clock against this one over ssh (measure_clock_offset,
+remote minus local, at the start and end of the session), and ``link`` runs the same checks on
+``host_time_s - offset_s`` (check_arm_times; offset_at interpolates between two measurements) and
+writes ``<stem>.link.json`` (link_after_transfer). The sidecar is never modified, so both machines'
+copies stay identical; readers take the arm run from the sidecar, else the link file (arm_fields).
 
 Why PyAppAPI's ``Session`` directly, not labModules' ``openScanner("ge")``. ``GEScanner._connect``
 (labModules/ultrasound/ge.py:129-158) always builds an ``AuthProvider`` and has no ``auth=False``
@@ -96,6 +105,8 @@ Run (interactive: the operator sets the angle by hand, Enter records)::
     python ge_capture.py clips  --name site1 --seconds 12          # S2, one clip per angle
     python ge_capture.py stills --name clouds --tags c0 xp xn yp yn  # S1, per angle, per tag
     python ge_capture.py clips  --name dry --synthetic               # no scanner: PyAppAPI synthetic
+    python ge_capture.py clock-offset --out DIR                      # capture box clock vs this one
+    python ge_capture.py link CLIP.mp4 RUN.h5 --clock-offset START.json [END.json]
 """
 
 from __future__ import annotations
@@ -144,6 +155,13 @@ SAVE_RAW_NPZ        = True                                # lossless frames next
 RECORD_NATIVE       = True                                # scanner's own recording (live only)
 NATIVE_MARGIN_S     = 5.0                                 # s, scanner ring buffer beyond the take length
 ANGLE_STEP_DEG      = 0.1                                 # deg, angles must be multiples of this (filename label = sidecar value)
+
+# ---- after-transfer link -----------------------------------------------------------
+CAPTURE_HOST        = "liverarray@192.168.1.91"           # ssh target of the Linux capture machine (clock-offset)
+CLOCK_SAMPLES       = 5                                   # remote clock readings per offset measurement
+LINK_SUFFIX         = ".link.json"
+LINK_SCHEMA         = "VPETS_motion_comp/ge_link/1"
+CLOCK_SCHEMA        = "VPETS_motion_comp/clock_offset/1"
 
 # ---- mp4 ---------------------------------------------------------------------------
 FFMPEG_BREW         = "/opt/homebrew/bin/ffmpeg"                 # macOS Homebrew, for a PATH without it (GUI launch)
@@ -740,6 +758,58 @@ def read_sidecar(video_path: str) -> dict:
     return d
 
 
+def link_path(video_path: str) -> str:
+    """The after-transfer link file of an mp4: ``<stem>.link.json`` next to it (link_after_transfer).
+
+    :param video_path: path of ``<stem>.mp4``
+    :type video_path: str
+    :rtype: str
+    """
+    root, _ext = os.path.splitext(video_path)
+    return root + LINK_SUFFIX
+
+
+def read_link(video_path: str) -> dict | None:
+    """Load the after-transfer link file of an mp4.
+
+    :param video_path: path of ``<stem>.mp4``
+    :type video_path: str
+    :returns: the link file's dict; None when the clip has none
+    :rtype: dict or None
+    """
+    p = link_path(video_path)
+    if not os.path.exists(p):
+        return None
+    with open(p) as fh:
+        d = json.load(fh)
+    if d.get("schema") != LINK_SCHEMA:
+        raise ValueError(f"{p}: schema {d.get('schema')!r}, expected {LINK_SCHEMA!r}")
+    return d
+
+
+def arm_fields(video_path: str, side: dict) -> tuple:
+    """The clip's arm run: from its sidecar when the sidecar names one (linked at capture), else from
+    its link file (linked after transfer), else none.
+
+    :param video_path: path of ``<stem>.mp4``
+    :type video_path: str
+    :param side: read_sidecar of the clip
+    :type side: dict
+    :returns: (arm_run as named, arm_breathing); (None, None) for an unlinked clip
+    :rtype: tuple
+    :raises ValueError: the sidecar names an arm run and a link file exists too (ambiguous)
+    """
+    link = read_link(video_path)
+    if side.get("arm_run") is not None:
+        if link is not None:
+            raise ValueError(f"{video_path}: its sidecar links {side['arm_run']!r} and {link_path(video_path)} links "
+                             f"{link['arm_run']!r}: which arm run is unknown")
+        return side["arm_run"], side.get("arm_breathing")
+    if link is not None:
+        return link["arm_run"], link["arm_breathing"]
+    return None, None
+
+
 def resolve_arm_run(arm_run: str | None, clip_dir: str) -> str | None:
     """Path of an arm-run file named in a sidecar: as given, else in the clip's directory or its parent.
 
@@ -827,12 +897,29 @@ def arm_run_breathing(path: str) -> dict | None:
 
 def check_arm_link(path: str, clip: Clip, angle_deg: float) -> dict:
     """Refuse a clip -> arm-run link that is not provably the run the clip was recorded during
-    (module docstring, "Arm-run link").
+    (module docstring, "Arm-run link"); check_arm_times on the clip's own host_time_s.
 
     :param path: resolved arm-run file
     :type path: str
     :param clip: the take
     :type clip: Clip
+    :param angle_deg: the clip's probe angle
+    :type angle_deg: float, deg
+    :returns: arm_run_breathing of the run
+    :rtype: dict
+    :raises ValueError: as check_arm_times
+    """
+    return check_arm_times(path, clip.host_time_s, angle_deg)
+
+
+def check_arm_times(path: str, host_time_s: "np.ndarray | list[float]", angle_deg: float) -> dict:
+    """check_arm_link's checks on frame times given directly: on the Mac's clock, so a clip captured
+    on another machine is corrected by the clock offset first (link_after_transfer).
+
+    :param path: resolved arm-run file
+    :type path: str
+    :param host_time_s: (n_frame,) frame receipt times on the arm run's clock
+    :type host_time_s: np.ndarray or list[float], POSIX s
     :param angle_deg: the clip's probe angle
     :type angle_deg: float, deg
     :returns: arm_run_breathing of the run
@@ -852,7 +939,7 @@ def check_arm_link(path: str, clip: Clip, angle_deg: float) -> dict:
     if arm["window_utc_s"] is None:
         raise ValueError(f"{path}: no created_utc, so the clip cannot be placed inside the run")
     t0, t1 = arm["window_utc_s"]
-    ht = np.asarray(clip.host_time_s, float)                                     # (n_frame,) s
+    ht = np.asarray(host_time_s, float)                                          # (n_frame,) s
     if not len(ht) or ht.min() < t0 or ht.max() > t1:
         raise ValueError(f"{path}: clip frames span {ht.min() - t0:+.1f} .. {ht.max() - t0:+.1f} s from the run's start, "
                          f"the run lasted {t1 - t0:.1f} s: the clip was not recorded during this run")
@@ -860,14 +947,17 @@ def check_arm_link(path: str, clip: Clip, angle_deg: float) -> dict:
 
 
 def _link_into_place(tmp: str, final: str) -> None:
-    """Move a finished temp file to its final name without ever replacing one.
+    """Move a finished temp file to its final name without ever replacing one (common/runfile.py
+    link_into_place); the temp name is removed either way.
 
     :rtype: None
     """
+    from common import runfile
     try:
-        os.link(tmp, final)
+        runfile.link_into_place(tmp, final)
     finally:
-        os.unlink(tmp)
+        if os.path.exists(tmp):
+            os.unlink(tmp)
 
 
 def write_mp4(frames: np.ndarray, fps: float, path: str) -> str:
@@ -890,7 +980,7 @@ def write_mp4(frames: np.ndarray, fps: float, path: str) -> str:
 
 
 def _tmp_name(final: str, ext: str) -> str:
-    """:returns: a hidden temp name next to ``final`` (same filesystem, so os.link works)
+    """:returns: a hidden temp name next to ``final`` (same filesystem, so the link or rename works)
     :rtype: str
     """
     return os.path.join(os.path.dirname(final), f".{os.path.basename(final)}.{os.getpid()}.tmp{ext}")
@@ -1132,6 +1222,204 @@ def pigmotion_reopen(video_path: str, npz_path: str | None = None, python: str =
     return json.loads(r.stdout.strip().splitlines()[-1])
 
 
+# ---- after-transfer link ----------------------------------------------------------
+def measure_clock_offset(remote_now: Callable[[], float], n: int = CLOCK_SAMPLES,
+                         local_now: Callable[[], float] = time.time) -> dict:
+    """Offset of a remote clock from this one, remote minus local (positive: remote ahead).
+
+    Each sample reads the local clock, the remote clock, the local clock again, and takes the remote
+    reading against the midpoint of the two local ones; the median over samples is reported. The
+    error of one sample is at most half its round trip.
+
+    :param remote_now: returns the remote clock's reading (ssh_clock)
+    :type remote_now: callable, returns POSIX s
+    :param n: samples
+    :type n: int
+    :param local_now: this machine's clock
+    :type local_now: callable, returns POSIX s
+    :returns: offset_s (median), offsets_s (n,), round_trip_s (n,), local_time_s (median midpoint,
+        when the measurement was made, local clock)
+    :rtype: dict
+    """
+    offsets, trips, mids = [], [], []
+    for _ in range(n):
+        t0 = local_now()
+        r = float(remote_now())
+        t1 = local_now()
+        mids.append((t0 + t1) / 2)
+        offsets.append(r - mids[-1])
+        trips.append(t1 - t0)
+    return {"offset_s": float(np.median(offsets)), "offsets_s": offsets, "round_trip_s": trips,
+            "local_time_s": float(np.median(mids))}
+
+
+def ssh_clock(host: str) -> tuple:
+    """A remote clock read over one persistent ``ssh -o BatchMode=yes`` session.
+
+    The remote shell answers each newline on stdin with ``date +%s.%N``, so a sample's round trip
+    is one network round trip; a fresh ssh per sample would read the remote clock late in a round
+    trip dominated by the connection setup, biasing the midpoint. One reading is discarded first
+    (the remote shell may not be listening yet).
+
+    :param host: ssh target, ``user@host``
+    :type host: str
+    :returns: (remote_now callable, the ssh process: terminate it when done)
+    :rtype: tuple
+    """
+    proc = subprocess.Popen(["ssh", "-o", "BatchMode=yes", host, "while read l; do date +%s.%N; done"],
+                            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1)
+
+    def remote_now() -> float:
+        proc.stdin.write("\n")
+        proc.stdin.flush()
+        line = proc.stdout.readline()
+        if not line:
+            raise RuntimeError(f"ssh {host}: no clock reading (exit {proc.poll()}); check `ssh -o BatchMode=yes {host} date`")
+        return float(line)
+
+    remote_now()
+    return remote_now, proc
+
+
+def write_clock_offset(meas: dict, host: str, out_dir: str) -> str:
+    """Write a measure_clock_offset result as a new ``clock_offset_<YYYYmmdd_HHMMSS>.json``; never overwrites.
+
+    :param meas: measure_clock_offset output
+    :type meas: dict
+    :param host: the remote host measured
+    :type host: str
+    :param out_dir: directory (created if missing)
+    :type out_dir: str
+    :returns: path written
+    :rtype: str
+    """
+    when = datetime.datetime.fromtimestamp(meas["local_time_s"]).astimezone()
+    os.makedirs(out_dir, exist_ok=True)
+    path = os.path.join(out_dir, f"clock_offset_{when:%Y%m%d_%H%M%S}.json")
+    d = {"schema": CLOCK_SCHEMA, "host": host, "local_iso": when.isoformat(timespec="milliseconds"), **meas}
+    with open(path, "x") as fh:
+        json.dump(d, fh, indent=1)
+    return path
+
+
+def read_clock_offset(path: str) -> dict:
+    """:param path: a write_clock_offset file
+    :type path: str
+    :returns: its dict, with ``file`` (base name) added
+    :rtype: dict
+    """
+    with open(path) as fh:
+        d = json.load(fh)
+    if d.get("schema") != CLOCK_SCHEMA:
+        raise ValueError(f"{path}: schema {d.get('schema')!r}, expected {CLOCK_SCHEMA!r}")
+    return {**d, "file": os.path.basename(path)}
+
+
+def offset_at(t_remote_s: float, clocks: list[dict]) -> float:
+    """Clock offset at a remote-clock time: the one measured, or linear in time between measurements
+    (constant beyond the first and last).
+
+    :param t_remote_s: time on the remote clock
+    :type t_remote_s: float, POSIX s
+    :param clocks: read_clock_offset outputs (one or more)
+    :type clocks: list[dict]
+    :returns: remote minus local
+    :rtype: float, s
+    """
+    t = np.array([c["local_time_s"] + c["offset_s"] for c in clocks])           # (n,) s, remote clock
+    off = np.array([c["offset_s"] for c in clocks])                             # (n,) s
+    order = np.argsort(t)
+    return float(np.interp(t_remote_s, t[order], off[order]))
+
+
+def link_after_transfer(video_path: str, arm_run: str, clock_paths: list[str]) -> str:
+    """Link an unlinked clip to its arm run after transfer from the capture machine: write
+    ``<stem>.link.json`` (link_path); the sidecar is never modified.
+
+    The clip's ``host_time_s`` is on the capture machine's clock; it is moved onto this one by the
+    measured offset (offset_at at the clip's median frame time, local = remote - offset_s) before
+    check_arm_times. The link file holds what a capture-time link writes into the sidecar
+    (arm_run, arm_breathing, arm_link) and the clock correction used.
+
+    :param video_path: path of the clip's ``<stem>.mp4``
+    :type video_path: str
+    :param arm_run: arm-run file, resolved as resolve_arm_run (as given, the clip's folder, its parent)
+    :type arm_run: str
+    :param clock_paths: write_clock_offset files (one, or the session's start and end)
+    :type clock_paths: list[str]
+    :returns: path of the link file
+    :rtype: str
+    :raises ValueError: the sidecar already names an arm run, or a check_arm_times refusal
+    :raises FileExistsError: the clip already has a link file
+    :raises FileNotFoundError: the arm-run file is not found
+    """
+    side = read_sidecar(video_path)
+    if side.get("arm_run") is not None:
+        raise ValueError(f"{sidecar_path(video_path)} already links {side['arm_run']!r}")
+    out = link_path(video_path)
+    if os.path.exists(out):
+        raise FileExistsError(f"{out} exists: a clip is linked once, and its link file is never replaced")
+    path = resolve_arm_run(arm_run, os.path.dirname(os.path.abspath(video_path)))
+    if path is None:
+        raise FileNotFoundError(f"{arm_run!r} not found as given, next to {video_path} or in its parent folder")
+    clocks = [read_clock_offset(p) for p in clock_paths]
+    ht = np.asarray(side["timestamps"]["host_time_s"], float)                   # (n_frame,) s, capture clock
+    off = offset_at(float(np.median(ht)), clocks)
+    arm = check_arm_times(path, ht - off, side["angle_deg"])
+    d = {"schema": LINK_SCHEMA, "created": datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
+         "video": os.path.basename(video_path), "arm_run": arm_run, "arm_breathing": arm,
+         "arm_link": {"checked": True, "how": "check_arm_link passed after transfer, on host_time_s - offset_s",
+                      "path": path, "after_transfer": True},
+         "clock": {"offset_s": off, "files": [c["file"] for c in clocks],
+                   "measured_offsets_s": [c["offset_s"] for c in clocks]}}
+    tmp = _tmp_name(out, ".json")
+    with open(tmp, "x") as fh:
+        json.dump(d, fh, indent=1)
+    _link_into_place(tmp, out)
+    return out
+
+
+def main_after_transfer(argv: list[str]) -> int:
+    """``clock-offset`` and ``link`` subcommands (module docstring, "Arm-run link").
+
+    :param argv: arguments, the subcommand first
+    :type argv: list[str]
+    :returns: exit code
+    :rtype: int
+    """
+    ap = argparse.ArgumentParser(prog="ge_capture.py", description="clips captured unlinked on another machine")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    c = sub.add_parser("clock-offset", help="measure the capture machine's clock offset (remote minus local)")
+    c.add_argument("--host", default=CAPTURE_HOST, help="ssh target of the capture machine")
+    c.add_argument("--out", required=True, help="directory of the new clock_offset_<time>.json")
+    c.add_argument("-n", type=int, default=CLOCK_SAMPLES, help="samples")
+    k = sub.add_parser("link", help="link a transferred clip to its arm run (writes <stem>.link.json)")
+    k.add_argument("video", help="the clip's <stem>.mp4")
+    k.add_argument("arm_run", help="arm-run file (as given, the clip's folder, or its parent)")
+    k.add_argument("--clock-offset", nargs="+", required=True, metavar="FILE",
+                   help="clock_offset json(s): one, or the session's start and end (interpolated in time)")
+    a = ap.parse_args(argv)
+    if a.cmd == "clock-offset":
+        remote_now, proc = ssh_clock(a.host)
+        try:
+            meas = measure_clock_offset(remote_now, a.n)
+        finally:
+            proc.terminate()
+        path = write_clock_offset(meas, a.host, a.out)
+        print(f"{a.host} clock is {meas['offset_s']:+.3f} s from this one (remote - local); round trips "
+              f"{min(meas['round_trip_s']) * 1e3:.0f}-{max(meas['round_trip_s']) * 1e3:.0f} ms; wrote {path}")
+        return 0
+    try:
+        out = link_after_transfer(a.video, a.arm_run, a.clock_offset)
+    except (ValueError, FileExistsError, FileNotFoundError) as exc:
+        print(f"LINK REFUSED: {exc}")
+        return 1
+    with open(out) as fh:
+        d = json.load(fh)
+    print(f"linked {d['video']} -> {d['arm_run']} (offset {d['clock']['offset_s']:+.3f} s applied); wrote {out}")
+    return 0
+
+
 # ---- interactive -------------------------------------------------------------------
 def ask_arm_link(clip: Clip, out_dir: str, angle_deg: float, ask: Callable[[str], str]) -> tuple:
     """Ask for the arm-run file of one clip until a link passes check_arm_link, or ``none`` is typed.
@@ -1250,6 +1538,9 @@ def main(argv: list[str] | None = None) -> int:
     :returns: exit code
     :rtype: int
     """
+    argv = sys.argv[1:] if argv is None else argv
+    if argv and argv[0] in ("clock-offset", "link"):
+        return main_after_transfer(argv)
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("mode", choices=("clips", "stills"), help="clips: S2 motion clips; stills: S1 cloud stills")
     ap.add_argument("--name", required=True, help="set name: files go to save_data/<day>/ge_<name>/")

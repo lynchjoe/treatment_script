@@ -158,6 +158,18 @@ python rehearsal.py analyse RUN.h5 [RUN.h5 ...] [--figures]
 
 In `run_motion_comp.py`, `hw_loop(..., fake_k=K)` is allowed on the real array only with `USE_POWER_SUPPLY` off.
 
+### Clips captured on the Linux machine (clock offset, link after transfer)
+
+The Linux capture machine's clock is not synced to the Mac's (64 s ahead when measured), so its clips are
+captured unlinked and linked on the Mac. Session, all on the Mac except the capture:
+
+1. `python ge_capture.py clock-offset --out <day dir>` (ssh to `liverarray@192.168.1.91`; writes a new `clock_offset_<time>.json`).
+2. On Linux, `ge_capture.py clips ...`, typing `none` for each arm-run file; copy the `ge_<name>/` folder to the Mac.
+3. `clock-offset` again at the end of the session.
+4. Per clip: `python ge_capture.py link <day>/ge_<name>/<stem>.mp4 <arm run>.h5 --clock-offset START.json END.json`.
+   It runs capture's arm-run checks on `host_time_s - offset` (offset interpolated between the two files)
+   and writes `<stem>.link.json`; the sidecar is untouched, and `targets.py` reads the link file.
+
 ## 6. Linux environment (from the Arch container, December 2026)
 
 - Arch: Python 3.14.10 (the Mac venv has 3.14.5). Every dependency installs from wheels,
