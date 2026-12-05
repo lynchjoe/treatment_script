@@ -4,6 +4,7 @@ Nothing touches a device; the treat runs are dry (fake arm, synthetic array)."""
 
 import json
 import os
+import shutil
 
 import matplotlib
 import numpy as np
@@ -182,26 +183,44 @@ def test_section_mask_box_with_moving_fiducial():
 
 
 # ---- treatment time and the summary --------------------------------------------------------------
-@pytest.fixture
-def two_treat_runs(monkeypatch, cal_path, tmp_path):
-    """Dry treat.py runs of the none and gated arms (short path, six locations, 3 per location)."""
-    monkeypatch.setattr(BR, "RESP_EXTENT_M", (0.002, 0.006, 0.002))
-    monkeypatch.setattr(BR, "RESP_PERIOD_S", 3.0)
-    monkeypatch.setattr(treat, "CAPTURE_BREATHS", 1)
-    monkeypatch.setattr(treat, "CAPTURE_PRF_HZ", 50.0)
-    monkeypatch.setattr(treat, "SETTLE_S", 0.5)
-    monkeypatch.setitem(treat.PARAM_SETS, "no_cavitate",
-                        dict(treat.PARAM_SETS["no_cavitate"], frame_prf_hz=10.0, pulses_per_loc=3))
+def _small_treat(mp: pytest.MonkeyPatch) -> None:
+    """Short path, six locations, 3 per location (test_treat.py small_run)."""
+    mp.setattr(BR, "RESP_EXTENT_M", (0.002, 0.006, 0.002))
+    mp.setattr(BR, "RESP_PERIOD_S", 3.0)
+    mp.setattr(treat, "CAPTURE_BREATHS", 1)
+    mp.setattr(treat, "CAPTURE_PRF_HZ", 50.0)
+    mp.setattr(treat, "SETTLE_S", 0.5)
+    mp.setitem(treat.PARAM_SETS, "no_cavitate", dict(treat.PARAM_SETS["no_cavitate"], frame_prf_hz=10.0, pulses_per_loc=3))
     cube = steering.cube_locs()[:6]
-    monkeypatch.setattr(steering, "cube_locs", lambda: cube)
+    mp.setattr(steering, "cube_locs", lambda: cube)
+
+
+@pytest.fixture(scope="module")
+def _two_treat_runs_once(fake_cal, tmp_path_factory) -> dict:
+    """The two dry runs of two_treat_runs, made once for the module."""
+    d = tmp_path_factory.mktemp("two_treat_runs")
+    cal_path = d / "calibration.json"
+    cal_path.write_text(json.dumps(fake_cal))
     out = {}
-    for arm, site in (("none", "sA"), ("gated", "sB")):
-        out[arm] = treat.main(["--calibration", cal_path, "--fake-refs", "3", "--arm", arm, "--variant", "offset",
-                               "--params", "no_cavitate", "--channels", "16", "--breaths", "4", "--site", site,
-                               "--out-dir", str(tmp_path / "runs")])
+    with pytest.MonkeyPatch.context() as mp:
+        _small_treat(mp)
+        for arm, site in (("none", "sA"), ("gated", "sB")):
+            out[arm] = treat.main(["--calibration", str(cal_path), "--fake-refs", "3", "--arm", arm, "--variant",
+                                   "offset", "--params", "no_cavitate", "--channels", "16", "--breaths", "4",
+                                   "--site", site, "--out-dir", str(d / "runs")])
     return out
 
 
+@pytest.fixture
+def two_treat_runs(_two_treat_runs_once, monkeypatch) -> dict:
+    """Dry treat.py runs of the none and gated arms (short path, six locations, 3 per location), with the
+    same short-path patches active in the test. Shared by the module's tests: one that edits a run
+    edits its own copy."""
+    _small_treat(monkeypatch)
+    return dict(_two_treat_runs_once)
+
+
+@pytest.mark.xdist_group("readout_two_treat_runs")    # one worker builds the shared runs
 def test_time_dose_and_summary(two_treat_runs, tmp_path):
     s = RO.treat_run_summary(two_treat_runs["none"], "none", "sA")
     ref = treat.summarize(two_treat_runs["none"])
@@ -250,6 +269,7 @@ def test_time_dose_and_summary(two_treat_runs, tmp_path):
         RO.read_mask(str(md / "sA_lesion_bmode.npz"), "sB")
 
 
+@pytest.mark.xdist_group("readout_two_treat_runs")    # one worker builds the shared runs
 def test_summary_refuses_aborted_run_and_foreign_targets(two_treat_runs, tmp_path, monkeypatch):
     import h5py
     ax = RO.grid_axis()
@@ -263,10 +283,11 @@ def test_summary_refuses_aborted_run_and_foreign_targets(two_treat_runs, tmp_pat
         RO.summarize_arms(entries, str(md))
     monkeypatch.setattr(RO, "refs_targets_sha", lambda refs: "a" * 64)
     assert RO.summarize_arms(entries, str(md))[0][0]["targets_sha256"] == "a" * 64
-    with h5py.File(two_treat_runs["none"], "a") as fh:                     # this test's own dry run
+    own = shutil.copy2(two_treat_runs["none"], tmp_path / os.path.basename(two_treat_runs["none"]))
+    with h5py.File(own, "a") as fh:                                         # this test's own copy of the run
         fh.attrs["aborted"] = True
     with pytest.raises(ValueError, match="not closed cleanly"):
-        RO.treat_run_summary(two_treat_runs["none"], "none", "sA")
+        RO.treat_run_summary(str(own), "none", "sA")
 
 
 def test_refs_targets_sha(tmp_path):

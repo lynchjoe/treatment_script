@@ -13,6 +13,13 @@ move_pose hold (0.3 +/- 0.05 s). The exp4 pair fails ~2 runs in 5 even at 3 and 
 it carries ``@pytest.mark.clock_speedup(2)``; wall-time benchmarks carry ``clock_speedup(1)``.
 ``VPETS_TEST_CLOCK=1`` runs the whole suite in real time.
 
+Parallel (pytest-xdist, ``-n 6 --dist loadgroup``): the default factor is 2, not 3. A synthetic
+treatment frame is CPU-bound (~60 ms wall rendering, so ~5.5 frames per simulated second instead
+of 10 even serially), and six workers slow it further. treat.py stops a run on a gap over
+MAX_FRAME_GAP_S (0.5 simulated s): at 3 under ``-n 6`` the largest clean-run gap reached 0.495 s
+and runs failed on it (and the gated arm missed its dose within the path); at 2 it was 0.26 s,
+the margin a serial run has at 3 (0.22 s). ``VPETS_TEST_CLOCK`` overrides both defaults.
+
 Also test-only: synthetic rendering spread over threads (``threaded_render``, bitwise identical),
 script-driven dry runs on the N_SCAT_TEST phantom (``small_default_phantom``), cheaper figure
 files (``low_dpi_figures``) and short operator checks (``short_operator_checks``).
@@ -36,7 +43,8 @@ from common.synthetic import SyntheticModel  # noqa: E402
 
 N_CH_TEST = 16          # reduced channel count for speed
 N_SCAT_TEST = 4000      # reduced scatterer count for speed
-CLOCK_SPEEDUP = float(os.environ.get("VPETS_TEST_CLOCK", "3"))   # simulated s per wall s (1 = real time)
+XDIST_WORKER = "PYTEST_XDIST_WORKER" in os.environ                    # this process is a pytest-xdist worker
+CLOCK_SPEEDUP = float(os.environ.get("VPETS_TEST_CLOCK", "2" if XDIST_WORKER else "3"))   # simulated s per wall s (1 = real time)
 FIG_DPI_TEST = 40       # analysis figures: written and checked for existence, never looked at
 RENDER_THREADS = max(1, min(6, (os.cpu_count() or 2) - 2))      # threaded_render workers
 ARM_MOTION_THREADS = {"vpets-arm-stream", "vpets-arm-moves", "vpets-arm-monitor"}   # arm_io worker thread names
@@ -60,10 +68,15 @@ def pytest_configure(config):
     config.addinivalue_line("markers", "clock_speedup(s): run this test on a clock s times faster than the "
                                        "wall instead of CLOCK_SPEEDUP (1 = real time)")
     config.addinivalue_line("markers", "full: long simulated run; deselected unless --full is given")
+    config.addinivalue_line("markers", "xdist_group(name): pytest-xdist --dist loadgroup runs the group on one worker "
+                                       "(registered here too, so a run without xdist does not warn)")
 
 
-FULL_FIXTURES = {"dry_runs", "short_runs", "paired_runs", "runs"}      # module-scoped simulated runs, 4-14 s each
-FULL_TESTS: set[str] = set()                                            # single tests over ~3 s; the vpets_in_vitro_2026 entries were not copied
+FULL_FIXTURES: set[str] = set()         # fixtures whose every user is 'full' (none at present)
+FULL_TESTS = {                          # simulated runs over ~15 s each whose behaviour a quick test also covers
+    "test_treat.py::test_resume_from_completes_without_overdose",   # --resume-from: test_readout's resumed chain
+    "test_hw_loop.py::test_treat_readback_reaches_the_summary",     # readback verdict: hw_loop prints / cold readback
+}
 
 
 def pytest_addoption(parser):
@@ -74,8 +87,8 @@ def pytest_collection_modifyitems(config, items):
     """
     Split the suite into a quick set (default) and a full set (--full).
 
-    A test is 'full' when it is listed in FULL_TESTS or uses a fixture in FULL_FIXTURES. The quick
-    set keeps one raw end-to-end run (test_end_to_end.py) and one live sweep run (test_sweep.py).
+    A test is 'full' when it is listed in FULL_TESTS or uses a fixture in FULL_FIXTURES; every
+    behaviour a full test checks is also reached by a quick one (the comment on its entry).
     Naming a test or file on the command line does not bypass the split; pass --full. A stale
     name in FULL_TESTS is an error, so a renamed test cannot drop out of both sets unnoticed.
 

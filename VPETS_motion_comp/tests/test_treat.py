@@ -304,7 +304,8 @@ def test_hw_refs_evaluate_flags_a_wrong_slot(channels_small):
 
 
 def test_hw_loop_dry(small_run, monkeypatch, cal_path, tmp_path):
-    monkeypatch.setattr(hw_loop, "HOLD_S", 1.0)
+    from test_hw_loop import short_holds
+    short_holds(monkeypatch)
     path = hw_loop.main(["--calibration", cal_path, "--fake-refs", "3", "--variant", "partition", "--channels", "16",
                          "--out-dir", str(tmp_path)])
     r = hw_loop.analyse(path)
@@ -443,6 +444,10 @@ def test_frame_period_equal_fired_or_withheld(small_run, monkeypatch, cal_path, 
 
 
 # ---- faults in the synthetic emulation ------------------------------------------------------
+FAULT_BREATHS = "3"     # treatment path of a fault run (9 s): every fault below stops the run by frame ~10 (~2 s of
+                        # synthetic frames, ~4 s with an injected timeout); the arm walks the whole path regardless
+
+
 def _with_faults(monkeypatch, faults, one_shot=None):
     orig = treat.build_phases
 
@@ -468,7 +473,7 @@ def test_lost_or_duplicated_result_stops_and_flags(small_run, monkeypatch, cal_p
     monkeypatch.setitem(treat.PARAM_SETS, "no_cavitate", dict(treat.PARAM_SETS["no_cavitate"], pulses_per_loc=5))
     _with_faults(monkeypatch, {kind: [8]}, one_shot)
     path = treat.main(["--calibration", cal_path, "--fake-refs", "3", "--arm", "none", "--variant", "partition",
-                       "--params", "no_cavitate", "--channels", "16", "--breaths", "4", "--out-dir", str(tmp_path)])
+                       "--params", "no_cavitate", "--channels", "16", "--breaths", FAULT_BREATHS, "--out-dir", str(tmp_path)])
     fr, bf = _fires(path)
     s = treat.summarize(path)
     assert not s["dose_complete"] and s["suspect_frames"] >= 1
@@ -490,7 +495,7 @@ def test_late_resume(small_run, monkeypatch, cal_path, tmp_path, one_shot):
     monkeypatch.setitem(treat.PARAM_SETS, "no_cavitate", dict(treat.PARAM_SETS["no_cavitate"], pulses_per_loc=5))
     _with_faults(monkeypatch, {"late_resume": [8]}, one_shot)
     path = treat.main(["--calibration", cal_path, "--fake-refs", "3", "--arm", "none", "--variant", "partition",
-                       "--params", "no_cavitate", "--channels", "16", "--breaths", "4", "--out-dir", str(tmp_path)])
+                       "--params", "no_cavitate", "--channels", "16", "--breaths", FAULT_BREATHS, "--out-dir", str(tmp_path)])
     fr, bf = _fires(path)
     assert np.array_equal(np.flatnonzero(fr["fire"]), np.arange(9))                # rows 0..8 counted
     assert np.array_equal(np.flatnonzero(fr["fault"]), [9])
@@ -793,7 +798,7 @@ def test_synthetic_stamp_faults_caught_on_the_first_frame(small_run, monkeypatch
     monkeypatch.setitem(treat.PARAM_SETS, "no_cavitate", dict(treat.PARAM_SETS["no_cavitate"], pulses_per_loc=5))
     _with_faults(monkeypatch, fault, True)
     path = treat.main(["--calibration", cal_path, "--fake-refs", "3", "--arm", "none", "--variant", "partition",
-                       "--params", "no_cavitate", "--channels", "16", "--breaths", "4", "--out-dir", str(tmp_path)])
+                       "--params", "no_cavitate", "--channels", "16", "--breaths", FAULT_BREATHS, "--out-dir", str(tmp_path)])
     fr, bf = _fires(path)
     assert np.array_equal(np.flatnonzero(fr["fault"]), [first])
     assert fr["flag"][first] == C.MREF_RUN_FLAG and not fr["fire"][first:].any()

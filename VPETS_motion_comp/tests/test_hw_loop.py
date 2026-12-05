@@ -27,7 +27,14 @@ def small_run(monkeypatch):
                         dict(treat.PARAM_SETS["no_cavitate"], frame_prf_hz=10.0, pulses_per_loc=3))
     cube = steering.cube_locs()[:6]
     monkeypatch.setattr(steering, "cube_locs", lambda: cube)
-    monkeypatch.setattr(hw_loop, "HOLD_S", 1.0)
+    short_holds(monkeypatch)
+
+
+def short_holds(monkeypatch, hold_s: float = 1.0) -> None:
+    """Staircase holds of ``hold_s`` (s) instead of hw_loop.HOLD_S. staircase_path binds HOLD_S as its
+    default at definition (hw_loop.py:109), so patching the constant alone does not shorten the path."""
+    monkeypatch.setattr(hw_loop, "HOLD_S", hold_s)
+    monkeypatch.setattr(hw_loop.staircase_path, "__defaults__", (hold_s,) + hw_loop.staircase_path.__defaults__[1:])
 
 
 @pytest.fixture
