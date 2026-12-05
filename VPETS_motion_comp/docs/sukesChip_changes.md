@@ -5,12 +5,13 @@ copied from the worktree `~/research/sukesChip-partitions` (branch `vpets-motion
 Base commit for both: `fd36150`, client `2b52b87`.
 
 ```bash
-git -C ~/research/sukesChip diff --cached                      # host: 31 files, +2120 / -102
-git -C ~/research/sukesChip/histotripsy/client diff --cached   # client (C): 9 files, +248 / -34
+git -C ~/research/sukesChip diff --cached                      # host: 21 files, +656 / -102
+git -C ~/research/sukesChip/histotripsy/client diff --cached   # client (C): 9 files, +234 / -34
 ```
 
-About 60 % of the host lines are tests and the native harness. The production change is
-roughly 450 host lines and 250 client lines.
+Of the host lines, ~250 are `tests/` and `tools/` (golden updates, changed cases in existing
+tests, `tools/diagnostics/steering_partition_check.py`). The new tests and the native harness
+are not in sukesChip: they live in `../sukeschip_checks/` (section 7).
 
 ---
 
@@ -326,34 +327,52 @@ flowchart LR
 
 ## 6. Suggested reading order for the diff
 
-1. **Client structs**: `structure_defs.h`, then `defined_vals_and_macros.h`. All the new state is here.
-2. **Partition core**: `tx_funcs.h` (`steeringRowOffset*_f`, `setSteeringLocPartitionSizes_f`),
-   then `enet_message_handler_funcs.h` `setActiveSteeringPartition_f`.
-3. **Bounds over partitions**: `control_struct_modifiers.h` (`bufferTransducerFireCmd_f`),
-   `control_struct_generators.h` (`txPdRangeOverLoop_f`, `txSlotsGapCheck_f`).
-4. **One-shot**: `program_execution_handler.h` `clearUserFlagAfterFire_f` and its call site,
-   then `resumeMsgHandler_f` `already_counted`.
-5. **Stamp**: `stampDprocHeader_f`, its two call sites (`program_execution_handler.h`, `rcv_funcs.h`),
-   the reset in `executeSpecifiedCommand_f`.
-6. **Host mirror**: `constants.py`, `structures.py` (the ctypes union), `wire_check.py`, `commands.py` (docstrings carry the semantics),
-   `models.py` (encoding + refusals), `feedback.py`, `arrayServer.py`.
-7. **Backend checks**: `PhaseLocDataOpMsgs.py`, `InteractiveCmdMsgs.py`, `ArrayAndSocketDefsAndSetupFunctions.py`
-   (partition clear on connect), `BufferCmdStructMsgs.py` (stamp vs ops 6/7).
-8. **Tests**: `tests/client_native/partition_harness.c` (runs the real C walk on macOS through
-   `macos_shim/`), `test_steering_partitions.py`, `test_clear_user_flag_after.py`, `test_dproc_stamp.py`.
-   `tools/diagnostics/steering_partition_check.py` is the cold bench check (array only, supply never connected).
+Per feature: client structs, then client behaviour, then host, then backend.
+
+**A. Steering partitions**
+1. Client structs: `structure_defs.h` (`partitioned_focal_locations_base_idx`).
+2. Client behaviour: `tx_funcs.h` (`steeringRowOffset*_f`, `setSteeringLocPartitionSizes_f`),
+   `enet_message_handler_funcs.h` (`setActiveSteeringPartition_f`), `control_struct_modifiers.h`
+   (`bufferTransducerFireCmd_f`), `control_struct_generators.h` (`txPdRangeOverLoop_f`, `txSlotsGapCheck_f`).
+3. Host: `arrayServer.py`, `models.py` (`_pack_fireAt`, `modifyLoop`), `feedback.py` (`steerToPartition`).
+4. Backend: `PhaseLocDataOpMsgs.py`, `InteractiveCmdMsgs.py`,
+   `ArrayAndSocketDefsAndSetupFunctions.py` (`clearSteeringPartitionsOnConnect`).
+
+**B. One-shot flag clear**
+1. Client structs: `structure_defs.h` (`SYNCCommand_t.clear_user_flag_after`), `defined_vals_and_macros.h`.
+2. Client behaviour: `control_struct_generators.h` (decode), `program_execution_handler.h`
+   (`clearUserFlagAfterFire_f` and its call site), `enet_message_handler_funcs.h` (`already_counted`).
+3. Host: `constants.py`, `commands.py`, `models.py` (encoding, range check).
+4. Backend: passes it through.
+
+**C. Result stamps**
+1. Client structs: `structure_defs.h` (header union, `stamp_flags`, `SYNCCommand_t.stamp_loop*`,
+   `dproc_stamp_count`), `defined_vals_and_macros.h`.
+2. Client behaviour: `control_struct_generators.h` (resolve the loop), `program_execution_handler.h`
+   (`stampDprocHeader_f`, capture at arm, reset in `executeSpecifiedCommand_f`), `rcv_funcs.h`.
+3. Host: `constants.py`, `structures.py` (ctypes union), `wire_check.py`, `commands.py`, `models.py`
+   (feature-bit and `clear_all` refusals).
+4. Backend: `BufferCmdStructMsgs.py` (stamp vs ops 6/7).
+
+Bench check (stays in sukesChip): `tools/diagnostics/steering_partition_check.py`, array only,
+supply never connected.
 
 ## 7. Verified so far, and not
 
-- Native harness passes, covering partition reads with `mem_idx0` 0 and 5, a switch every frame,
-  wrap, withheld iterations, the stamp index and counter reset, and the one-shot clear.
-- Host suite (worktree): 1126 passed, 107 failed: the same 107 as before the change, 103 fake-board
-  tests that need loopback aliases this Mac lacks plus 4 known macOS baseline failures.
-  `test_dproc_stamp.py` (30 tests) covers the 60-byte layout and offsets, the flag, encoding on/off,
-  the ops 6/7 refusal (including after a pause or a finished modify) and the `clear_all` refusal.
-- VPETS_motion_comp suite run against the worktree's sukesChip: 208 passed.
-- Layout checked on both sides: ctypes size 60 with the offsets above, and the same offsets
-  asserted in C in the native harness.
+The new tests and the native harness are in `../sukeschip_checks/` (README there has the
+commands); they are not in sukesChip and not in this repo's `pytest tests` run.
+
+- `sukeschip_checks/partition_harness.c` passes against the worktree's client headers: partition
+  reads with `mem_idx0` 0 and 5, a switch every frame, wrap, withheld iterations, the stamp index
+  and counter reset, the one-shot clear, and the header offsets asserted in C.
+- `sukeschip_checks/` host checks against the worktree: 70 passed. `test_dproc_stamp.py` covers the
+  60-byte layout and offsets, the flag, encoding on/off, the ops 6/7 refusal (including after a
+  pause or a finished modify) and the `clear_all` refusal.
+- sukesChip host suite (worktree, fake-board and GUI tests excluded): 1007 passed, 4 failed, all 4
+  pre-existing (LED-colour enum sync in `test_wire_format.py`, `test_pressure_plugin_deploy.py`).
+  Fake-board tests, including `sukeschip_checks/hil_fakeboard_partition_resume.py`, need loopback
+  aliases this Mac lacks.
+- VPETS_motion_comp suite: passes.
 - **Not tested**: the three client send sites themselves. The harness calls `stampDprocHeader_f`
   directly; the ordering (stamp after the arm-time copy and after ops 6/7, before every send) was
   checked by reading, twice, by two reviewers.
