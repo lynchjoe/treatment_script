@@ -146,11 +146,14 @@ reproducing something from a shell use the one above.
 interpreter above has no `armctl`, so `common/arm_io.py` fails at import there. Its tests:
 
 ```bash
-cd VPETS_motion_comp && VPETS_TEST_CLOCK=1 ~/.venvs/vpets_in_vitro/bin/python -m pytest tests -q
+cd VPETS_motion_comp && ~/.venvs/vpets_in_vitro/bin/python -m pytest tests -q
 ```
 
-The full suite takes about 15 minutes (the `treat.py` tests run their loop in real time); run
-the affected test files while working and the whole suite once before a commit.
+The suite simulates the arm and the treatment loop on a clock, so its wall time is set by
+`VPETS_TEST_CLOCK` (`tests/conftest.py`): unset, the clock runs 3x faster than real time; `=1`
+is real time and takes about 15 minutes. Leave it unset on this Mac. `=1` is only for a slow or
+emulated machine (the amd64 Docker container), where the faster clock makes timing tests flake.
+Run the affected test files while working and the whole suite once before a commit.
 
 Never run a treatment script to "see if it works." `__main__` in these files
 connects to the array, brings up the supply, and fires. Test a function by
