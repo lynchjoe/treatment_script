@@ -47,7 +47,8 @@ Dry run (fake arm, synthetic array, references built from the synthetic phantom)
 Steering readback (STEER_READBACK / --steer-readback, off by default; common/mref.py docstring):
 every fired frame's treatment pulse also records, on one element per board, the steering row and
 location that board fired at; steer_readback_report matches them to the frames and says whether
-all boards fired the same slot and the host's, at the frame's location. Records are placed by
+the majority of the boards fired the host's slot at the frame's location, naming boards that
+reported no location and boards that reported a different one. Records are placed by
 time and the fire pattern only, so an arm that fires nearly every frame (none, gated, or comp
 through a long dwell) leaves the boards ambiguous and the verdicts not judged ("STEER READBACK:"
 line); hw_loop.py's cold run, which fires about half the frames, is the check for that. Off, the program and the
@@ -961,16 +962,21 @@ def readback_match(fr: dict, rb: dict) -> tuple[np.ndarray, dict]:
 
 
 def steer_readback_report(fr: dict, rb: dict, params: dict, info: dict | None = None) -> dict:
-    """What the boards fired at, per fired frame, against the host's log: board_slots_agree (every
-    board with a record fired the same slot), board_slot_eq_selected (and it is the frame's
-    stamped slot), board_loc_eq_loc (every board at the frame's location: the stamp's when
-    stamped, else f mod N), complete (a record from every expected board). Fractions are over
-    fired frames with at least one record; records on withheld frames mean a board fired when the
-    host withheld. Frames are found by readback_match (time and fire pattern, offset and clock
-    rate per board); its per-board alignment is reported. The three verdicts count only rows of
-    boards whose alignment is not ambiguous (None if no board qualifies; n_ambiguous beside them),
-    and "verdict" says in one line whether they were judged. With ``info`` "partial" (page timeout
-    or abort) missing records are not the boards' doing.
+    """What the boards fired at, per fired frame, against the host's log, by majority: a frame's
+    board slot (location) is the one more than half of the judged expected boards report;
+    majority_slot_eq_selected / majority_loc_eq_loc compare it with the stamped slot / the frame's
+    location (the stamp's when stamped, else f mod N). Majority, not unanimity, because boards with
+    dead receivers return no steering location on any pulse (liver array boards 7 and 17,
+    2026-12-05). A frame without a majority (most boards silent or split) fails both and is counted
+    in no_majority_frames. Dissent is kept, per board, over fired frames with a majority:
+    "no_location" (row not a table row) and "wrong_location" (another table row, or a slot that
+    differs or is unresolved); a board in the second is a real fault, and "verdict" names both
+    lists. complete: a record from every expected board. Records on withheld frames mean a board
+    fired when the host withheld. Frames are found by readback_match (time and fire pattern,
+    offset and clock rate per board); its per-board alignment is reported. Only rows of boards
+    whose alignment is not ambiguous count, and the majority is of the expected boards less the
+    ambiguous ones (fractions None if no frame qualifies; n_ambiguous beside them). With ``info``
+    "partial" (page timeout or abort) missing records are not the boards' doing.
 
     :param fr: frames (Controller.table)
     :type fr: dict
@@ -990,17 +996,25 @@ def steer_readback_report(fr: dict, rb: dict, params: dict, info: dict | None = 
     f_r, align = readback_match(fr, rb)
     b_r = np.asarray(rb["board"], np.int64)
     amb = sorted(b for b, a in align.items() if a["ambiguous"])
+    n_vote = int(len(np.setdiff1d(exp, amb)))                                            # boards the majority is of
+    need = n_vote // 2 + 1
     m = f_r >= 0
     judged = m & ~np.isin(b_r, amb)                                                       # rows the verdicts count
-    n_rec = np.bincount(f_r[m], minlength=n_fr)                                           # (n_fr,)
-    agree = np.ones(n_fr, bool)
-    eq_sel = np.ones(n_fr, bool)
-    eq_loc = np.ones(n_fr, bool)
+    maj_slot = np.full(n_fr, -1)                                                          # (n_fr,) -1: no majority
+    maj_loc = np.full(n_fr, -1)                                                           # (n_fr,)
     complete = np.zeros(n_fr, bool)
+    has_wrong = np.zeros(n_fr, bool)
     dup = 0
+    no_loc: dict = {}
+    wrong: dict = {}
     slots_of: dict = {}
     locs_of: dict = {}
     n_judged = np.bincount(f_r[judged], minlength=n_fr)                                   # (n_fr,)
+
+    def majority(v: np.ndarray) -> int:
+        vals, cnt = np.unique(v[v >= 0], return_counts=True)
+        return int(vals[cnt.argmax()]) if cnt.size and cnt.max() >= need else -1
+
     for f in np.unique(f_r[m]):
         rr = np.flatnonzero(f_r == f)
         bb = b_r[rr]
@@ -1009,14 +1023,24 @@ def steer_readback_report(fr: dict, rb: dict, params: dict, info: dict | None = 
         rr = rr[judged[rr]]
         if not rr.size:
             continue
-        sl, bb = slot_r[rr], b_r[rr]
-        slots_of[int(f)] = {int(b): int(x) for b, x in zip(bb, sl)}
-        locs_of[int(f)] = {int(b): int(x) for b, x in zip(bb, loc_r[rr])}
-        agree[f] = sl.min() >= 0 and np.all(sl == sl[0])
-        eq_sel[f] = agree[f] and sl[0] == fr["slot"][f]
-        eq_loc[f] = bool(np.all(loc_r[rr] == fr["loc"][f]))
+        slots_of[int(f)] = {int(b): int(x) for b, x in zip(b_r[rr], slot_r[rr])}         # one vote per board
+        locs_of[int(f)] = {int(b): int(x) for b, x in zip(b_r[rr], loc_r[rr])}
+        maj_slot[f] = majority(np.fromiter(slots_of[int(f)].values(), int))
+        maj_loc[f] = majority(np.fromiter(locs_of[int(f)].values(), int))
+        if not fire[f] or maj_slot[f] < 0 or maj_loc[f] < 0:
+            continue
+        for b, lo in locs_of[int(f)].items():
+            if lo < 0:
+                no_loc[b] = no_loc.get(b, 0) + 1
+            elif lo != maj_loc[f] or slots_of[int(f)][b] != maj_slot[f]:
+                wrong[b] = wrong.get(b, 0) + 1
+                has_wrong[f] = True
     has = fire & (n_judged > 0)
-    bad = np.flatnonzero(has & ~(agree & eq_sel & eq_loc))
+    eq_sel = (maj_slot >= 0) & (maj_slot == np.asarray(fr["slot"]))                       # (n_fr,)
+    eq_loc = (maj_loc >= 0) & (maj_loc == np.asarray(fr["loc"]))                          # (n_fr,)
+    no_maj = has & ((maj_slot < 0) | (maj_loc < 0))
+    ok = has & eq_sel & eq_loc
+    bad = np.flatnonzero(has & (~ok | has_wrong))
     frac = (lambda x: float(x[has].mean()) if has.any() else None)
     info = info or {}
     n_b = len(align)
@@ -1027,6 +1051,10 @@ def steer_readback_report(fr: dict, rb: dict, params: dict, info: dict | None = 
         verdict = f"judged on {n_b - len(amb)} of {n_b} boards; NOT judged on ambiguous boards {amb}"
     else:
         verdict = f"judged on all {n_b} boards" if n_b else "no readback records"
+    if has.any():
+        verdict += (f"; majority correct on {int(ok.sum())}/{int(has.sum())} fired frames "
+                    f"({int(no_maj.sum())} with no majority of {n_vote} boards); "
+                    f"no location from boards {sorted(no_loc)}; wrong location from boards {sorted(wrong)}")
     drift = sorted(b for b, a in align.items() if a["drift"])
     if drift:
         verdict += f"; clock residual over {READBACK_MAX_RESID_FRAC:g} frame on boards {drift}"
@@ -1035,14 +1063,20 @@ def steer_readback_report(fr: dict, rb: dict, params: dict, info: dict | None = 
             "partial": info.get("partial"), "fired_frames": int(fire.sum()),
             "fired_with_records": int(has.sum()),
             "complete_fraction": float(complete[fire].mean()) if fire.any() else None,
-            "board_slots_agree": frac(agree), "board_slot_eq_selected": frac(eq_sel),
-            "board_loc_eq_loc": frac(eq_loc), "drift_boards": drift,
+            "majority_of_boards": n_vote, "majority_correct_frames": int(ok.sum()),
+            "majority_slot_eq_selected": frac(eq_sel), "majority_loc_eq_loc": frac(eq_loc),
+            "no_majority_frames": int(no_maj.sum()),
+            "no_location_boards": sorted(no_loc), "wrong_location_boards": sorted(wrong),
+            "board_dissent": {b: {"no_location": no_loc.get(b, 0), "wrong_location": wrong.get(b, 0)}
+                              for b in sorted(set(no_loc) | set(wrong))},
+            "drift_boards": drift,
             "records_on_withheld": int((m & ~fire[np.clip(f_r, 0, None)]).sum()) if n_fr else 0,
             "records_unmatched": int((~m).sum()), "records_duplicate": int(dup),
             "records_not_table_row": int((loc_r < 0).sum()),
             "residual_max_m": float(res[np.isfinite(res)].max()) if np.isfinite(res).any() else None,
             "ambiguous_boards": amb, "alignment": align,
             "first_disagreeing": [{"frame": int(f), "host_slot": int(fr["slot"][f]), "loc": int(fr["loc"][f]),
+                                   "majority_slot": int(maj_slot[f]), "majority_loc": int(maj_loc[f]),
                                    "board_slots": slots_of.get(int(f), {}), "board_locs": locs_of.get(int(f), {})}
                                   for f in bad[:READBACK_SHOW]]}
 

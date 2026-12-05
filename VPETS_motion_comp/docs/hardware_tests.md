@@ -38,7 +38,7 @@ Supply steps follow treatment_script CLAUDE.md 2.1: Joseph's permission for ever
 |---|---|---|---|---|
 | H1 | Does board op 8 return f[0..K-1] in slot order, computed from the right slot? (DESIGN.md 8, `references.py:39`) | `hw_refs.py --array --k 8` | `finite` and `duplicate` per board; what f[K..9] hold. `recompute` reads "not judged": check pulses return distances only (the board client exits on `raw_wf,ch_vals,board_val`, 2026-12-05), so a wrong distinct slot 1..K-2, or a board summing other channels, is not caught | Pass: nothing. Fail: mref's layout assumption is wrong; stop |
 | H2 | Do the boards clear FIRE after a `clear_user_flag_after` sync? | `hw_oneshot.py --array --out-dir <abs>` | `confirmed` on every board | Required for any cavitating run (treat.py refuses without it) |
-| H3 | Does the loop's plumbing run on every board, and how fast does the Linux host turn a frame around? | `hw_loop.py --calibration cal.json --fake-refs 8 --array --variant partition`, then `--variant offset` (N4) | Board side: stamp present, `stamp_count` = frame + 1 and `stamp_loop_idx` = location on every board, every frame; board readback: every board fired the selected slot's location (`board_slots_agree`, `board_slot_eq_selected`, `board_loc_eq_loc`, the `STEER READBACK:` line); host side (`host_` fields): fired and withheld frames, slot switches. Achieved frame rate against `CAV_FRAME_PRF_HZ` (100 Hz); largest result gap against `MAX_FRAME_GAP_S`; decision latency (`array_io.py:230` assumes ~2 ms, untested) | `CAV_FRAME_PRF_HZ`, `MAX_FRAME_GAP_S`; **partition or offset** (DESIGN.md S5, chosen on the bench) |
+| H3 | Does the loop's plumbing run on every board, and how fast does the Linux host turn a frame around? | `hw_loop.py --calibration cal.json --fake-refs 8 --array --variant partition`, then `--variant offset` (N4) | Board side: stamp present, `stamp_count` = frame + 1 and `stamp_loop_idx` = location on every board, every frame; board readback: the majority of boards fired the selected slot's location (`majority_slot_eq_selected`, `majority_loc_eq_loc`, `no_majority_frames`), with no board on a different location (`wrong_location_boards` empty; `no_location_boards` lists the silent ones), the `STEER READBACK:` line; host side (`host_` fields): fired and withheld frames, slot switches. Achieved frame rate against `CAV_FRAME_PRF_HZ` (100 Hz); largest result gap against `MAX_FRAME_GAP_S`; decision latency (`array_io.py:230` assumes ~2 ms, untested) | `CAV_FRAME_PRF_HZ`, `MAX_FRAME_GAP_S`; **partition or offset** (DESIGN.md S5, chosen on the bench) |
 
 H1-H3 can run while H4 is set up: the GE does not touch the array.
 
@@ -50,12 +50,21 @@ the boards.
   in metres, live offset included.
 - The host aligns each board's records to frames by time and by the fired/withheld pattern, never by
   location or slot, fitting each board's clock offset and drift rate.
+- Each fired frame is judged by majority: the slot and the location reported by more than half of
+  the expected boards (less any with ambiguous alignment). Not unanimity, because boards with dead
+  receivers return no steering location on any pulse (liver array: boards 7 and 17). A frame where
+  most boards are silent or split has no majority and fails.
 - It reports from board data:
-  - `board_slots_agree`: every board fired the same reference slot;
-  - `board_slot_eq_selected`: the host's selected slot;
-  - `board_loc_eq_loc`: the expected location;
+  - `majority_slot_eq_selected`: the majority slot is the host's selected slot;
+  - `majority_loc_eq_loc`: the majority location is the expected location;
+  - `no_majority_frames`: fired frames with no majority slot or location;
+  - per board, frames it differed from the majority (`board_dissent`), split into
+    `no_location` (not a table row: silent) and `wrong_location` (a different table row or slot:
+    a real fault), listed as `no_location_boards` and `wrong_location_boards`;
   - completeness, and records on withheld frames.
-- It prints a `STEER READBACK:` verdict line.
+- It prints a `STEER READBACK:` verdict line, e.g. `judged on all 32 boards; majority correct on
+  2203/2203 fired frames (0 with no majority of 32 boards); no location from boards [7]; wrong
+  location from boards []`.
 - Off, the treat program is byte-identical to the pre-readback build (tested against a recorded call list).
 
 Limits:

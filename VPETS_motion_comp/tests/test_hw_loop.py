@@ -246,14 +246,66 @@ def cold_readback_run(cal_path, tmp_path, variant, faults=None):
     return hw_loop.analyse(path), path, np.unique(channels.board)
 
 
+
+def fabricated_readback(n_boards: int, silent=(), wrong=()) -> tuple[dict, dict, dict]:
+    """Frames, readback rows and params for steer_readback_report, every board aligned exactly;
+    ``silent`` boards report no table row, ``wrong`` boards the other partition's row."""
+    rng = np.random.default_rng(0)
+    N, K, n_fr = 4, 2, 300
+    table = rng.normal(0, 5e-3, (K * N, 3))                                 # (K*N, 3) m
+    t = 0.01 * np.arange(n_fr)                                              # (n_fr,) s
+    fire = rng.random(n_fr) < 0.5
+    slot, loc = rng.integers(0, K, n_fr), np.arange(n_fr) % N
+    fr = {"frame": np.arange(n_fr), "decide_t": t, "fire": fire, "slot": slot, "loc": loc}
+    rb: dict = {"board": [], "steering_idx": [], "steering_m": [], "board_t": []}
+    for f in np.flatnonzero(fire):
+        for b in range(n_boards):
+            idx = -1 if b in silent else ((1 - slot[f]) if b in wrong else slot[f]) * N + loc[f]
+            for key, val in (("board", b), ("steering_idx", idx), ("board_t", t[f] + 3.0 * b),
+                             ("steering_m", np.zeros(3) if idx < 0 else table[idx])):
+                rb[key].append(val)
+    rb = {k: np.asarray(v) for k, v in rb.items()}
+    params = {"variant": "partition", "expected_boards": list(range(n_boards)), "steering": {"n_locs": N},
+              "steer_readback": {"table_m": table.tolist(), "tol_m": treat.STEER_TOL_M}}
+    return fr, rb, params
+
+
+def test_readback_majority_outvotes_a_silent_board():
+    rb = treat.steer_readback_report(*fabricated_readback(5, silent=(3,)))
+    assert rb["ambiguous_boards"] == [] and rb["fired_with_records"] == rb["fired_frames"] > 0
+    assert rb["majority_slot_eq_selected"] == rb["majority_loc_eq_loc"] == 1.0 and rb["no_majority_frames"] == 0
+    assert rb["no_location_boards"] == [3] and rb["wrong_location_boards"] == [] and rb["first_disagreeing"] == []
+    assert rb["board_dissent"] == {3: {"no_location": rb["fired_frames"], "wrong_location": 0}}
+    assert "no location from boards [3]; wrong location from boards []" in rb["verdict"]
+
+
+def test_readback_majority_names_a_board_on_another_row():
+    rb = treat.steer_readback_report(*fabricated_readback(5, wrong=(2,)))
+    assert rb["majority_slot_eq_selected"] == rb["majority_loc_eq_loc"] == 1.0
+    assert rb["wrong_location_boards"] == [2] and rb["no_location_boards"] == []
+    assert rb["board_dissent"][2]["wrong_location"] == rb["fired_frames"]
+    assert "wrong location from boards [2]" in rb["verdict"]
+    f = rb["first_disagreeing"][0]                                          # listed although the majority is right
+    assert f["majority_slot"] == f["host_slot"] != f["board_slots"][2]
+
+
+def test_readback_no_majority_when_most_boards_are_silent():
+    rb = treat.steer_readback_report(*fabricated_readback(5, silent=(0, 1, 2)))
+    assert rb["no_majority_frames"] == rb["fired_frames"] > 0
+    assert rb["majority_slot_eq_selected"] == rb["majority_loc_eq_loc"] == 0.0
+    assert rb["majority_correct_frames"] == 0 and rb["board_dissent"] == {}     # no majority to differ from
+    assert f"majority correct on 0/{rb['fired_frames']}" in rb["verdict"]
+
+
 @pytest.mark.parametrize("variant", ["partition", "offset"])
 def test_readback_agrees_with_the_selected_slot(small_run, cal_path, tmp_path, variant):
     r, path, _ = cold_readback_run(cal_path, tmp_path, variant)
     rb = r["steer_readback"]
     assert r["loop"]["fired"] > 0 and r["loop"]["host_steer_switches"] > 0
     assert rb["fired_with_records"] == rb["fired_frames"] == r["loop"]["fired"]
-    assert rb["complete_fraction"] == rb["board_slots_agree"] == rb["board_slot_eq_selected"] == 1.0
-    assert rb["board_loc_eq_loc"] == 1.0 and rb["records_on_withheld"] == rb["records_unmatched"] == 0
+    assert rb["complete_fraction"] == rb["majority_slot_eq_selected"] == rb["majority_loc_eq_loc"] == 1.0
+    assert rb["no_majority_frames"] == 0 and rb["no_location_boards"] == rb["wrong_location_boards"] == []
+    assert rb["records_on_withheld"] == rb["records_unmatched"] == 0
     assert rb["first_disagreeing"] == [] and rb["residual_max_m"] < treat.STEER_TOL_M
     with runfile.RunFile(path) as rf:
         t = rf.phase("loop").table("steer_readback")
@@ -271,7 +323,8 @@ def test_readback_agrees_with_the_selected_slot(small_run, cal_path, tmp_path, v
 def test_readback_detects_a_board_one_resume_late(small_run, cal_path, tmp_path, variant):
     r, _, boards = cold_readback_run(cal_path, tmp_path, variant, lambda b: {"readback_stale": {int(b[0]): 0}})
     rb = r["steer_readback"]
-    assert rb["board_slots_agree"] < 1.0 and rb["board_slot_eq_selected"] < 1.0
+    assert rb["majority_slot_eq_selected"] == 1.0                           # the other boards outvote it
+    assert rb["wrong_location_boards"] == [int(boards[0])] and rb["no_location_boards"] == []
     f = rb["first_disagreeing"][0]
     assert f["board_slots"][int(boards[0])] != f["host_slot"]
 
@@ -280,7 +333,9 @@ def test_readback_detects_a_board_one_resume_late(small_run, cal_path, tmp_path,
 def test_readback_detects_a_board_one_location_ahead(small_run, cal_path, tmp_path, variant):
     r, path, boards = cold_readback_run(cal_path, tmp_path, variant, lambda b: {"readback_loc_ahead": {int(b[0]): 0}})
     rb = r["steer_readback"]
-    assert rb["board_loc_eq_loc"] < 1.0 and rb["ambiguous_boards"] == []
+    assert rb["majority_loc_eq_loc"] == 1.0 and rb["ambiguous_boards"] == []
+    assert rb["wrong_location_boards"] == [int(boards[0])] and rb["board_dissent"][int(boards[0])]["wrong_location"] > 0
+    assert f"wrong location from boards [{int(boards[0])}]" in rb["verdict"]
     f = rb["first_disagreeing"][0]
     assert f["board_locs"][int(boards[0])] == (f["loc"] + 1) % 6
     assert all(v == f["loc"] for b, v in f["board_locs"].items() if b != int(boards[0]))
@@ -298,7 +353,7 @@ def test_readback_detects_a_board_that_skips_a_fire(small_run, cal_path, tmp_pat
     r, _, boards = cold_readback_run(cal_path, tmp_path, "offset", lambda b: {"readback_skip": {int(b[-1]): 3}})
     rb = r["steer_readback"]
     assert 0 < rb["complete_fraction"] < 1.0                                # the frame lacks that board's record
-    assert rb["board_slot_eq_selected"] == 1.0                              # later records still match their frames
+    assert rb["majority_slot_eq_selected"] == 1.0                           # later records still match their frames
 
 
 def test_readback_switch_defaults(no_run, cal_path, tmp_path):
@@ -321,7 +376,7 @@ def test_treat_readback_reaches_the_summary(small_run, cal_path, tmp_path, capsy
     p_on = treat.main(args + ["--steer-readback", "--out-dir", str(tmp_path / "on")])
     assert "STEER READBACK: judged on all" in capsys.readouterr().out
     s = treat.summarize(p_on)["steer_readback"]
-    assert s["fired_frames"] > 0 and s["board_slot_eq_selected"] == s["board_slots_agree"] == 1.0
+    assert s["fired_frames"] > 0 and s["majority_slot_eq_selected"] == s["majority_loc_eq_loc"] == 1.0
     assert s["complete_fraction"] == 1.0
     p_off = treat.main(args + ["--out-dir", str(tmp_path / "off")])
     assert "steer_readback" not in treat.summarize(p_off)
@@ -454,9 +509,12 @@ def test_readback_tracks_clock_drift_over_a_long_run(ppm):
     f_r, align = treat.readback_match(fr, rb)
     assert np.array_equal(f_r, rb["f"])
     r = treat.steer_readback_report(fr, rb, params)
-    assert r["board_slots_agree"] == r["board_slot_eq_selected"] == r["board_loc_eq_loc"] == 1.0
+    assert r["majority_slot_eq_selected"] == r["majority_loc_eq_loc"] == 1.0 and r["no_majority_frames"] == 0
     assert r["complete_fraction"] == 1.0 and r["records_on_withheld"] == 0 and r["drift_boards"] == []
-    assert r["n_ambiguous"] == 0 and r["verdict"] == "judged on all 2 boards"
+    n = r["fired_frames"]
+    assert r["n_ambiguous"] == 0 and r["verdict"] == (f"judged on all 2 boards; majority correct on {n}/{n} fired frames "
+                                                      "(0 with no majority of 2 boards); no location from boards []; "
+                                                      "wrong location from boards []")
     for b, a in align.items():
         assert a["rate_ppm"] == pytest.approx(ppm * (b + 1), abs=0.5)
 
@@ -464,14 +522,16 @@ def test_readback_tracks_clock_drift_over_a_long_run(ppm):
 @pytest.mark.parametrize("fault", ["ahead", "stale"])
 def test_readback_faults_still_show_under_drift(fault):
     fire = np.random.default_rng(2).random(30000) < 0.6
-    fr, rb, params = rb_rows(fire, 100.0, **{fault: (0,)})
+    fr, rb, params = rb_rows(fire, 66.0, boards=(0, 1, 2), **{fault: (0,)})   # 66-198 ppm: within readback_match's reach
     r = treat.steer_readback_report(fr, rb, params)
     assert r["n_ambiguous"] == 0 and r["records_on_withheld"] == 0
+    assert r["majority_slot_eq_selected"] == r["majority_loc_eq_loc"] == 1.0          # boards 1 and 2 outvote it
+    assert r["wrong_location_boards"] == [0] and r["no_location_boards"] == []
     if fault == "ahead":
-        assert r["board_loc_eq_loc"] < 0.01 and r["board_slots_agree"] == 1.0
+        assert r["board_dissent"][0]["wrong_location"] > 0.99 * r["fired_frames"]
         assert r["first_disagreeing"][0]["board_locs"][0] == (r["first_disagreeing"][0]["loc"] + 1) % RB_N
     else:
-        assert r["board_slots_agree"] < 1.0 and r["board_loc_eq_loc"] == 1.0
+        assert r["first_disagreeing"][0]["board_slots"][0] != r["first_disagreeing"][0]["majority_slot"]
 
 
 @pytest.mark.parametrize("skip_first", [False, True])
@@ -480,7 +540,7 @@ def test_every_frame_fires_is_not_judged(skip_first):
     fr, rb, params = rb_rows(fire, skip={0: {0}} if skip_first else None)
     r = treat.steer_readback_report(fr, rb, params)
     assert r["n_ambiguous"] == 2 and r["ambiguous_boards"] == [0, 1]
-    assert r["board_slots_agree"] is r["board_slot_eq_selected"] is r["board_loc_eq_loc"] is None
+    assert r["majority_slot_eq_selected"] is r["majority_loc_eq_loc"] is None
     assert r["verdict"].startswith("NOT JUDGED") and "hw_loop" in r["verdict"]
     assert r["first_disagreeing"] == []                                    # a missed first fire is not a wrong location
 
@@ -490,7 +550,8 @@ def test_a_board_missing_its_first_fire_in_a_mixed_run_is_placed():
     fr, rb, params = rb_rows(fire, 20.0, skip={0: {int(np.flatnonzero(fire)[0])}})
     assert np.array_equal(treat.readback_match(fr, rb)[0], rb["f"])
     r = treat.steer_readback_report(fr, rb, params)
-    assert r["board_loc_eq_loc"] == 1.0 and r["complete_fraction"] < 1.0
+    assert r["complete_fraction"] < 1.0 and r["wrong_location_boards"] == r["no_location_boards"] == []
+    assert r["no_majority_frames"] == 1 and r["majority_correct_frames"] == r["fired_frames"] - 1   # 1 of 2 boards
 
 
 def test_hw_loop_prints_the_readback_verdict(small_run, cal_path, tmp_path, capsys):

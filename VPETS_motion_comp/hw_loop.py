@@ -44,8 +44,9 @@ common/mref.py), so with the steering readback (--steer-readback, ON by default 
 fake-refs run, off with --no-steer-readback, allowed with the supply) every fired frame's treatment
 pulse also records, on one element per board, the table row and location that board fired at
 (common/mref.py docstring). ``analyse``'s "steer_readback" (treat.steer_readback_report) then says
-from BOARD data whether every board fired the same slot, whether it is the host's, and whether at
-the frame's location, plus how many fired frames have a record from every board; a board that
+from BOARD data whether the slot and location most boards fired (a strict majority) are the
+host's slot and the frame's location, which boards reported no location and which a different
+one, plus how many fired frames have a record from every board; a board that
 fires on a withheld frame shows as a record on a withheld frame, one that skips a FIRE as an
 incomplete frame. The readback adds a 2-sample receive inside the treatment slot, so the frame
 period is unchanged. The client's inter-command budget grows from 58 to 80 us when a command
