@@ -9,6 +9,8 @@ save_data/
 *.npy
 *.npz
 *.csv
+*.pkl
+*.pickle
 
 # Figures and other regenerable output
 *.png
