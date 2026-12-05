@@ -55,6 +55,16 @@ frame object, square pixels sized from the field of view (ge.py:105-112). The sy
 cine loop is stepped by hand, as ge.py:183-189 does (the synthetic stream does not advance on its own). Adding
 ``auth=False`` to GEScanner upstream would let this module switch.
 
+Connection. Authenticated where this machine's HostLoader has TLS (Linux, Windows), unauthenticated
+where it does not (macOS), unless ``--auth`` / ``--no-auth`` says otherwise; ``--auth`` on macOS is
+refused before anything reaches the network. The authenticated connect is GEScanner's
+(ge.py:129-157): an ``AuthProvider`` whose password and PIN are callables, so they are asked for
+only if the host asks -- ``$GE_PASSWORD`` / ``$GE_PIN`` when set, else typed at the terminal (the
+first connection from a machine asks for the PIN shown on the GE screen) -- and a connect timeout
+of CONNECT_TIMEOUT_AUTH_S to leave time for that. Neither value is ever printed or logged. Before
+PyAppAPI loads, prepare_environment selects Qt's xcb platform and, on a shell without one (ssh),
+borrows the desktop's X display: the host library does its scan conversion in OpenGL.
+
 Geometry. The cartesian stream rasterises the movie's bounding box (``Cart2dGeomData``: origin,
 dir1 = lateral, dir2 = depth, metres) onto W x H pixels. With (x, y) continuous image coordinates
 in pixels, pixel edges at integers, x right and y down -- the coordinates pigMotion stores for a
@@ -107,12 +117,14 @@ Run (interactive: the operator sets the angle by hand, Enter records)::
     python ge_capture.py clips  --name dry --synthetic               # no scanner: PyAppAPI synthetic
     python ge_capture.py clock-offset --out DIR                      # capture box clock vs this one
     python ge_capture.py link CLIP.mp4 RUN.h5 --clock-offset START.json [END.json]
+    python ge_capture.py clips  --name site1 --no-auth               # unencrypted (the default on macOS)
 """
 
 from __future__ import annotations
 
 import argparse
 import datetime
+import glob
 import hashlib
 import json
 import os
@@ -123,7 +135,7 @@ import subprocess
 import sys
 import time
 from dataclasses import dataclass, field
-from typing import Callable
+from typing import Callable, Mapping, MutableMapping, Sequence
 
 import numpy as np
 
@@ -133,10 +145,32 @@ if EXP_DIR not in sys.path:
 
 from common import config as C  # noqa: E402
 
+
+def resolve_appapi_dir(environ: Mapping[str, str], candidates: Sequence[str]) -> str:
+    """The PyAppAPI directory: ``$APPAPI_DIR`` if set, else the first candidate that exists,
+    else the first candidate (so an import error still names a path).
+
+    :param environ: environment to read APPAPI_DIR from
+    :type environ: mapping of str to str
+    :param candidates: directories tried in order, already user-expanded
+    :type candidates: sequence of str, at least one
+    :rtype: str
+    """
+    if environ.get("APPAPI_DIR"):
+        return environ["APPAPI_DIR"]
+    return next((d for d in candidates if os.path.isdir(d)), candidates[0])
+
+
 # ---- scanner -----------------------------------------------------------------------
 GE_HOST             = "192.168.1.201:6542"                # host:port, PLACEHOLDER (labModules ultrasound README example)
-APPAPI_DIR          = os.environ.get("APPAPI_DIR", os.path.expanduser("~/research/AppAPI/host/PyAppAPI"))
-CONNECT_TIMEOUT_S   = 30.0                                # s, LoadNetworkStream answer (it cannot be cancelled)
+GE_USER             = os.environ.get("GE_USER", "ADM")    # authenticated-connect user, PLACEHOLDER: labModules ultrasound README example ("ADM"; GEScanner's default is "edison"), confirm at the bench
+APPAPI_CANDIDATES   = (os.path.expanduser("~/research/AppAPI/host/PyAppAPI"),
+                       os.path.expanduser("~/pymodules/AppAPI/host/PyAppAPI"))   # PyAppAPI locations tried when APPAPI_DIR is unset
+APPAPI_DIR          = resolve_appapi_dir(os.environ, APPAPI_CANDIDATES)
+X11_SOCKET          = "/tmp/.X11-unix/X0"                 # desktop X server socket (display :0), borrowed over ssh
+XWAYLAND_AUTH_GLOB  = "/run/user/{uid}/.mutter-Xwaylandauth.*"                   # GNOME Xwayland cookie for that display
+CONNECT_TIMEOUT_S   = 30.0                                # s, unauthenticated LoadNetworkStream answer (it cannot be cancelled)
+CONNECT_TIMEOUT_AUTH_S = 120.0                            # s, authenticated: a first connection waits on the operator typing the PIN (labModules ge.py uses 120)
 SETTLE_S            = 8.0                                 # s, wait for frames to advance after connect (session.wait_until_streaming)
 REACH_TIMEOUT_S     = 4.0                                 # s, TCP probe before the uncancellable connect
 FIRST_FRAME_S       = 5.0                                 # s, first frame after the stream opens
@@ -273,14 +307,106 @@ def geometry_matches(a: dict, b: dict, rtol: float = GEOMETRY_RTOL) -> bool:
 
 
 # ---- sources -----------------------------------------------------------------------
+def prepare_environment(environ: MutableMapping[str, str] | None = None) -> None:
+    """Display settings the GE host library needs, set before PyAppAPI (and Qt) is imported; Linux only.
+
+    On Linux the host library does its scan conversion in OpenGL, so it needs an X display. A shell
+    without one (ssh) borrows the desktop's (:0, with GNOME's Xwayland cookie when XAUTHORITY is
+    unset). Qt's platform defaults to xcb: under its wayland platform labModules' GEScanner got GLX
+    BadAccess (labModules ge.py ``_prepareEnvironment``). ``setdefault``, so an operator can override.
+
+    :param environ: environment to modify (None: ``os.environ``)
+    :type environ: mutable mapping of str to str or None
+    :rtype: None
+    """
+    env = os.environ if environ is None else environ
+    if not sys.platform.startswith("linux"):
+        return
+    if not env.get("DISPLAY") and glob.glob(X11_SOCKET):
+        env["DISPLAY"] = ":0"
+        cookies = sorted(glob.glob(XWAYLAND_AUTH_GLOB.format(uid=os.getuid())))
+        if cookies and not env.get("XAUTHORITY"):
+            env["XAUTHORITY"] = cookies[0]
+    env.setdefault("QT_QPA_PLATFORM", "xcb")
+
+
+def resolve_auth(auth: bool | None, synthetic: bool, tls: bool) -> bool:
+    """Whether a connect authenticates: never for the synthetic movie; ``None`` means where possible.
+
+    :param auth: True / False as asked, None for the default
+    :type auth: bool or None
+    :param synthetic: PyAppAPI's synthetic movie (no connect at all)
+    :type synthetic: bool
+    :param tls: this HostLoader can make a TLS connect (``rt.secure_streaming_supported()``)
+    :type tls: bool
+    :returns: False for synthetic; ``tls`` for None (authenticated on Linux / Windows, not on macOS); else ``auth``
+    :rtype: bool
+    """
+    if synthetic:
+        return False
+    return bool(tls) if auth is None else bool(auth)
+
+
+def auth_prompts(user: str, password: str | None = None, pin: int | str | None = None,
+                 environ: Mapping[str, str] | None = None,
+                 stdin: object = None) -> "tuple[Callable[[], str], Callable[[], int]]":
+    """Password and PIN callables for an ``AuthProvider`` (labModules ge.py ``_connect``): called only if the host asks.
+
+    Each returns the explicit value, else ``$GE_PASSWORD`` / ``$GE_PIN``, else asks at the terminal.
+    With nobody typing (stdin not a tty) the password is "" and the PIN raises (the AuthProvider
+    answers the host E_FAIL), each after a line naming the variable to set. Values are never printed.
+
+    :param user: user name, shown in the password prompt
+    :type user: str
+    :param password: explicit password (None: environment, else prompt)
+    :type password: str or None
+    :param pin: explicit PIN (None: environment, else prompt)
+    :type pin: int, str or None
+    :param environ: environment read for GE_PASSWORD / GE_PIN (None: ``os.environ``)
+    :type environ: mapping of str to str or None
+    :param stdin: stream whose ``isatty()`` decides whether anyone can type (None: ``sys.stdin`` at call time)
+    :type stdin: file-like or None
+    :returns: (password callable, PIN callable)
+    :rtype: tuple of two callables
+    """
+    env = os.environ if environ is None else environ
+    pw = password if password is not None else env.get("GE_PASSWORD")
+    pn = pin if pin is not None else env.get("GE_PIN")
+
+    def interactive() -> bool:
+        s = stdin if stdin is not None else sys.stdin
+        return bool(s) and s.isatty()
+
+    def password_prompt() -> str:
+        if pw is not None:
+            return pw
+        if not interactive():
+            print("the scanner asked for a password and nobody is typing here: set GE_PASSWORD", flush=True)
+            return ""
+        import getpass
+        return getpass.getpass(f"\nThe scanner asks for a password for user {user!r} (empty if none): ")
+
+    def pin_prompt() -> int:
+        if pn is not None:
+            return int(pn)
+        if not interactive():
+            print("the scanner asked for a PIN and nobody is typing here: set GE_PIN", flush=True)
+            raise RuntimeError("PIN asked for with no terminal")
+        return int(input("\nThe scanner asks for a PIN (shown on the GE screen): ").strip())
+
+    return password_prompt, pin_prompt
+
+
 def _import_appapi(appapi_dir: str = APPAPI_DIR):
-    """PyAppAPI's generated api, runtime and session modules, with APPAPI_DIR on sys.path.
+    """PyAppAPI's generated api, runtime and session modules, with APPAPI_DIR on sys.path and the
+    display prepared first (prepare_environment).
 
     :param appapi_dir: the PyAppAPI directory (holds ``appapi/``)
     :type appapi_dir: str
     :returns: (api, rt, sess)
     :rtype: tuple of modules
     """
+    prepare_environment()
     if os.path.isdir(appapi_dir) and appapi_dir not in sys.path:
         sys.path.insert(0, appapi_dir)
     try:
@@ -330,35 +456,36 @@ def reachable(host_port: str, timeout_s: float = REACH_TIMEOUT_S) -> None:
 class GEStream:
     """Live B-mode from the GE (or PyAppAPI's synthetic movie), cartesian or rendered, polled for new frames.
 
-    ``auth=False`` (default) connects unencrypted: every HostLoader has that loader, and it is the
-    only route from macOS. ``auth=True`` builds an AuthProvider from user / password / PIN
-    (``$GE_PASSWORD``, ``$GE_PIN``); it needs a HostLoader with TLS (Linux, Windows; PyAppAPI
-    FINDINGS 2) and on one without (macOS) is refused with a GEConnectError that says so, before
-    anything reaches the host.
+    ``auth=None`` (default) authenticates where this HostLoader has TLS (Linux, Windows) and
+    connects unencrypted where it does not (macOS, PyAppAPI FINDINGS 2). ``auth=False`` is always
+    unencrypted: every HostLoader has that loader, and it is the only route from macOS. ``auth=True``
+    builds an AuthProvider from user and the auth_prompts callables; without TLS it is refused with
+    a GEConnectError that says so, before anything reaches the host. ``self.auth`` is the resolved
+    choice (resolve_auth); the synthetic movie never authenticates.
     """
 
-    def __init__(self, host: str = GE_HOST, auth: bool = False, synthetic: bool = False, user: str = "",
-                 password: str | None = None, pin: int | None = None, max_pixels: int = MAX_PIXELS,
-                 connect_timeout_s: float = CONNECT_TIMEOUT_S, appapi_dir: str = APPAPI_DIR,
-                 processing: str = "cartesian") -> None:
+    def __init__(self, host: str = GE_HOST, auth: bool | None = None, synthetic: bool = False,
+                 user: str = GE_USER, password: str | None = None, pin: int | None = None,
+                 max_pixels: int = MAX_PIXELS, connect_timeout_s: float | None = None,
+                 appapi_dir: str = APPAPI_DIR, processing: str = "cartesian") -> None:
         """Connect and open the stream; raises GEConnectError with what to check on failure.
 
         :param host: "address:port" of the scanner's streaming port
         :type host: str
-        :param auth: authenticated (TLS) connect; Linux / Windows only (no TLS loader on macOS)
-        :type auth: bool
+        :param auth: authenticated (TLS) connect; True needs a TLS loader (Linux / Windows, not macOS)
+        :type auth: bool or None (None: authenticated exactly when this HostLoader has TLS)
         :param synthetic: PyAppAPI's generated movie instead of a scanner
         :type synthetic: bool
         :param user: user name for auth
         :type user: str
-        :param password: password for auth (None: $GE_PASSWORD, else empty)
+        :param password: password for auth (None: $GE_PASSWORD, else prompted if the host asks)
         :type password: str or None
-        :param pin: PIN for auth (None: $GE_PIN, else 0)
+        :param pin: PIN for auth (None: $GE_PIN, else prompted if the host asks)
         :type pin: int or None
         :param max_pixels: longest image side
         :type max_pixels: int, px
         :param connect_timeout_s: how long to wait for the connect to answer
-        :type connect_timeout_s: float, s
+        :type connect_timeout_s: float, s, or None (CONNECT_TIMEOUT_AUTH_S authenticated, else CONNECT_TIMEOUT_S)
         :param appapi_dir: the PyAppAPI directory
         :type appapi_dir: str
         :param processing: stream level, one of PROCESSING_LEVELS (module docstring, "Processing")
@@ -367,7 +494,7 @@ class GEStream:
         """
         if processing not in PROCESSING_LEVELS:
             raise ValueError(f"processing {processing!r} not in {PROCESSING_LEVELS}")
-        self.host, self.auth, self.synthetic, self.processing = host, bool(auth), bool(synthetic), processing
+        self.host, self.synthetic, self.processing = host, bool(synthetic), processing
         self.api, self.rt, self.sess = _import_appapi(appapi_dir)
         self.appapi_dir = appapi_dir
         self._last_index = None
@@ -375,7 +502,11 @@ class GEStream:
         self._synth_next_s = None
         self.connect_s = float("nan")
         self.rt.load()
-        if self.auth and not self.synthetic and not self.rt.secure_streaming_supported():
+        tls = bool(self.rt.secure_streaming_supported())
+        self.auth = resolve_auth(auth, self.synthetic, tls)
+        if connect_timeout_s is None:
+            connect_timeout_s = CONNECT_TIMEOUT_AUTH_S if self.auth else CONNECT_TIMEOUT_S
+        if self.auth and not tls:
             raise GEConnectError(
                 "authenticated connect is impossible from this machine: its AppAPI HostLoader has no TLS "
                 "network loader (PyAppAPI SecureStreamingUnsupported, FINDINGS 2; every macOS build). Use "
@@ -397,20 +528,21 @@ class GEStream:
         :rtype: None
         """
         reachable(self.host)
+        provider = None
+        if self.auth:
+            provider = self.sess.AuthProvider(user, *auth_prompts(user, password, pin))
         t0 = time.perf_counter()
         try:
-            if self.auth:
-                pw = password if password is not None else os.environ.get("GE_PASSWORD", "")
-                pn = int(pin if pin is not None else os.environ.get("GE_PIN", 0))
-                self.session.connect(self.host, user, pw, pn, settle=SETTLE_S, timeout=timeout_s)
-            else:
-                self.session.connect(self.host, auth=False, settle=SETTLE_S, timeout=timeout_s)
+            self.session.connect(self.host, auth=provider if self.auth else False, settle=SETTLE_S,
+                                 timeout=timeout_s)
         except TimeoutError as exc:
-            raise GEConnectError(
-                f"{exc}. With auth=False a scanner that requires login may simply never answer: check its "
-                "remote-streaming setting allows unencrypted clients") from None
+            hint = ("authenticated: was the PIN typed in time, and are user / password right?" if self.auth else
+                    "With auth=False a scanner that requires login may simply never answer: check its "
+                    "remote-streaming setting allows unencrypted clients")
+            raise GEConnectError(f"{exc}. {hint}") from None
         except self.rt.AppApiError as exc:
-            raise GEConnectError(f"the GE refused the stream (auth={self.auth}): {exc}") from None
+            asked = f" (host asked for: {', '.join(provider.calls) or 'nothing'})" if provider is not None else ""
+            raise GEConnectError(f"the GE refused the stream (auth={self.auth}): {exc}{asked}") from None
         self.connect_s = time.perf_counter() - t0
 
     def _open_stream(self, max_pixels: int) -> None:
@@ -1548,8 +1680,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--tags", nargs="+", default=None, help="one take per tag per angle (default: the name)")
     ap.add_argument("--seconds", type=float, default=None, help=f"take length (default {CLIP_S} / {STILL_S} s)")
     ap.add_argument("--host", default=GE_HOST, help="scanner host:port")
-    ap.add_argument("--auth", action="store_true", help="authenticated (TLS) connect; Linux/Windows only")
-    ap.add_argument("--user", default="", help="user for --auth (password/PIN from $GE_PASSWORD / $GE_PIN)")
+    ap.add_argument("--auth", action=argparse.BooleanOptionalAction, default=None,
+                    help="authenticated (TLS) connect, or not; default: authenticated where this machine has TLS "
+                         "(Linux/Windows), unencrypted where not (macOS)")
+    ap.add_argument("--user", default=GE_USER, help="user for the authenticated connect (default %(default)r: $GE_USER when "
+                    "set); password / PIN from $GE_PASSWORD / $GE_PIN, else asked at the terminal")
     ap.add_argument("--synthetic", action="store_true", help="PyAppAPI synthetic movie, no scanner")
     ap.add_argument("--max-pixels", type=int, default=MAX_PIXELS, help="longest image side, px")
     ap.add_argument("--processing", choices=PROCESSING_LEVELS, default="cartesian",
@@ -1569,7 +1704,7 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     with src:
         g = src.geometry()
-        print(f"GE {'synthetic' if a.synthetic else a.host} ({a.processing}): "
+        print(f"GE {'synthetic' if a.synthetic else a.host} ({a.processing}, auth={src.auth}): "
               f"{g['image_size_px'][0]}x{g['image_size_px'][1]} px, "
               f"{g['mm_per_px_mean']:.4f} mm/px (anisotropy {g['pixel_anisotropy']:.2%})")
         capture_session(src, out_dir, kind, a.tags or [a.name], duration_s, save_raw=not a.no_npz)

@@ -6,7 +6,9 @@ Steps, each printed PASS / FAIL / WARN / SKIP, stopping at the first FAIL that l
                  authenticated (TLS) connect (True on Linux and Windows, False on every macOS build:
                  PyAppAPI FINDINGS 2, DESIGN.md 8); ffmpeg and pigMotion's python (cv2) are present.
 2. reach         TCP connect to host:port (fails in seconds, unlike the SDK's connect).
-3. connect       ``auth=False`` first (``--auth`` for TLS); time to connect and first frame.
+3. connect       authenticated where this HostLoader has TLS (Linux, Windows), unencrypted where not
+                 (macOS); ``--auth`` / ``--no-auth`` overrides (ge_capture module docstring,
+                 "Connection"). Time to connect and to the first frame.
 4. frame rate    FPS_CHECK_S of polling: scanner frame interval, host receipt jitter, dropped frames
                  (scanner index gaps), host - scanner clock spread.
 5. geometry      bounding box, mm per pixel, pixel squareness, probe metadata, the operator's flip.
@@ -40,7 +42,8 @@ aligned to the arm log by time.
 
 Run::
 
-    python hw_ge.py --host 192.168.1.201:6542          # the scanner, unencrypted
+    python hw_ge.py --host 192.168.1.201:6542          # the scanner (authenticated on Linux, unencrypted on macOS)
+    python hw_ge.py --host 192.168.1.201:6542 --no-auth   # the scanner, unencrypted
     python hw_ge.py --host 192.168.1.201:6542 --processing rendered   # after a blank cartesian clip
     python hw_ge.py --synthetic                        # rehearsal on PyAppAPI's synthetic movie
 """
@@ -124,8 +127,8 @@ def content(frames: np.ndarray, processing: str = "cartesian") -> tuple[str, str
     return ("WARN" if st["constant_fraction"] > 0 else "PASS"), detail
 
 
-def run(host: str, synthetic: bool, auth: bool, out_dir: str, user: str = "", clip_s: float = CLIP_S,
-        processing: str = "cartesian") -> Checks:
+def run(host: str, synthetic: bool, auth: bool | None, out_dir: str, user: str = G.GE_USER,
+        clip_s: float = CLIP_S, processing: str = "cartesian") -> Checks:
     """Every step in order (module docstring).
 
     :param host: scanner host:port
@@ -133,7 +136,7 @@ def run(host: str, synthetic: bool, auth: bool, out_dir: str, user: str = "", cl
     :param synthetic: PyAppAPI synthetic movie instead of the scanner
     :type synthetic: bool
     :param auth: authenticated connect
-    :type auth: bool
+    :type auth: bool or None (None: authenticated exactly when this HostLoader has TLS, ge_capture.resolve_auth)
     :param out_dir: where the test clip is written
     :type out_dir: str
     :param user: user for auth
@@ -149,7 +152,7 @@ def run(host: str, synthetic: bool, auth: bool, out_dir: str, user: str = "", cl
     try:
         tls = G.secure_streaming_supported()
         ck.add("environment", "PASS", f"PyAppAPI from {G.APPAPI_DIR}; TLS connect possible: {tls}")
-        if auth and not tls:
+        if auth is True and not tls:
             ck.add("environment", "FAIL", "--auth asked for, but this HostLoader has no TLS loader (macOS, "
                                           "PyAppAPI FINDINGS 2): rerun without --auth, or capture from Linux/Windows")
             return ck
@@ -174,11 +177,11 @@ def run(host: str, synthetic: bool, auth: bool, out_dir: str, user: str = "", cl
     try:
         src = G.GEStream(host, auth=auth, synthetic=synthetic, user=user, processing=processing)
     except Exception as exc:                                                       # noqa: BLE001
-        ck.add("connect", "FAIL", f"auth={auth}: {exc}")
+        ck.add("connect", "FAIL", f"auth={G.resolve_auth(auth, synthetic, tls)}: {exc}")
         return ck
     with src:
         cs = "n/a" if synthetic else f"{src.connect_s:.1f} s"
-        ck.add("connect", "PASS", f"auth={auth}, connect {cs}, first frame after "
+        ck.add("connect", "PASS", f"auth={src.auth}, connect {cs}, first frame after "
                                   f"{time.perf_counter() - t0:.1f} s total; {processing} level, movie "
                                   f"{src.describe()['movie_kind_name']}")
         clip = G.record(src, FPS_CHECK_S)
@@ -250,8 +253,11 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--host", default=G.GE_HOST, help="scanner host:port")
     ap.add_argument("--synthetic", action="store_true", help="PyAppAPI synthetic movie, no scanner")
-    ap.add_argument("--auth", action="store_true", help="authenticated (TLS) connect; Linux/Windows only")
-    ap.add_argument("--user", default="", help="user for --auth")
+    ap.add_argument("--auth", action=argparse.BooleanOptionalAction, default=None,
+                    help="authenticated (TLS) connect, or not; default: authenticated where this machine has TLS "
+                         "(Linux/Windows), unencrypted where not (macOS)")
+    ap.add_argument("--user", default=G.GE_USER, help="user for the authenticated connect (default %(default)r: "
+                    "$GE_USER when set); password / PIN from $GE_PASSWORD / $GE_PIN, else asked at the terminal")
     ap.add_argument("--seconds", type=float, default=CLIP_S, help="test clip length")
     ap.add_argument("--processing", choices=G.PROCESSING_LEVELS, default="cartesian",
                     help="stream level (rendered: Linux cartesian is blank on live data, PyAppAPI FINDINGS 1)")
@@ -259,7 +265,7 @@ def main(argv: list[str] | None = None) -> int:
     a = ap.parse_args(argv)
     now = datetime.datetime.now()
     out = a.out_dir or os.path.join(CHECKOUT_DIR, now.strftime("%d%b%y"), "hw_ge_" + now.strftime("%H%M%S"))
-    print(f"hw_ge: {'synthetic' if a.synthetic else a.host}, auth={a.auth}, {a.processing} level, clip to {out}")
+    print(f"hw_ge: {'synthetic' if a.synthetic else a.host}, auth={'default' if a.auth is None else a.auth}, {a.processing} level, clip to {out}")
     ck = run(a.host, a.synthetic, a.auth, out, a.user, a.seconds, a.processing)
     print("hw_ge:", "FAIL" if ck.failed else "PASS")
     return 1 if ck.failed else 0
