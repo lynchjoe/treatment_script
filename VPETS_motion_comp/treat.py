@@ -123,6 +123,8 @@ CAPTURE_BREATHS     = 6                                               # breaths 
                                                                       #   2026-12-06); every 4-breath window of that site's S3 run passes
 CAPTURE_PRF_HZ      = 100.0                                           # Hz, capture pulse rate, PLACEHOLDER
 CAPTURE_VAR_SEED    = 11                                              # per-breath draws of the capture path
+SUB_LIMITS          = ("separation", "threshold")                     # make_match: limit = min(threshold, (SUB_MAX_SEP_FRAC x separation)^2),
+SUB_LIMIT           = "separation"                                    #   or the slot's threshold alone (--sub-limit)
 SUB_MAX_SEP_FRAC    = 0.25                                            # substitute within this fraction of the L2 distance from wf[k] to the
                                                                       #   nearest other reference (make_match), PLACEHOLDER
 
@@ -286,7 +288,7 @@ def fake_references(model, channels: array_io.ChannelMap, K: int, event: array_i
 
 
 # ---- the capture's chooser ------------------------------------------------------------------------
-def make_match(refs: dict, sub_max_sep_frac: float = SUB_MAX_SEP_FRAC):
+def make_match(refs: dict, sub_max_sep_frac: float = SUB_MAX_SEP_FRAC, limit_rule: str | None = None):
     """The capture's chooser (mref.CaptureProgram.match): slot k = the captured pulse nearest to I3
     wf[k]. Refuses (ReferenceMatchError, before any load) if two slots would get the same pulse,
     or if a substitute is not within limit[k] of its reference.
@@ -316,6 +318,11 @@ def make_match(refs: dict, sub_max_sep_frac: float = SUB_MAX_SEP_FRAC):
             if j != k:
                 sep[k] = min(sep[k], float(V.sq_distance(wf[j][None], wf[k])[0]))
     limit = np.minimum(thr, sub_max_sep_frac ** 2 * sep)                                  # (K,) counts^2
+    if (limit_rule or SUB_LIMIT) == "threshold":
+        # the slot's own threshold alone: with home-floor thresholds (references.py k_thr_motion, < 1 x reference
+        # energy) a substitute under it is a match by the run's own rule; the separation limit (~0.07 x energy)
+        # refused 6-breath captures whose best pulses sat at 0.08-0.18 x energy (site5, 2026-12-06)
+        limit = thr.copy()
 
     def match(wfs: np.ndarray, board_t: np.ndarray, p_m: np.ndarray | None, R: np.ndarray | None) -> dict:
         if wfs.shape[1:] != wf.shape[1:]:
@@ -1438,6 +1445,8 @@ def main(argv: list[str] | None = None) -> str | None:
                     help="continue a stopped run: seed the per-location counts from its fire log (resume_counts)")
     ap.add_argument("--match-dose-of", default=None, metavar="RUN",
                     help="deliver, per location, the fires another treat run delivered (match_dose_counts); not with --resume-from")
+    ap.add_argument("--sub-limit", choices=SUB_LIMITS, default=SUB_LIMIT,
+                    help="capture matching: how close a fresh pulse must be to its stored reference (make_match)")
     ap.add_argument("--rule", choices=DECISION_RULES, default=DECISION_RULE,
                     help="decision rule (DECISION_RULES); 'nearest' with --arm comp fires every frame at the nearest reference")
     ap.add_argument("--no-refs", action="store_true",
@@ -1450,6 +1459,8 @@ def main(argv: list[str] | None = None) -> str | None:
     ap.add_argument("--steer-readback", action=argparse.BooleanOptionalAction, default=STEER_READBACK,
                     help="record the steering each board fired at, per fired frame (STEER_READBACK)")
     args = ap.parse_args(argv)
+    global SUB_LIMIT
+    SUB_LIMIT = args.sub_limit
     if args.no_refs and args.arm != "none":
         ap.error("--no-refs is for --arm none (the distances decide nothing there)")
     if args.no_refs and (args.refs is not None or args.fake_refs is not None):
@@ -1551,7 +1562,7 @@ def main(argv: list[str] | None = None) -> str | None:
                                         rule=args.rule, initial_counts=seed, boards_confirmed=probe["confirmed"],
                                         readback_elements=readback_elements(channels) if args.steer_readback else (),
                                         ps_voltage=devices.ps_voltage)
-    params.update(site=args.site, param_set=args.params, one_shot_probe=probe)
+    params.update(site=args.site, param_set=args.params, one_shot_probe=probe, sub_limit=args.sub_limit)
     if args.no_refs:
         import dataclasses
         phases[0] = dataclasses.replace(phases[0], program=mref.CaptureProgram(refs["K"], hw_loop.cold_match(refs["K"], ctrl)))
