@@ -94,7 +94,8 @@ from common.geometry import R_to_rotvec
 
 EXPERIMENT          = "treat"
 ARMS                = ("none", "gated", "comp")
-DECISION_RULES      = ("table", "argmin", "ratio")
+DECISION_RULES      = ("table", "argmin", "ratio", "nearest")                 # "nearest": always fire, at the reference nearest in
+                                                                      #   distance over reference energy; no threshold is used
 DECISION_RULE       = "ratio"                                         # the reference with the smallest distance / threshold, if under 1
                                                                       #   (thresholds proportional to reference energy: nearest in
                                                                       #   normalised distance); "argmin": the nearest in raw distance if
@@ -403,6 +404,7 @@ class Controller:
             raise ValueError(f"rule {rule!r} not in {DECISION_RULES}")
         self.arm, self.lay, self.rule = arm, lay, rule
         self.thr = np.asarray(threshold, float)                                           # (K,)
+        self.norm = np.ones_like(self.thr)                                                # (K,) reference energies, rule "nearest" (build_phases)
         self.K, self.n_locs, self.ppl = len(self.thr), int(lay.n_locs), int(pulses_per_loc)
         if self.K != lay.K:
             raise ValueError(f"{self.K} thresholds for a layout of {lay.K} references")
@@ -460,7 +462,9 @@ class Controller:
         else:
             nearest = int(np.argmin(d))
             under = d < self.thr
-            if self.rule == "ratio":
+            if self.rule == "nearest" and self.arm == "comp":
+                selected = int(np.argmin(d / self.norm))
+            elif self.rule in ("ratio", "nearest"):
                 best = int(np.argmin(d / self.thr))
                 selected = best if under[best] else -1
             elif self.rule == "argmin" or self.arm == "gated":
@@ -814,6 +818,7 @@ def build_phases(refs: dict, arm: str, variant: str, ps: dict, expected_boards: 
     stamp = mref.stamp_supported() if stamp is None else bool(stamp)
     ctrl = Controller(arm, lay, refs["threshold"], ps["pulses_per_loc"], expected_boards, rule,
                       initial_counts=initial_counts, stamp=stamp)
+    ctrl.norm = np.maximum(np.sum(np.asarray(refs["wf"], np.float64) ** 2, axis=(1, 2)), 1.0)   # (K,) counts^2
     if ctrl.counts.min() >= ctrl.ppl:
         raise ValueError("every location already has its dose (initial counts)")
     left = float((ctrl.ppl - ctrl.counts).clip(0).sum()) / (lay.n_locs * ctrl.ppl)
@@ -1433,6 +1438,8 @@ def main(argv: list[str] | None = None) -> str | None:
                     help="continue a stopped run: seed the per-location counts from its fire log (resume_counts)")
     ap.add_argument("--match-dose-of", default=None, metavar="RUN",
                     help="deliver, per location, the fires another treat run delivered (match_dose_counts); not with --resume-from")
+    ap.add_argument("--rule", choices=DECISION_RULES, default=DECISION_RULE,
+                    help="decision rule (DECISION_RULES); 'nearest' with --arm comp fires every frame at the nearest reference")
     ap.add_argument("--no-refs", action="store_true",
                     help="arm 'none' only: no I3 file and no reference run; the capture loads NO_REFS_K captured "
                          "pulses unchecked (hw_loop.cold_match), the distances are logged and decide nothing")
@@ -1541,7 +1548,7 @@ def main(argv: list[str] | None = None) -> str | None:
         print(f"matching the dose of {args.match_dose_of}: {dose_match['fires']} fires to deliver "
               f"({int(seed.sum())} seeded as already given)", flush=True)
     phases, params, ctrl = build_phases(refs, args.arm, args.variant, ps, np.unique(channels.board), args.breaths,
-                                        initial_counts=seed, boards_confirmed=probe["confirmed"],
+                                        rule=args.rule, initial_counts=seed, boards_confirmed=probe["confirmed"],
                                         readback_elements=readback_elements(channels) if args.steer_readback else (),
                                         ps_voltage=devices.ps_voltage)
     params.update(site=args.site, param_set=args.params, one_shot_probe=probe)
