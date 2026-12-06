@@ -1213,6 +1213,37 @@ def fault_margin(fr: dict, n_locs: int, one_shot: bool) -> np.ndarray:
     return extra
 
 
+def match_dose_counts(path: str, n_locs: int, pulses_per_loc: int) -> tuple[np.ndarray, dict]:
+    """Seed counts that make this run deliver, location by location, the fires another run delivered
+    (``--match-dose-of``): seed = pulses_per_loc - that run's fires at the location. Two arms then
+    get the same dose map and the same total, so their treatment times compare like for like. Reads
+    the other file only (h5py mode "r").
+
+    :param path: the treat run file whose delivered dose is matched
+    :type path: str
+    :param n_locs: this run's locations per partition, N
+    :type n_locs: int
+    :param pulses_per_loc: this run's dose per location
+    :type pulses_per_loc: int
+    :returns: (seed counts (N,), record for params["dose_match"])
+    :rtype: tuple
+    :raises ValueError: no treat phase, another number of locations, or a location over the dose
+    """
+    with runfile.RunFile(path) as rf:
+        if "treat" not in rf.phase_names:
+            raise ValueError(f"--match-dose-of: {path} has no treat phase")
+        fr = rf.phase("treat").frames
+        prev = json.loads(rf.attrs["params"])[EXPERIMENT]
+    fire, loc = np.asarray(fr["fire"]).astype(bool), np.asarray(fr["loc"]).astype(np.int64)
+    given = np.bincount(loc[fire], minlength=n_locs)                                      # (N,) fires per location there
+    if len(given) != n_locs or given.max() > pulses_per_loc:
+        raise ValueError(f"--match-dose-of: {path} has {len(given)} locations, up to {int(given.max())} fires each; "
+                         f"this run has {n_locs} and a dose of {pulses_per_loc}")
+    rec = {"path": os.path.abspath(path), "site": prev.get("site"), "arm": prev.get("arm"),
+           "fires": int(given.sum()), "fires_per_loc": given.tolist()}
+    return (pulses_per_loc - given).astype(np.int64), rec
+
+
 def resume_counts(path: str, refs: dict, lay: steering.Layout, run: dict) -> tuple[np.ndarray, dict]:
     """Per-location fires already given by a stopped run (``--resume-from``), so the new run gives
     only the rest. Reads the old file only (h5py mode "r"). Counts = the old run's own seed (if it
@@ -1377,6 +1408,8 @@ def main(argv: list[str] | None = None) -> str | None:
                     help="hw_oneshot.py record to use (default: newest in SAVE_DIR/checkout/<day> or SAVE_DIR/<day>)")
     ap.add_argument("--resume-from", default=None, metavar="RUN",
                     help="continue a stopped run: seed the per-location counts from its fire log (resume_counts)")
+    ap.add_argument("--match-dose-of", default=None, metavar="RUN",
+                    help="deliver, per location, the fires another treat run delivered (match_dose_counts); not with --resume-from")
     ap.add_argument("--steer-readback", action=argparse.BooleanOptionalAction, default=STEER_READBACK,
                     help="record the steering each board fired at, per fired frame (STEER_READBACK)")
     args = ap.parse_args(argv)
@@ -1449,6 +1482,14 @@ def main(argv: list[str] | None = None) -> str | None:
                                                                    "variant": args.variant, "param_set": args.params})
         print(f"resuming {args.resume_from}: {int(seed.sum())} fires already given "
               f"({resume['prev_suspect_fires']} on suspect frames)", flush=True)
+    dose_match = None
+    if args.match_dose_of:
+        if args.resume_from:
+            ap.error("--match-dose-of and --resume-from both seed the counts: give one")
+        lay = steering.layout(args.variant, refs["target_A_m"], refs["target_A_m"][0])
+        seed, dose_match = match_dose_counts(args.match_dose_of, lay.n_locs, int(ps["pulses_per_loc"]))
+        print(f"matching the dose of {args.match_dose_of}: {dose_match['fires']} fires to deliver "
+              f"({int(seed.sum())} seeded as already given)", flush=True)
     phases, params, ctrl = build_phases(refs, args.arm, args.variant, ps, np.unique(channels.board), args.breaths,
                                         initial_counts=seed, boards_confirmed=probe["confirmed"],
                                         readback_elements=readback_elements(channels) if args.steer_readback else (),
@@ -1456,6 +1497,8 @@ def main(argv: list[str] | None = None) -> str | None:
     params.update(site=args.site, param_set=args.params, one_shot_probe=probe)
     if resume is not None:
         params["resume"] = resume
+    if dose_match is not None:
+        params["dose_match"] = dose_match
     tag = f"{args.site}_{args.arm}_{args.variant}_{args.params}"
     if args.out:
         out = args.out
