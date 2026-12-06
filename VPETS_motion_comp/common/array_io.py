@@ -1058,7 +1058,9 @@ class TransducerSource:
         :param kind: "raw", "live_ref", "live_test", or the multi-reference kinds
             "mref_ref" (capture + load), "mref_check", "comp" (common/mref.py)
         :type kind: str
-        :param program: kind "comp": mref.TreatProgram (its upload runs here, before the build)
+        :param program: kind "comp": mref.TreatProgram (its upload runs here, before the build), or a
+            program with its own ``build(t, name, n_iter, high_ct_allowed)`` used instead of
+            mref.build_treat_program (hw_partition_fire.PartitionFireProgram)
         :type program: mref.TreatProgram or None
         """
         _check_kind(kind, events)
@@ -1072,7 +1074,11 @@ class TransducerSource:
                 program.validate(int(self.t.nEls), _HIGH_CT_ALLOWED)
                 if program.upload is not None:
                     program.upload(self.t)
-                mref.build_treat_program(self.t, name, program, n_iter, _HIGH_CT_ALLOWED)
+                build = getattr(program, "build", None)
+                if build is not None:
+                    build(self.t, name, n_iter, _HIGH_CT_ALLOWED)
+                else:
+                    mref.build_treat_program(self.t, name, program, n_iter, _HIGH_CT_ALLOWED)
             self._events[name] = (list(events), prf_hz, n_iter, kind, program)
             return
         if kind == "raw" and len({e.n_samples for e in events}) > 1:
