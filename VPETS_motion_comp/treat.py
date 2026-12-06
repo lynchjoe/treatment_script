@@ -1493,6 +1493,8 @@ def main(argv: list[str] | None = None) -> str | None:
     if args.no_refs:
         import hw_loop                                                                    # here: hw_loop imports this module
         refs = hw_loop.cold_references(NO_REFS_K, channels)
+        refs["target_A_m"] = np.zeros_like(refs["target_A_m"])                           # every slot's cube at home: arm "none" fires slot 0 only,
+                                                                                          #   and the charge-time check covers the whole table
     if args.fake_refs is not None:
         from common.synthetic import SyntheticModel
         if devices.synthetic_model is None:
