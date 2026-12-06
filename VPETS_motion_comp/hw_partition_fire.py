@@ -147,9 +147,8 @@ CAPTURE_PRF_HZ      = 50.0                                # Hz, capture pulse ra
 MAX_FRAME_GAP_S     = treat.MAX_FRAME_GAP_S               # s, longer between results: logged as a fault, never stops
 
 # ---- charge-time check and supply
-CT_QUERY_SEARCH     = "all"                               # preflightChargeTime: every location of every partition
-SYN_CT_CHECK_S      = 1.3e-6                              # s, synthetic only: stands in for the largest queried ct
-                                                          #   (1.18-1.47 us measured at 65 V, 2026-12-06)
+CT_QUERY_SEARCH     = mref.CT_QUERY_SEARCH                # preflightChargeTime: every location of every partition
+SYN_CT_CHECK_S      = mref.SYN_CT_CHECK_S                 # s, synthetic only: stands in for the largest queried ct
 COLD_SUPPLY_WORD    = "COLD"                              # typed before the cold rehearsal's supply calls
 
 FRAME_KEYS = ("host_t", "decide_t", "pls_n", "frame", "run", "partition", "loc0", "dist", "valid",
@@ -238,13 +237,11 @@ def partition_layout(K: int | None = None, cube_m: np.ndarray | None = None) -> 
     return steering.layout("partition", targets_m, targets_m[0], cube_m)
 
 
-# ---- charge-time check ------------------------------------------------------------------------------
+# ---- charge-time check (shared with treat.py: common/mref.py) ---------------------------------------
 def check_treat_ct(t, locs_m: np.ndarray, n_locs: int, pressure_mpa: float, ps_voltage: float,
                    elements: tuple = TREAT_ELEMENTS) -> dict:
-    """The charge times the boards' pressure model gives ``pressure_mpa`` at ``ps_voltage``, queried
-    on the host at every location (Transducer.preflightChargeTime, board 0, no supply needed). A
-    CHECK only: the pulses fire with ``pressure=`` and the boards pick their own ct per location
-    (module docstring). The house limits are applied to ct_max_s by PartitionFireProgram.validate.
+    """mref.check_pressure_ct over the partition table, grouped per partition (module docstring).
+    The house limits are applied to ct_max_s by PartitionFireProgram.validate.
 
     :param t: connected Transducer
     :type t: histotripsy Transducer
@@ -258,62 +255,15 @@ def check_treat_ct(t, locs_m: np.ndarray, n_locs: int, pressure_mpa: float, ps_v
     :type ps_voltage: float
     :param elements: firing elements
     :type elements: tuple of int
-    :returns: ct_max_s, ct_min_s, per_partition [{partition, min_s, median_s, max_s}], window_s
-        (sukesChip's [min, soft cap) from the boards), pressure_mpa, ps_voltage, n_queried, search
+    :returns: mref.check_pressure_ct output, per-group key "per_partition"
     :rtype: dict
     :raises RuntimeError: a location went unanswered, or any queried ct is outside the boards' window
     """
-    els = None if set(map(int, elements)) == set(range(int(t.nEls))) else [int(e) for e in elements]
-    r = t.preflightChargeTime(float(pressure_mpa), float(ps_voltage), elements=els,
-                              locs=np.asarray(locs_m, float) * 1e3, search=CT_QUERY_SEARCH, verbose=False)
-    ct = np.asarray(r["ct"], float)[0]                                                    # (n_query,) s
-    q = np.asarray(r["query_idx"], int)                                                   # (n_query,)
-    if not np.all(np.isfinite(ct)):
-        raise RuntimeError(f"{int((~np.isfinite(ct)).sum())} of {len(ct)} charge-time queries unanswered")
-    lo, hi = (float(v) for v in r["ct_window"])
-    per = []
-    for k in np.unique(q // int(n_locs)):
-        c = ct[q // int(n_locs) == k]
-        per.append({"partition": int(k), "min_s": float(c.min()), "median_s": float(np.median(c)),
-                    "max_s": float(c.max())})
-    out = {"ct_max_s": float(ct.max()), "ct_min_s": float(ct.min()), "per_partition": per, "window_s": [lo, hi],
-           "pressure_mpa": float(pressure_mpa), "ps_voltage": float(ps_voltage), "n_queried": int(len(ct)),
-           "search": CT_QUERY_SEARCH, "source": "preflightChargeTime"}
-    if not (lo <= out["ct_min_s"] and out["ct_max_s"] < hi):
-        raise RuntimeError(f"charge times {out['ct_min_s'] * 1e6:.3f}-{out['ct_max_s'] * 1e6:.3f} us for "
-                           f"{pressure_mpa:g} MPa at {ps_voltage:g} V leave the boards' window "
-                           f"[{lo * 1e6:.2f}, {hi * 1e6:.2f}) us")
-    return out
+    return mref.check_pressure_ct(t, locs_m, n_locs, pressure_mpa, ps_voltage, elements, group="partition")
 
 
-def ct_verdict(ct_s: float) -> str:
-    """:param ct_s: charge time, s
-    :type ct_s: float
-    :returns: what the house limits say about it (config.CT_PERMISSION_S / CT_REFUSE_S)
-    :rtype: str
-    """
-    if ct_s >= C.CT_REFUSE_S:
-        return f">= {C.CT_REFUSE_S * 1e6:g} us: always refused"
-    if ct_s >= C.CT_PERMISSION_S:
-        return f">= {C.CT_PERMISSION_S * 1e6:g} us: needs --allow-high-ct"
-    return f"< {C.CT_PERMISSION_S * 1e6:g} us: within the default limit"
-
-
-def print_ct(info: dict) -> None:
-    """Print check_treat_ct's result, per partition and the largest.
-
-    :param info: check_treat_ct output
-    :type info: dict
-    :rtype: None
-    """
-    print(f"[ct] {info['pressure_mpa']:g} MPa at {info['ps_voltage']:g} V, {info['n_queried']} locations "
-          f"({info['source']}, search={info['search']}); boards' window [{info['window_s'][0] * 1e6:.2f}, "
-          f"{info['window_s'][1] * 1e6:.2f}) us", flush=True)
-    for p in info["per_partition"]:
-        print(f"[ct]   partition {p['partition']}: min {p['min_s'] * 1e6:.3f}  median {p['median_s'] * 1e6:.3f}  "
-              f"max {p['max_s'] * 1e6:.3f} us", flush=True)
-    print(f"[ct] largest {info['ct_max_s'] * 1e6:.3f} us ({ct_verdict(info['ct_max_s'])}); the pulses fire with "
-          f"pressure={info['pressure_mpa']:g} MPa, the boards pick the ct per location", flush=True)
+ct_verdict = mref.ct_verdict
+print_ct = mref.print_ct
 
 
 # ---- host side ------------------------------------------------------------------------------------
@@ -538,12 +488,7 @@ class PartitionFireProgram:
             if require_ct:
                 raise ValueError("the pressure's charge times were not checked (check_treat_ct)")
             return
-        if ct >= C.CT_REFUSE_S:
-            raise ValueError(f"largest treatment ct {ct} s >= {C.CT_REFUSE_S} s is always refused")
-        if ct <= 0:
-            raise ValueError("treatment ct must be > 0")
-        if ct >= C.CT_PERMISSION_S and not high_ct_allowed:
-            raise ValueError(f"largest treatment ct {ct} s >= {C.CT_PERMISSION_S} s needs --allow-high-ct")
+        mref.check_ct_limits(float(ct), high_ct_allowed, "largest treatment ct")
 
     def build(self, t, name: str, n_frames: int, high_ct_allowed: bool = False) -> None:
         """Build the frame loop (module docstring) on a connected Transducer, partition table

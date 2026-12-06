@@ -97,7 +97,7 @@ a blank take, and any take on the host's default-size stream, whose mm per pixel
 | ID | Question | Run | Read off | What it changes |
 |---|---|---|---|---|
 | H5 | Does the UR5 follow the breathing path with the phantom loaded? | `motion_runs.py s2` at one angle | Arm-log tracking lag and peak error (`arm_io.tracking_report`). The fake arm assumes ~115 ms; `DWELL_STOP_MARGIN_S` assumes ~0.12 s | Breath extents and period (D10); `DWELL_STOP_MARGIN_S` |
-| H6 | **How accurate are comp's targets?** pigMotion's trajectory against the motion the arm actually made | S2 at every `S2_ANGLES_DEG` on a sacrificial fiducial; pigMotion clicks; **N2** | **As-used error** (headline, needs the I2 file from H7): d_A_arm − R_AW · d_W with no shift and s = 1, exactly what `build_targets` gives comp. Diagnostics: a free fit's rotation, **scale** (should be 1: checks mm per pixel), start-frame shift δ, and shape residual | `S2_ANGLES_DEG`, `CLIP_S`, `S2_BREATHS`; the pigMotion start frame. An as-used error near the cloud size (2 mm) means comp cannot beat gated, whatever the boards do |
+| H6 | **How accurate are comp's targets?** pigMotion's trajectory against the motion the arm actually made | S2 at every `S2_ANGLES_DEG` on a sacrificial fiducial; pigMotion clicks; **N2** | **As-used error** (headline, needs an I2 file: H7's, or a geometric one before it): d_A_arm − R_AW · d_W with no shift and s = 1, exactly what `build_targets` gives comp. Diagnostics: a free fit's rotation, **scale** (should be 1: checks mm per pixel), start-frame shift δ, and shape residual | `S2_ANGLES_DEG`, `CLIP_S`, `S2_BREATHS`; the pigMotion start frame. An as-used error near the cloud size (2 mm) means comp cannot beat gated, whatever the boards do |
 
 H6 is the only place in the plan where comp's targets meet ground truth.
 
@@ -107,7 +107,10 @@ not move rigidly with the arm. A start frame 120 ms early leaves a 0.06 mm resid
 as-used error.
 
 The as-used error includes all of those, so run `arm-check` again with `--registration` once H7
-has produced I2. Warnings (PLACEHOLDER tolerances):
+has produced I2. Before H7, a geometric I2 from the stated bench
+(`registration.py geometry --origin-depth-mm 77.5 --x-positive left --flip-y|--no-flip-y`) can stand
+in for it; it assumes the holder sits on the array axis, untilted, at the stated depth, so it cannot
+catch a holder that is tilted or off-axis, which the cloud registration does. Warnings (PLACEHOLDER tolerances):
 - as-used RMS above 1 mm;
 - |s − 1| above 2 %;
 - start-frame shift above 0.5 mm at peak speed;
@@ -136,6 +139,37 @@ pulse itself (`INTERROG_CT_S`, `INTERROG_GAIN_DB`) transmits in H8-H11 as well.
 
 H11 is the test most likely to change the design. Nothing upstream of it can predict how a
 lesion forming in the interrogation's own field changes the waveform it is compared against.
+
+H12's B-mode volume is read out by `lesion_scan.py`, the same sweep run before and after the
+treatments. `scan` is an arm-only run (as `motion_runs.py s2`): the probe stays fixed at one angle
+while the arm moves the phantom from home to -`SCAN_HALF_RANGE_M` along `SCAN_AXIS`, holds `LEAD_S`,
+sweeps at constant `SCAN_SPEED_M_S` to +`SCAN_HALF_RANGE_M`, holds `TAIL_S` and returns home, so every
+GE frame is a parallel slice at a known position and the three lesions, in a line along array x,
+are all in the image plane. The constants are PLACEHOLDERs overridable on the command line;
+`--probe-angle` and `--label` (pre / post, in the file name and params) are required, and `--plan`
+prints the timeline, the clip length to ask the Linux side for (55 s with the defaults, started
+within 5 s of the phase's "go") and the envelope verdict. A sweep wider than the calibration's
+envelope is refused with the axis and the excess named (the defaults' +/-30 mm in y need a
+calibration whose envelope states it), never a looser check. The clip, captured on Linux, is linked
+on the Mac (`ge_capture.py link`) when it holds the whole sweep with its lead and tail stills
+("sweep_in_clip") or lies inside the run. `table` writes `<stem>.scan.csv` (per frame: clip and
+arm-clock time, the phantom's displacement along the axis from the measured arm pose, the other two
+components, speed, in-sweep flag) and `<stem>.scan.json` (mm per pixel, image size, slice spacing,
+clock offsets, and the position uncertainty, anchor slack x speed: 1 to 2 mm at 2 mm/s). The phantom
+moving by +d puts the image plane at -d in the phantom (`slice_in_phantom_mm`). That uncertainty is
+larger than a subtraction tolerates, so `align` registers the post stack to the pre stack by image
+correlation (`--roi` away from the treated zone), resamples both onto one 0.1 mm grid and writes
+`<pre>__<post>.aligned.npz` (pre, post, post - pre) and a quick-look PNG; segmentation is the
+operator's. Read off: the shift and its correlation gain, and whether the lesions stand out in the
+difference stack.
+
+```bash
+python lesion_scan.py scan --site site1 --label pre --probe-angle 0 --calibration cal_scan.json --plan
+python lesion_scan.py scan --site site1 --label pre --probe-angle 0 --calibration cal_scan.json --robot-host <ur-ip>
+python ge_capture.py link <day>/ge_scan/<stem>.mp4 <scan run>.h5 --clock-offset START.json END.json
+python lesion_scan.py table <day>/ge_scan/<stem>.mp4
+python lesion_scan.py align <day>/ge_scan/<pre>.mp4 <day>/ge_scan/<post>.mp4 --roi X0 Y0 X1 Y1
+```
 
 ## 5. Code these tests needed (built December 2026)
 
@@ -178,6 +212,10 @@ captured unlinked and linked on the Mac. Session, all on the Mac except the capt
 4. Per clip: `python ge_capture.py link <day>/ge_<name>/<stem>.mp4 <arm run>.h5 --clock-offset START.json END.json`.
    It runs capture's arm-run checks on `host_time_s - offset` (offset interpolated between the two files)
    and writes `<stem>.link.json`; the sidecar is untouched, and `targets.py` reads the link file.
+   A clip passes if it lies inside the run, or if it holds the run's whole breathing motion (the arm
+   log's first departure to last return), as with a one-breath run inside a 45 s clip. The link file's
+   `arm_link.placement` says which case held, and for the second one where the breath sits in the clip
+   (`motion_s_from_clip_start`, also printed).
 
 ## 6. Linux environment (from the Arch container, December 2026)
 

@@ -117,8 +117,9 @@ def test_pigmotion_reads_clip(tmp_path):
     assert r["mad_first"] < 3.0 and r["mad_last"] < 3.0
 
 
-def arm_file(path, angle_deg, t0, t1=None, aborted=False):
-    """A minimal S2 run file: root created_utc / closed_utc / aborted / params angle, one resp phase."""
+def arm_file(path, angle_deg, t0, t1=None, aborted=False, arm_log=None, cycles=3):
+    """A minimal S2 run file: root created_utc / closed_utc / aborted / params angle, one resp phase;
+    ``arm_log`` (host_t, p_m) adds /arm_log."""
     import datetime
     import h5py
     iso = lambda t: datetime.datetime.fromtimestamp(t, datetime.timezone.utc).isoformat()
@@ -131,8 +132,44 @@ def arm_file(path, angle_deg, t0, t1=None, aborted=False):
         if angle_deg is not None:
             fh.attrs["params"] = json.dumps({"s2": {"site": "s1", "angle_deg": angle_deg}})
         fh.create_group("phases/test").attrs["trajectory_meta"] = json.dumps(
-            {"kind": "resp", "breath_variation": False, "move_s": 2.4, "period_s": 4.0, "dwell_s": 1.6, "cycles": 3})
+            {"kind": "resp", "breath_variation": False, "move_s": 2.4, "period_s": 4.0, "dwell_s": 1.6,
+             "cycles": cycles})
+        if arm_log is not None:
+            fh["arm_log/host_t"], fh["arm_log/p_m"] = arm_log
     return str(path)
+
+
+def one_breath_log(length_s, breath_at_s, move_s=2.4, t_host0=5000.0):
+    """An arm log (host_t, p_m) of length_s at 125 Hz on a perf_counter-like clock, at home but for
+    one 3 mm sin^2 excursion of move_s starting breath_at_s into the log."""
+    t = np.arange(0.0, length_s, 0.008)                                         # (n,) s
+    u = np.clip((t - breath_at_s) / move_s, 0.0, 1.0)
+    p = np.zeros((len(t), 3))                                                   # (n, 3) m
+    p[:, 1] = 3e-3 * np.sin(np.pi * u) ** 2
+    return t_host0 + t, p
+
+
+def test_clip_holds_whole_motion(tmp_path):
+    """One-breath run: created t, closed t + 40, arm log the last 39.5 s (anchor slack 0.5 s), breath
+    20 .. 22.4 s into the log = t + 20.5 .. t + 22.9."""
+    t = 1.7e9
+    run = arm_file(tmp_path / "run.h5", 20.0, t, t + 40, arm_log=one_breath_log(39.5, 20.0), cycles=1)
+    inside = G.check_arm_times(run, t + np.arange(1.0, 39.0, 0.5), 20.0)["placement"]
+    assert inside == {"case": "clip_in_run", "clip_s_from_run_start": [1.0, 38.5]}
+    pl = G.check_arm_times(run, t + np.arange(5.0, 50.0, 0.5), 20.0)["placement"]
+    assert pl["case"] == "motion_in_clip" and pl["n_excursions"] == 1 and pl["slack_s"] == pytest.approx(0.5, abs=0.01)
+    assert pl["motion_s_from_clip_start"] == pytest.approx([15.5, 17.9], abs=0.02)
+    for c0, c1 in ((21.5, 60.0), (-10.0, 22.0), (20.2, 60.0)):           # partial; partial; start inside the slack
+        with pytest.raises(ValueError, match=r"neither lies inside the run nor holds all of its motion"):
+            G.check_arm_times(run, t + np.arange(c0, c1, 0.5), 20.0)
+    two = arm_file(tmp_path / "two.h5", 20.0, t, t + 40, arm_log=one_breath_log(39.5, 20.0), cycles=2)
+    with pytest.raises(ValueError, match="1 excursions in the arm log, the path has 2"):
+        G.check_arm_times(two, t + np.arange(5.0, 50.0, 0.5), 20.0)
+    mp4 = unlinked_clip(tmp_path / "ge_a", t + 5.0, n=46, dt_s=1.0)         # t + 5 .. t + 50, same clock
+    G.link_after_transfer(mp4, "run.h5", [clock_file(tmp_path / "c", 0.0, t)])
+    d = G.read_link(mp4)
+    assert d["arm_link"]["placement"]["case"] == "motion_in_clip" and "placement" not in d["arm_breathing"]
+    assert d["arm_link"]["placement"]["motion_s_from_clip_start"] == pytest.approx([15.5, 17.9], abs=0.02)
 
 
 def test_capture_session_scripted(tmp_path):
@@ -151,6 +188,7 @@ def test_capture_session_scripted(tmp_path):
     assert [x["arm_run"] for x in sides] == ["run_000.h5", None, "run_000.h5"]
     assert [x["arm_link"]["checked"] for x in sides] == [True, False, True]
     assert sides[0]["arm_breathing"]["angle_deg"] == 0.0 and sides[0]["save_dir"]
+    assert sides[0]["arm_link"]["placement"]["case"] == "clip_in_run" and "placement" not in sides[0]["arm_breathing"]
     done = G.capture_session(FakeSource(), str(tmp_path), "still", ["c0", "xp"], 0.05,
                              ask=lambda _p, a=iter(["45", "", "", ""]): next(a), native=False)
     assert [os.path.basename(d["mp4"]) for d in done] == ["045_c0.mp4", "045_xp.mp4"]
@@ -162,7 +200,8 @@ def test_check_arm_link_refusals(tmp_path):
     clip = G.record(FakeSource(), 0.05)
     t = float(clip.host_time_s[0])
     ok = arm_file(tmp_path / "ok.h5", 20.0, t - 5, t + 60)
-    assert G.check_arm_link(ok, clip, 20.0)["angle_deg"] == 20.0
+    arm = G.check_arm_link(ok, clip, 20.0)
+    assert arm["angle_deg"] == 20.0 and arm["placement"]["case"] == "clip_in_run"
     for name, kw, match in (("ab.h5", dict(aborted=True), "aborted"), ("unk.h5", dict(aborted=None), "aborted"),
                             ("ang.h5", dict(angle=30.0), "angle"), ("noang.h5", dict(angle=None), "no probe angle"),
                             ("late.h5", dict(t0=t + 1), "not recorded during"),
@@ -396,10 +435,10 @@ def clock_file(d, offset_s, local_time_s):
                                  "local_time_s": local_time_s}, "h", str(d))
 
 
-def unlinked_clip(d, t0, angle=20.0, n=20):
+def unlinked_clip(d, t0, angle=20.0, n=20, dt_s=0.02):
     """An unlinked take (sidecar arm_run None) whose host_time_s start at t0, on the capture machine's clock."""
     frames = np.tile(np.arange(16, dtype=np.uint8) * 8, (n, 16, 1))              # (n, 16, 16)
-    ts = np.arange(n) * 0.02
+    ts = np.arange(n) * dt_s
     clip = G.Clip(frames=frames, host_time_s=t0 + ts, host_perf_s=ts, scanner_time_s=ts, scanner_index=np.arange(n),
                   geometry=G.geometry_from_box(*GEOM_BOX, 16, 16))
     return G.write_take(clip, str(d), angle, "s1", "clip", None, save_raw=False,

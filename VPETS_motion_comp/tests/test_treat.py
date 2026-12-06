@@ -152,7 +152,8 @@ def program(variant, n=4, lpp="auto"):
     fb = treat.frame_budget({"frame_prf_hz": 100.0})
     return mref.TreatProgram(array_io.interrogation_event(), lay.n_locs, fb["frame_period_s"], fb["treat_slot_s"], 0.2e-6,
                              tuple(range(C.N_ELEMENTS)), variant == "offset", None,
-                             locs_per_partition=(lay.n_locs if variant == "partition" else None) if lpp == "auto" else lpp)
+                             locs_per_partition=(lay.n_locs if variant == "partition" else None) if lpp == "auto" else lpp,
+                             rtt_budget_s=fb["rtt_budget_s"])
 
 
 @pytest.mark.parametrize("variant", ["partition", "offset"])
@@ -179,7 +180,8 @@ def test_treat_program_structure(variant):
     at = [a for d, n, a, k in t.calls if n == "at_sec"]
     ev = array_io.interrogation_event()
     assert at[0][0] == pytest.approx(ev.min_duration_s + treat.INTERROG_MARGIN_S)  # interrogation at its minimum
-    assert at[-2][0] == at[-1][0] == pytest.approx(0.01 - at[0][0])                # treat and idle fill the period
+    assert at[-2][0] == at[-1][0] == pytest.approx(0.01 - at[0][0] - treat.FRAME_RTT_BUDGET_S)  # treat and idle: the rest
+    assert at[-1][0] == pytest.approx(0.01 - 0.24e-3 - 3.6e-3)                    # 6.16 ms at 100 Hz
 
 
 def test_end_val_must_equal_partition_length():
@@ -238,6 +240,20 @@ def small_run(monkeypatch):
     monkeypatch.setattr(steering, "cube_locs", lambda: cube)
 
 
+def test_synthetic_cavitate_pressure_set(small_run, monkeypatch, cal_path, tmp_path):
+    """The pressure set dry: the synthetic stand-in for the charge-time check lands in the run file's
+    params (re-written after the prepares), and the program fires by pressure."""
+    monkeypatch.setitem(treat.PARAM_SETS, "cavitate", dict(treat.PARAM_SETS["cavitate"], frame_prf_hz=10.0,
+                                                           pulses_per_loc=3))
+    path = treat.main(["--calibration", cal_path, "--fake-refs", "3", "--arm", "none", "--variant", "partition",
+                       "--params", "cavitate", "--channels", "16", "--breaths", "4", "--out-dir", str(tmp_path)])
+    p = treat.json.loads(rf_params(path))
+    assert p["treat_ct"]["ct_max_s"] == mref.SYN_CT_CHECK_S and "synthetic" in p["treat_ct"]["source"]
+    assert p["params"]["treat_pressure_mpa"] == 35.0 and "treat_ct_s" not in p["params"]
+    assert p["frame_budget"]["rtt_budget_s"] == treat.FRAME_RTT_BUDGET_S
+    assert treat.summarize(path)["dose_complete"]
+
+
 @pytest.mark.parametrize("arm,variant", [("none", "partition"), ("gated", "partition"), ("comp", "partition"),
                                          ("comp", "offset")])
 def test_synthetic_arm(small_run, cal_path, tmp_path, arm, variant):
@@ -275,13 +291,122 @@ def test_plan_prints_and_touches_nothing(cal_path, capsys):
     assert treat.main(["--calibration", cal_path, "--fake-refs", "3", "--arm", "gated", "--variant", "partition",
                        "--params", "cavitate", "--channels", "16", "--plan"]) is None
     out = capsys.readouterr().out
-    assert "locations" in out and "param set chosen: False" in out
+    assert "locations" in out and "param set chosen: True" in out and "35 MPa" in out
 
 
-def test_placeholder_params_refused_on_array(cal_path):
+def test_placeholder_params_refused_on_array(cal_path, capsys):
     with pytest.raises(SystemExit):
         treat.main(["--calibration", cal_path, "--refs", "x.npz", "--arm", "none", "--variant", "partition",
+                    "--params", "no_cavitate", "--array"])
+    assert "PLACEHOLDER" in capsys.readouterr().err
+
+
+def test_pressure_set_refused_without_supply_or_with_offset(monkeypatch, cal_path, capsys):
+    """Refused at the argument gates, before the references are read or any device is touched."""
+    monkeypatch.setattr(mref, "one_shot_supported", lambda: True)
+    monkeypatch.setattr(treat.hw_oneshot, "probe_status", lambda *a: {"confirmed": True, "path": "p", "reason": ""})
+    with pytest.raises(SystemExit):
+        treat.main(["--calibration", cal_path, "--refs", "missing.npz", "--arm", "none", "--variant", "partition",
                     "--params", "cavitate", "--array"])
+    assert "--power-supply" in capsys.readouterr().err
+    with pytest.raises(SystemExit):
+        treat.main(["--calibration", cal_path, "--fake-refs", "3", "--arm", "none", "--variant", "offset",
+                    "--params", "cavitate", "--channels", "16", "--plan"])
+    assert "partition" in capsys.readouterr().err
+
+
+def test_param_set_amplitude_is_exactly_one():
+    assert treat.treat_amplitude(treat.PARAM_SETS["cavitate"]) == {"treat_ct_s": None, "treat_pressure_mpa": 35.0}
+    assert treat.treat_amplitude(treat.PARAM_SETS["no_cavitate"])["treat_pressure_mpa"] is None
+    for bad in ({"treat_ct_s": 1e-6, "treat_pressure_mpa": 35.0}, {}):
+        with pytest.raises(ValueError, match="exactly one"):
+            treat.treat_amplitude(bad)
+    prog = program("partition")
+    prog.treat_pressure_mpa = 35.0
+    with pytest.raises(ValueError, match="exactly one"):
+        prog.validate()
+
+
+class _CtStub:
+    """preflightChargeTime's reply over a fixed per-row ct, recording the query (SC server/arrayServer.py)."""
+
+    nEls = C.N_ELEMENTS
+
+    def __init__(self, ct_s):
+        self.ct_s, self.seen = np.asarray(ct_s, float), {}
+
+    def preflightChargeTime(self, pressure, ps_voltage, elements=None, locs=None, search="all", verbose=True):
+        self.seen = dict(pressure=pressure, ps_voltage=ps_voltage, elements=elements, locs=locs)
+        return {"ct": np.resize(self.ct_s, len(locs))[None], "query_idx": np.arange(len(locs)),
+                "ct_window": (0.12e-6, 3.01e-6), "ok": True}
+
+
+def test_pressure_program_checks_every_row_then_fires_by_pressure(capsys):
+    """build_phases' cavitate program: the preflight queries every partition x location row at the
+    run's voltage, stores min / median / max in params, applies the house limits, and the build
+    fires fireAt(pressure=) with no ct."""
+    refs = treat.check_refs(fake_i3())
+    refs["target_A_m"] = np.array([[0, 0, 0], [0, 1e-3, 0], [0, 2e-3, 0]], float)
+    cube = steering.cube_locs()[:4]
+    phases, params, _ = treat.build_phases(refs, "comp", "partition", treat.PARAM_SETS["cavitate"], EXPECTED,
+                                           breaths=1, cube_m=cube, ps_voltage=65.0, one_shot=True, stamp=True)
+    prog = phases[1].program
+    assert prog.treat_ct_s is None and prog.treat_pressure_mpa == 35.0 and prog.ct_max_s is None
+    with pytest.raises(ValueError, match="not checked"):
+        mref.build_treat_program(fire_clouds.DryTransducer(), "tp", prog, 10)
+    stub = _CtStub(np.linspace(1.1e-6, 1.5e-6, 12))
+    prog.preflight(stub)
+    assert np.allclose(stub.seen["locs"], steering.partition_locs(refs["target_A_m"], cube) * 1e3)   # K x N rows, mm
+    assert stub.seen["ps_voltage"] == 65.0 and stub.seen["pressure"] == 35.0 and stub.seen["elements"] is None
+    ct = params["treat_ct"]
+    assert ct["ct_max_s"] == pytest.approx(1.5e-6) and ct["ct_min_s"] == pytest.approx(1.1e-6)
+    assert len(ct["per_partition"]) == 3 and "median" in capsys.readouterr().out
+    t = fire_clouds.DryTransducer()
+    mref.build_treat_program(t, "tp", prog, 10)
+    fires = [k for _, n, _, k in t.calls if n == "fireAt" and k.get("loc") == "s_loop"]
+    assert len(fires) == 1 and fires[0]["pressure"] == 35.0 and "ct" not in fires[0]
+    with pytest.raises(ValueError, match="allow-high-ct"):
+        prog.preflight(_CtStub(np.full(12, 2.2e-6)))
+    with pytest.raises(ValueError, match="voltage"):
+        treat.build_phases(refs, "comp", "partition", treat.PARAM_SETS["cavitate"], EXPECTED, breaths=1,
+                           cube_m=cube, one_shot=True, stamp=True)[0][1].program.preflight(stub)
+    with pytest.raises(ValueError, match="partition"):
+        treat.build_phases(refs, "comp", "offset", treat.PARAM_SETS["cavitate"], EXPECTED, breaths=1, cube_m=cube)
+
+    class NoVoltage(fire_clouds.DryTransducer):
+        pass
+    nv = NoVoltage()
+    nv.is_dry, nv.voltageSet = False, 0
+    prog.preflight(stub)
+    with pytest.raises(ValueError, match="setPowerSupplyVoltage"):
+        mref.build_treat_program(nv, "tp", prog, 10)
+
+
+def test_pressure_with_live_offset_refused():
+    prog = program("offset")
+    prog.treat_ct_s, prog.treat_pressure_mpa, prog.ct_max_s = None, 35.0, 1.3e-6
+    with pytest.raises(ValueError, match="live offset"):
+        prog.validate()
+
+
+def test_treat_slot_must_hold_fire_readback_and_budget():
+    """At 100 Hz the slot is 6.16 ms; a frame rate that leaves less than the fire + the client's
+    inter-command budget is refused (frame_budget refuses no slot at all)."""
+    fb = treat.frame_budget({"frame_prf_hz": 100.0})
+    assert fb["treat_slot_s"] == pytest.approx(10e-3 - 0.24e-3 - 3.6e-3)
+    assert fb["frame_period_s"] == pytest.approx(fb["interrog_slot_s"] + fb["rtt_budget_s"] + fb["treat_slot_s"])
+    with pytest.raises(ValueError, match="no treatment slot"):
+        treat.frame_budget({"frame_prf_hz": 300.0})
+    prog = program("partition")
+    ti = prog.interrog_slot_s
+    for extra_s, ok in ((-1e-6, False), (1e-6, True)):
+        prog.treat_slot_s = prog.treat_ct_s + mref.INTERCOMMAND_FIRE_S + extra_s
+        prog.frame_period_s = ti + prog.rtt_budget_s + prog.treat_slot_s
+        if ok:
+            prog.validate()
+        else:
+            with pytest.raises(ValueError, match="inter-command"):
+                prog.validate()
 
 
 # ---- hardware-test scripts, dry ----------------------------------------------------------------
@@ -472,15 +597,17 @@ def test_match_refuses_one_pulse_for_two_slots():
 
 
 def test_frame_period_equal_fired_or_withheld(small_run, monkeypatch, cal_path, tmp_path):
-    """One-shot on: a fired frame lasts as long as a withheld one, frame_budget's period, apart from
-    the hold for the resume (wall time; in the synthetic mostly render time)."""
+    """One-shot on: a fired frame lasts as long as a withheld one, frame_budget's period less its
+    round-trip budget, apart from the hold for the resume (wall time; in the synthetic mostly render
+    time), which the budget stands for."""
     _with_faults(monkeypatch, {}, one_shot=True)
     path = treat.main(["--calibration", cal_path, "--fake-refs", "3", "--arm", "gated", "--variant", "partition",
                        "--params", "no_cavitate", "--channels", "16", "--breaths", "4", "--out-dir", str(tmp_path)])
     with runfile.RunFile(path) as rf:
         ph = rf.phase("treat")
         fr, ex = ph.frames, ph.table("extra")
-    period = treat.frame_budget(treat.PARAM_SETS["no_cavitate"])["frame_period_s"]
+    fb = treat.frame_budget(treat.PARAM_SETS["no_cavitate"])
+    period = fb["frame_period_s"] - fb["rtt_budget_s"]                          # the program's own part of the frame
     n = len(fr["fire"])
     fs, hold, fired = ex["board_frame_s"][:n], ex["hold_s"][:n], fr["fire"]
     assert fired.any() and (~fired).any()

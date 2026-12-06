@@ -290,3 +290,112 @@ def test_cloud_sessions_are_valid_pigmotion_sessions(tmp_path):
     out = json.loads(r.stdout)
     assert out["L"] == 1 and out["required"] == [0] and out["complete"] == list(range(len(ANGLES)))
     assert out["x_sign"] == -1 and out["angles"] == list(ANGLES)
+
+
+# ---- stated geometry (no clouds) ---------------------------------------------------------------
+def clicks_from_A(p_A_m, angle, x_positive, sigma, depth_mm):
+    """Image (x, y) px of an A point on the stated bench, written from the bench statement alone (no W):
+    the probe looks along A +z with its rotation axis on the array z axis, the array origin ``depth_mm``
+    below the face; the +x-labelled image side points along (cos t, sigma sin t, 0) in A."""
+    t = np.radians(angle)
+    e_label = np.array([np.cos(t), sigma * np.sin(t), 0.0])
+    e_right = e_label if x_positive == "right" else -e_label
+    lateral_mm = float(e_right @ np.asarray(p_A_m, float)) * 1e3
+    return (lateral_mm - LEFT_EDGE_MM) / PX_MM, (depth_mm + p_A_m[2] * 1e3) / PX_MM
+
+
+def stated_cloud_sessions(tmp_path, depth_mm, x_positive, sigma):
+    """cloud_sessions, but with clicks from the stated bench (clicks_from_A) instead of a T_AW."""
+    clouds = []
+    for lab, p_mm in REG.CLOUD_POINTS_A_MM.items():
+        p_A = np.asarray(p_mm, float) * 1e-3
+        d = str(tmp_path / f"clouds_{lab}")
+        paths = make_clips(d, lab)
+        ck = {a: {0: clicks_from_A(p_A, a, x_positive, sigma, depth_mm)} for a in ANGLES}
+        sp = os.path.join(d, f"{lab}.session.json")
+        with open(sp, "w") as fh:
+            json.dump(session_dict(paths, ck, x_positive, sigma == -1), fh)
+        clouds.append({"label": lab, "commanded_A_m": p_A, "pigmotion": sp})
+    return clouds
+
+
+@pytest.mark.parametrize("x_positive", ["left", "right"])
+@pytest.mark.parametrize("flip_y", [False, True])
+def test_geometric_T_AW(tmp_path, x_positive, flip_y):
+    reg = REG.geometric_registration(77.5, x_positive, flip_y)
+    T = np.eye(4)
+    T[2, 3] = -77.5e-3
+    np.testing.assert_array_equal(reg["T_AW"], T)                       # R = I whichever side is labelled +x
+    assert reg["source"] == REG.SOURCE_GEOMETRY and reg["rms_m"] is None and "clouds" not in reg
+    assert reg["W"]["x_sign"] == (-1 if x_positive == "left" else 1) and reg["W"]["flip_y"] is flip_y
+    assert reg["W"]["axis_offset_mm_applied"] == 0.0 and reg["stated"]["origin_depth_mm"] == 77.5
+    assert REG.refusals(reg) == []
+    path = REG.write_registration(reg, str(tmp_path))
+    path2 = REG.write_registration(reg, str(tmp_path))
+    assert path != path2 and os.path.basename(path).startswith("registration_geometry_")
+    back = REG.read_registration(path)
+    np.testing.assert_array_equal(back["T_AW"], T)
+    assert REG.refusals(back) == [] and "T_AW_free" not in back and back["rms_m"] is None
+    text = REG.report(back)
+    assert "STATED GEOMETRY" in text and "not checked" in text and f"image {x_positive}" in text
+    d = json.load(open(path))
+    d["T_AW"][1][1] = -1.0                                              # a mirrored hand edit
+    assert any("proper rotation" in r for r in REG.refusals(d))
+    assert REG.refusals({**d, "source": "guess"}) == ["unknown registration source 'guess'"]
+
+
+def test_geometric_registration_refusals():
+    for args in ((0.0, "left", False), (float("nan"), "left", False), (77.5, "up", False)):
+        with pytest.raises(ValueError):
+            REG.geometric_registration(*args)
+
+
+@pytest.mark.parametrize("x_positive,sigma", [("left", 1), ("left", -1), ("right", 1), ("right", -1)])
+def test_geometric_T_AW_maps_stated_bench_clicks_to_A(x_positive, sigma):
+    """Points located in W from clicks of the stated bench land on their A positions through the
+    geometric T_AW when pigMotion's flip_y matches the rotation sense, and are mirrored when not."""
+    depth_mm = 60.0
+    g = G.geometry_from_box(*BOX, IMG_W, IMG_H)
+    pts_A = np.array([[0, 0, 0], [3e-3, -2e-3, 4e-3], [-1e-3, 5e-3, -6e-3]])
+    for flip_y in (sigma == -1, sigma != -1):
+        reg = REG.geometric_registration(depth_mm, x_positive, flip_y)
+        for p_A in pts_A:
+            views = []
+            for a in ANGLES:
+                lat, dep = G.pixel_to_probe_mm(g, clicks_from_A(p_A, a, x_positive, sigma, depth_mm))
+                views.append({"angle_deg": a, "lateral_mm": float(lat), "depth_mm": float(dep)})
+            p_W = REG.locate_w(views, reg["W"]["x_sign"], flip_y)["p_W_m"]
+            got = REG.apply_T(reg["T_AW"], p_W)
+            if flip_y == (sigma == -1):
+                np.testing.assert_allclose(got, p_A, atol=1e-12)
+            else:
+                np.testing.assert_allclose(got, p_A * [1, -1, 1], atol=1e-12)
+
+
+@pytest.mark.parametrize("x_positive,sigma", [("left", 1), ("right", -1)])
+def test_clouds_on_the_stated_bench_register_to_the_geometric_T(tmp_path, x_positive, sigma):
+    reg = REG.register(stated_cloud_sessions(tmp_path, 60.0, x_positive, sigma))
+    geo = REG.geometric_registration(60.0, x_positive, sigma == -1)
+    np.testing.assert_allclose(reg["T_AW"], geo["T_AW"], atol=1e-9)
+    assert reg["source"] == REG.SOURCE_CLOUDS and (reg["W"]["x_sign"], reg["W"]["flip_y"]) == \
+        (geo["W"]["x_sign"], geo["W"]["flip_y"])
+
+
+def test_cli_writes_geometric_I2(tmp_path, capsys):
+    out = str(tmp_path / "o")
+    args = ["geometry", "--origin-depth-mm", "77.5", "--x-positive", "left", "--out-dir", out]
+    assert REG.main(args + ["--no-flip-y"]) == 0
+    assert REG.main(args + ["--flip-y"]) == 0
+    files = sorted(os.listdir(out))
+    assert len(files) == 2 and all(f.startswith("registration_geometry_") for f in files)
+    regs = [REG.read_registration(os.path.join(out, f)) for f in files]
+    assert sorted(r["W"]["flip_y"] for r in regs) == [False, True]
+    assert all(r["W"]["x_sign"] == -1 and r["T_AW"][2, 3] == pytest.approx(-77.5e-3) and r["save_dir"]
+               for r in regs)
+    text = capsys.readouterr().out
+    assert "STATED GEOMETRY" in text and "+x labelled on the image left" in text
+    with pytest.raises(SystemExit):                                     # flip_y must be stated
+        REG.main(args)
+    with pytest.raises(SystemExit):
+        REG.main(["geometry", "--origin-depth-mm", "-1", "--x-positive", "left", "--flip-y", "--out-dir", out])
+    assert len(os.listdir(out)) == 2

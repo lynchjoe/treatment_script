@@ -312,8 +312,16 @@ def phase_bins(phase: np.ndarray, K: int) -> tuple[np.ndarray, np.ndarray]:
 # ---- the reference set --------------------------------------------------------------
 def select_references(wfs: np.ndarray, t_s: np.ndarray, K: int, k_thr: float, still_wfs: np.ndarray | None = None,
                       gap_merge_s: float = GAP_MERGE_S, min_excursion_s: float = MIN_EXCURSION_S,
-                      min_bin_pulses: int = MIN_BIN_PULSES, max_n: int | None = V.REF_MAX_PULSES) -> ReferenceSet:
+                      min_bin_pulses: int = MIN_BIN_PULSES, max_n: int | None = V.REF_MAX_PULSES,
+                      k_thr_motion: float | None = None) -> ReferenceSet:
     """Steps 1-5 of the module docstring on one recording.
+
+    ``k_thr_motion`` (home-floor rule for the motion references): each motion reference's threshold is
+    (m + k_thr_motion s) x its own energy, m and s the mean and std of the dwell set's distances to the
+    rest reference over the rest reference's energy (energy = sum of squared counts). A phase bin's own
+    spread is motion, not noise, and puts the threshold above the distance between unrelated waveforms
+    (1-2 x energy): measured on the 2026-12-06 site2 run, bin thresholds 1-10 x energy, home floor
+    0.034 +- 0.040. Same rule as vpets_in_vitro_2026/analysis_15Nov26/resp_vpets_study.py (l2_to, home_study).
 
     :param wfs: the recording's interrogation records, (n, n_ch, n_samples) int16
     :type wfs: ndarray
@@ -353,10 +361,15 @@ def select_references(wfs: np.ndarray, t_s: np.ndarray, K: int, k_thr: float, st
                          "(bins are refused, not merged)")
     wf = [rest.ref.wf]
     thr, src, n_mem = [rest.threshold], [rest.ref.index], [int(rest.dwell.sum())]
+    energy = lambda w: float(np.sum(np.asarray(w, np.float64) ** 2))                     # counts^2
+    floor_n = rest.d[rest.dwell] / energy(rest.ref.wf)       # (n_dwell,) dwell distances over the rest reference's energy
     for j in range(K - 1):
         r = V.make_reference(wfs, np.flatnonzero(b == j), max_n=max_n)
         wf.append(r.wf)
-        thr.append(float(V.noise_floor_threshold(r.d_set, k_thr)))
+        if k_thr_motion is None:
+            thr.append(float(V.noise_floor_threshold(r.d_set, k_thr)))
+        else:
+            thr.append(float(V.noise_floor_threshold(floor_n, k_thr_motion)) * energy(r.wf))
         src.append(r.index)
         n_mem.append(int(counts[j]))
     src = np.asarray(src, int)
@@ -367,7 +380,8 @@ def select_references(wfs: np.ndarray, t_s: np.ndarray, K: int, k_thr: float, st
                         centre, is_rest, src, np.asarray(n_mem), edges, float(k_thr),
                         rest, exc, in_motion, t, still_threshold(still_wfs, k_thr),
                         {"gap_merge_s": float(gap_merge_s), "min_excursion_s": float(min_excursion_s),
-                         "min_bin_pulses": int(min_bin_pulses), "max_n": -1 if max_n is None else int(max_n)})
+                         "min_bin_pulses": int(min_bin_pulses), "max_n": -1 if max_n is None else int(max_n),
+                         "k_thr_motion": np.nan if k_thr_motion is None else float(k_thr_motion)})
 
 
 def board_score_check(refs: ReferenceSet, wfs: np.ndarray, channels: ChannelMap) -> float:
@@ -444,7 +458,7 @@ def load_reference_run(path: str, phase: str | None = None, still_phase: str | N
                              "an aborted S3 run is never used for references: rerun S3")
         if site is not None:
             params = json.loads(attrs.get("params", "{}"))
-            sites = {v.get("site") for v in params.values() if isinstance(v, dict)}
+            sites = {v["site"] for v in params.values() if isinstance(v, dict) and "site" in v}       # the stage entries; others name no site
             if sites != {site}:
                 raise ValueError(f"{path}: run params name site(s) {sorted(map(str, sites))}, not {site!r}")
         names = rf.phase_names
@@ -604,6 +618,7 @@ def write_references(path: str, refs: ReferenceSet, site: str, run_file: str, ta
            "events_json": np.array(events_json), "source_index": refs.source_index.astype(np.int64),
            "n_members": refs.n_members.astype(np.int64),
            "rest_split": np.float64(refs.rest.split), "gap_merge_s": np.float64(refs.settings["gap_merge_s"]),
+           "k_thr_motion": np.float64(refs.settings.get("k_thr_motion", np.nan)),
            "min_excursion_s": np.float64(refs.settings["min_excursion_s"]),
            "min_bin_pulses": np.int64(refs.settings["min_bin_pulses"]),
            "n_excursions": np.int64(len(refs.excursions.start))}
@@ -687,6 +702,51 @@ def diagnostic_figure(refs: ReferenceSet) -> plt.Figure:
     return fig
 
 
+def reference_waveforms_figure(refs: ReferenceSet) -> plt.Figure:
+    """The K chosen references themselves, one panel per slot: the record as a stacked image
+    (stored channel x sample, counts, one symmetric colour scale for all slots), titled with where
+    in the breath it was taken (medoid phase and bin centre, pulse index and time), its threshold,
+    its members, its distance to the rest reference and to the nearest other reference, the last
+    two over its threshold (< 1: that reference already passes this slot). Below, per slot,
+    threshold and nearest-other distance on one log axis.
+
+    :param refs: references
+    :type refs: ReferenceSet
+    :returns: figure (not shown)
+    :rtype: matplotlib.figure.Figure
+    """
+    K = refs.K
+    D = V.distance_matrix(refs.wf)                            # (K, K) counts^2
+    off = D + np.diag(np.full(K, np.inf))
+    near = off.min(axis=1)                                     # (K,) counts^2
+    lim = float(np.percentile(np.abs(refs.wf), 99.5)) or 1.0
+    ncol = int(np.ceil(K / 2))
+    fig = plt.figure(figsize=(4 * ncol, 10))
+    gs = fig.add_gridspec(3, ncol, height_ratios=[1, 1, 0.8])
+    t = refs.t_s - refs.t_s[0]
+    for k in range(K):
+        ax = fig.add_subplot(gs[k // ncol, k % ncol])
+        im = ax.imshow(refs.wf[k], aspect="auto", cmap="RdBu", vmin=-lim, vmax=lim, interpolation="nearest")
+        where = "rest" if refs.is_rest[k] else f"phase {refs.phase[k]:.3f} (bin {refs.bin_centre[k]:.3f})"
+        ax.set_title(f"slot {k}: {where}\npulse {refs.source_index[k]} at {t[refs.source_index[k]]:.2f} s, "
+                     f"n {refs.n_members[k]}\nthr {refs.threshold[k]:.3g}; d_rest/thr {D[k, 0] / refs.threshold[k]:.2f}, "
+                     f"d_near/thr {near[k] / refs.threshold[k]:.2f}", fontsize=8)
+        ax.set_xlabel("sample", fontsize=8)
+        if k % ncol == 0:
+            ax.set_ylabel("stored channel", fontsize=8)
+    fig.colorbar(im, ax=fig.axes, shrink=0.6, label="counts")
+    ax = fig.add_subplot(gs[2, :])
+    x = np.arange(K)
+    ax.semilogy(x, refs.threshold, "ko-", label="threshold")
+    ax.semilogy(x, np.maximum(near, 1.0), "C3s--", label="distance to the nearest other reference")
+    ax.semilogy(x, np.maximum(D[:, 0], 1.0), "C0^:", label="distance to rest")
+    ax.set_xticks(x, ["rest"] + [f"{p:.2f}" for p in refs.phase[1:]])
+    ax.set_xlabel("slot (medoid phase)")
+    ax.set_ylabel("counts$^2$")
+    ax.legend(fontsize=8)
+    return fig
+
+
 # ---- CLI ------------------------------------------------------------------------------
 def main(argv: list[str] | None = None) -> str:
     """CLI: read the S3 run, select the references, write the I3 file and its diagnostic PNG.
@@ -701,6 +761,9 @@ def main(argv: list[str] | None = None) -> str:
     ap.add_argument("--site", required=True, help="site name (file name and I3 'site')")
     ap.add_argument("--k", type=int, default=K_DEFAULT, help=f"references incl. rest, 2..{K_MAX}")
     ap.add_argument("--k-thr", type=float, required=True, help="threshold = mean + k_thr std (every reference)")
+    ap.add_argument("--k-thr-motion", type=float, default=None,
+                    help="motion references: threshold = (home floor mean + this x std, over the rest reference's "
+                         "energy) x the reference's energy, instead of the phase bin's own spread")
     ap.add_argument("--targets", default=None, help="I1 <site>_targets.json (omit: NaN targets)")
     ap.add_argument("--phase", default=None, help="breathing phase (default: the raw 'test' phase)")
     ap.add_argument("--still-phase", default=None, help="still phase at home (default: the raw 'reference' phase; '' = none)")
@@ -708,14 +771,15 @@ def main(argv: list[str] | None = None) -> str:
     ap.add_argument("--gap-merge-s", type=float, default=GAP_MERGE_S)
     ap.add_argument("--min-excursion-s", type=float, default=MIN_EXCURSION_S)
     ap.add_argument("--min-bin-pulses", type=int, default=MIN_BIN_PULSES)
-    ap.add_argument("--no-figure", action="store_true", help="do not write the diagnostic PNG")
+    ap.add_argument("--no-figure", action="store_true", help="do not write the diagnostic PNG nor the references PNG")
     a = ap.parse_args(argv)
     if not 2 <= a.k <= K_MAX:
         ap.error(f"--k {a.k}: must be 2..{K_MAX} (each board returns 10 values per pulse)")
 
     out = a.out or default_path(os.path.dirname(os.path.abspath(a.run)), a.site, a.k, a.k_thr, a.targets is not None)
     png = os.path.splitext(out)[0] + ".png"
-    for p in [out] + ([] if a.no_figure else [png]):
+    png_wf = os.path.splitext(out)[0] + "_wfs.png"
+    for p in [out] + ([] if a.no_figure else [png, png_wf]):
         if os.path.exists(p):
             raise FileExistsError(f"{p} exists; never overwritten (pass --out)")
     from common import config as C
@@ -723,7 +787,7 @@ def main(argv: list[str] | None = None) -> str:
     targets = read_targets(a.targets) if a.targets else None
     run = load_reference_run(a.run, a.phase, a.still_phase, site=a.site)
     refs = select_references(run["wfs"], run["t_s"], a.k, a.k_thr, run["still_wfs"], a.gap_merge_s,
-                             a.min_excursion_s, a.min_bin_pulses)
+                             a.min_excursion_s, a.min_bin_pulses, k_thr_motion=a.k_thr_motion)
     write_references(out, refs, a.site, run["run_file"], targets, run["element"], run["events_json"], C.SAVE_DIR)
     if targets is None:
         print("NO TARGETS FILE: target_A_m is NaN in every slot")
@@ -740,7 +804,10 @@ def main(argv: list[str] | None = None) -> str:
         fig = diagnostic_figure(refs)
         _write_linked(png, lambda f: fig.savefig(f, format="png"))
         plt.close(fig)
-        print(f"  figure {png}")
+        fig = reference_waveforms_figure(refs)
+        _write_linked(png_wf, lambda f: fig.savefig(f, format="png"))
+        plt.close(fig)
+        print(f"  figure {png}\n  references {png_wf}")
     return out
 
 

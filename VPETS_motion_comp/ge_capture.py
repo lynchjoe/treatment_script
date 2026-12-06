@@ -27,12 +27,21 @@ would import it regardless, so that refusal is the only guard).
 Arm-run link (S2 clips). Every clip names the arm-run file it was recorded during, typed per clip
 (no default; ``none`` records the clip as unlinked). Before the take is written the link is
 checked (check_arm_link): the run closed cleanly (root attr ``aborted`` False), it has a resp
-phase, its recorded probe angle (motion_runs s2 ``--angle``) equals the clip's, and every frame's
-``host_time_s`` lies inside the run's wall-clock window (root ``created_utc`` to ``closed_utc``,
-or the file's mtime when the run file has no ``closed_utc``). A refused link is asked again. A retake
+phase, its recorded probe angle (motion_runs s2 ``--angle``) equals the clip's, and either every
+frame's ``host_time_s`` lies inside the run's wall-clock window (root ``created_utc`` to
+``closed_utc``, or the file's mtime when the run file has no ``closed_utc``: "clip_in_run") or the
+clip holds the whole of the run's breathing motion, the arm log's first departure from home to its
+last return (arm_motion_utc: "motion_in_clip", a one-breath run inside a longer clip). Which held is
+recorded as ``arm_link.placement``, with where the breath sits in the clip. A refused link is asked again. A retake
 keeps the angle as the leading number, so pigMotion parses it; importing both takes of one angle
 into one pigMotion session makes the filename angles non-unique, and pigMotion then silently falls
 back to fixed spacing (session.py ``apply_filename_angles``). Import one take per angle.
+
+A lesion-scan run (lesion_scan.py ``scan``: phase meta kind "lesion_scan", one constant-speed sweep)
+links by the same rules with the sweep in place of the breathing motion: "clip_in_run", or
+"sweep_in_clip" when the clip holds the whole sweep and its lead and tail stills (scan_sweep_window,
+from the arm log, widened by the phase meta's lead_s / tail_s). The
+placement of either case records where the sweep lies in the clip (``sweep_s_from_clip_start``).
 
 A clip captured on another machine (the Linux capture box, whose clock is not synced to the Mac
 the arm runs are recorded on) is captured unlinked (``none``) and linked after transfer:
@@ -204,6 +213,8 @@ MP4_CRF             = 12                                  # x264 quality, visual
 MP4_PRESET          = "medium"
 KEYFRAME_S          = 1.0                                 # s between keyframes
 SIDECAR_SUFFIX      = ".ge.json"
+SCAN_EDGE_M         = 0.2e-3                              # m, a lesion-scan sweep starts/ends where the arm log is within this of -/+ half range
+SCAN_STILL_IN_CLIP_S = 2.0                                # s, of each still (lead, tail) the clip must hold around the sweep
 SCHEMA              = "VPETS_motion_comp/ge_clip/1"
 ANISOTROPY_WARN     = 0.01                                # relative row/column pixel-size difference flagged
 
@@ -986,20 +997,23 @@ def _utc_s(iso: str) -> float:
 
 def arm_run_breathing(path: str) -> dict | None:
     """The breathing path an arm-run file says it ran (common/runfile.py phase attr trajectory_meta),
-    with the run's recorded probe angle, abort flag and wall-clock window.
+    with the run's recorded probe angle, abort flag and wall-clock window; or its lesion-scan sweep.
 
     S2 clips must come from ``breathing.imaging_trajectory_no_variation`` (DESIGN.md D10): pigMotion
     aligns every angle's clip at its start frame and assumes the same breath in each. The first
-    phase whose trajectory_meta has kind "resp" is read. ``angle_deg`` is the ``angle_deg`` of the
+    phase whose trajectory_meta has kind "resp" or "lesion_scan" is read; a lesion scan has no breath
+    (move_s, period_s, dwell_s, cycles and breath_variation None) and carries ``sweep`` (the
+    phase meta: axis_unit, half_range_m, speed_m_s, sweep_s). ``angle_deg`` is the ``angle_deg`` of the
     run's params (motion_runs s2 --angle; None in a run without one). ``aborted`` is the root attr
     (None when absent). The window runs from root ``created_utc`` to ``closed_utc``, else to the
     file's mtime (the last write, at close).
 
     :param path: run file (.h5)
     :type path: str
-    :returns: path, phase, breath_variation (bool), move_s (one excursion, s), period_s, dwell_s,
-        cycles, angle_deg, aborted, window_utc_s [t0, t1] (POSIX s; None if created_utc is absent);
-        None if the file has no resp phase or cannot be read as a run file
+    :returns: path, phase, kind ("resp" or "lesion_scan"), breath_variation (bool), move_s (one
+        excursion, s), period_s, dwell_s, cycles, angle_deg, aborted, window_utc_s [t0, t1] (POSIX s;
+        None if created_utc is absent), and ``sweep`` for a lesion scan; None if the file has neither
+        phase kind or cannot be read as a run file
     :rtype: dict or None
     """
     try:
@@ -1015,8 +1029,16 @@ def arm_run_breathing(path: str) -> dict | None:
             aborted = None if "aborted" not in a else bool(a["aborted"])
             for name, grp in fh.get("phases", {}).items():
                 meta = json.loads(grp.attrs.get("trajectory_meta", "{}"))
+                common = {"path": os.path.abspath(path), "phase": name, "kind": meta.get("kind"),
+                          "angle_deg": float(angles[0]) if len(angles) == 1 else None,
+                          "aborted": aborted, "window_utc_s": window}
+                if meta.get("kind") == "lesion_scan":
+                    return {**common, "breath_variation": None, "move_s": None, "period_s": None,
+                            "dwell_s": None, "cycles": None,
+                            "sweep": {k: meta.get(k) for k in ("axis", "axis_unit", "half_range_m", "speed_m_s",
+                                                               "sweep_s", "lead_s", "tail_s")}}
                 if meta.get("kind") == "resp":
-                    return {"path": os.path.abspath(path), "phase": name,
+                    return {"path": os.path.abspath(path), "phase": name, "kind": "resp",
                             "breath_variation": bool(meta.get("breath_variation", True)),
                             "move_s": meta.get("move_s"), "period_s": meta.get("period_s"),
                             "dwell_s": meta.get("dwell_s"), "cycles": meta.get("cycles"),
@@ -1037,7 +1059,7 @@ def check_arm_link(path: str, clip: Clip, angle_deg: float) -> dict:
     :type clip: Clip
     :param angle_deg: the clip's probe angle
     :type angle_deg: float, deg
-    :returns: arm_run_breathing of the run
+    :returns: arm_run_breathing of the run, with ``placement`` (check_arm_times)
     :rtype: dict
     :raises ValueError: as check_arm_times
     """
@@ -1048,20 +1070,32 @@ def check_arm_times(path: str, host_time_s: "np.ndarray | list[float]", angle_de
     """check_arm_link's checks on frame times given directly: on the Mac's clock, so a clip captured
     on another machine is corrected by the clock offset first (link_after_transfer).
 
+    The clip is placed one of two ways, recorded as the returned ``placement``. "clip_in_run": every
+    frame lies inside the run's window (a short clip during a long run; ``clip_s_from_run_start``).
+    Else "motion_in_clip": the clip holds the whole of the run's breathing motion (arm_motion_utc,
+    allowing for its anchor slack; ``motion_s_from_clip_start`` says where in the clip the breath is),
+    as for a one-breath run inside a longer clip. A clip holding only part of the motion is refused.
+    A lesion-scan run is placed the same way with its sweep plus the lead and tail stills either side
+    of it (the sweep meta's ``lead_s`` / ``tail_s``; 0 when absent) as the motion ("sweep_in_clip"),
+    and either case then records ``sweep_s_from_clip_start`` (in "clip_in_run" only when the arm log
+    places the sweep).
+
     :param path: resolved arm-run file
     :type path: str
     :param host_time_s: (n_frame,) frame receipt times on the arm run's clock
     :type host_time_s: np.ndarray or list[float], POSIX s
     :param angle_deg: the clip's probe angle
     :type angle_deg: float, deg
-    :returns: arm_run_breathing of the run
+    :returns: arm_run_breathing of the run, plus ``placement`` {case, clip_s_from_run_start} or
+        {case, motion_s_from_clip_start, slack_s, n_excursions, motion}
     :rtype: dict
     :raises ValueError: unreadable (still running?), aborted or unknown abort flag, no resp phase,
-        no recorded angle or another angle, or a frame outside the run's window
+        no recorded angle or another angle, or a clip neither inside the run nor holding all its motion
     """
     arm = arm_run_breathing(path)
     if arm is None:
-        raise ValueError(f"{path}: not readable as a run with a resp phase (still running? wait for it to close)")
+        raise ValueError(f"{path}: not readable as a run with a resp or lesion_scan phase (still running? wait "
+                         "for it to close)")
     if arm["aborted"] is not False:
         raise ValueError(f"{path}: aborted = {arm['aborted']} (not closed cleanly, or still running)")
     if arm["angle_deg"] is None:
@@ -1072,10 +1106,134 @@ def check_arm_times(path: str, host_time_s: "np.ndarray | list[float]", angle_de
         raise ValueError(f"{path}: no created_utc, so the clip cannot be placed inside the run")
     t0, t1 = arm["window_utc_s"]
     ht = np.asarray(host_time_s, float)                                          # (n_frame,) s
-    if not len(ht) or ht.min() < t0 or ht.max() > t1:
-        raise ValueError(f"{path}: clip frames span {ht.min() - t0:+.1f} .. {ht.max() - t0:+.1f} s from the run's start, "
-                         f"the run lasted {t1 - t0:.1f} s: the clip was not recorded during this run")
-    return arm
+    if not len(ht):
+        raise ValueError(f"{path}: the clip has no frames")
+    c0, c1 = float(ht.min()), float(ht.max())
+    scan = arm.get("kind") == "lesion_scan"
+    if t0 <= c0 and c1 <= t1:
+        arm["placement"] = {"case": "clip_in_run", "clip_s_from_run_start": [c0 - t0, c1 - t0]}
+        if scan:
+            try:
+                m0, m1 = arm_motion_utc(path, arm)["span_utc_s"]
+                arm["placement"]["sweep_s_from_clip_start"] = [m0 - c0, m1 - c0]
+            except ValueError:
+                pass
+        return arm
+    where = f"clip frames span {c0 - t0:+.1f} .. {c1 - t0:+.1f} s from the run's start, the run lasted {t1 - t0:.1f} s"
+    try:
+        mo = arm_motion_utc(path, arm)
+    except ValueError as exc:
+        raise ValueError(f"{path}: {where}: the clip was not recorded during this run (and the run's breathing "
+                         f"motion cannot be placed: {exc})") from exc
+    m0, m1 = mo["span_utc_s"]
+    # a long lead still lets the take start after the approach move: only SCAN_STILL_IN_CLIP_S of each still is required
+    lead_s = min(float(arm["sweep"].get("lead_s") or 0.0), SCAN_STILL_IN_CLIP_S) if scan else 0.0
+    tail_s = min(float(arm["sweep"].get("tail_s") or 0.0), SCAN_STILL_IN_CLIP_S) if scan else 0.0
+    if scan and c0 <= m0 - lead_s - mo["slack_s"] and m1 + tail_s <= c1:
+        arm["placement"] = {"case": "sweep_in_clip", "sweep_s_from_clip_start": [m0 - c0, m1 - c0],
+                            "lead_s": lead_s, "tail_s": tail_s, "slack_s": mo["slack_s"], "motion": mo["motion"]}
+        return arm
+    if not scan and c0 <= m0 - mo["slack_s"] and m1 <= c1:
+        arm["placement"] = {"case": "motion_in_clip", "motion_s_from_clip_start": [m0 - c0, m1 - c0],
+                            "slack_s": mo["slack_s"], "n_excursions": mo["n_excursions"], "motion": mo["motion"]}
+        return arm
+    what = (f"sweep {m0 - t0:+.1f} .. {m1 - t0:+.1f} s with its {lead_s:g} s lead and {tail_s:g} s tail stills "
+            f"{m0 - lead_s - t0:+.1f} .. {m1 + tail_s - t0:+.1f} s" if scan else
+            f"breathing motion {m0 - t0:+.1f} .. {m1 - t0:+.1f} s")
+    raise ValueError(f"{path}: {where}, its {what} (anchor slack {mo['slack_s']:.2f} s): the clip neither lies inside "
+                     "the run nor holds all of its motion")
+
+
+def arm_motion_utc(path: str, arm: dict) -> dict:
+    """The run's breathing motion on the wall clock: the arm's first departure from home to its last
+    return, from the arm log's excursions (targets.arm_excursions windows, the ones targets' H6
+    comparison averages: measured motion, not the commanded stream, whose dwell at home is no motion).
+
+    The arm log is on host perf_counter with no wall-clock stamp. Its last sample is taken just
+    before close (common/session.py: PoseLogger.stop, write_arm_log, RunWriter.close), so
+    ``closed_utc`` anchors it: utc = closed_utc - (host_t[-1] - t). The true time is earlier by the
+    close latency, between 0 and ``slack_s`` = (closed - created) - (host_t[-1] - host_t[0]), since
+    the log starts after ``created_utc``; a containment test widens the span's start by it.
+    A lesion-scan run's span is its sweep instead (scan_sweep_window). targets is imported here, not
+    at the top: it imports this module.
+
+    :param path: resolved arm-run file
+    :type path: str
+    :param arm: arm_run_breathing of the run
+    :type arm: dict
+    :returns: span_utc_s [depart, return] (POSIX s, closed_utc anchor), slack_s (s, >= 0),
+        n_excursions, motion (definition, text)
+    :rtype: dict
+    :raises ValueError: no closed_utc, no arm log with p_m, no move_s, arm_excursions' refusals, or
+        an excursion count other than the path's ``cycles``
+    """
+    import h5py
+    import targets
+    with h5py.File(path, "r") as fh:
+        created, closed = fh.attrs.get("created_utc"), fh.attrs.get("closed_utc")
+        if "arm_log" not in fh or "host_t" not in fh["arm_log"] or not len(fh["arm_log/host_t"]):
+            raise ValueError("no arm log")
+        h = fh["arm_log/host_t"]
+        h_first, h_last = float(h[0]), float(h[-1])
+    if not closed or not created:
+        raise ValueError("no created_utc / closed_utc to anchor the arm log on")
+    t_close = _utc_s(str(closed))
+    anchor = t_close - h_last
+    slack_s = max(0.0, (t_close - _utc_s(str(created))) - (h_last - h_first))
+    if arm.get("kind") == "lesion_scan":
+        lg = targets.read_arm_log(path)
+        w0, w1 = scan_sweep_window(lg["host_t_s"], lg["p_m"], arm["sweep"])
+        return {"span_utc_s": [w0 + anchor, w1 + anchor], "slack_s": slack_s, "n_excursions": None,
+                "anchor_utc_s": anchor,
+                "motion": "arm log, the sweep from -half range to +half range (scan_sweep_window), closed_utc anchor"}
+    if not arm.get("move_s"):
+        raise ValueError("the resp phase records no move_s")
+    lg = targets.read_arm_log(path)
+    ex = targets.arm_excursions(lg["host_t_s"], lg["p_m"], float(arm["move_s"]))
+    cycles = arm.get("cycles")
+    if cycles is not None and len(ex["window_s"]) != int(cycles):
+        raise ValueError(f"{len(ex['window_s'])} excursions in the arm log, the path has {cycles} breaths")
+    return {"span_utc_s": [float(ex["window_s"][0, 0]) + anchor, float(ex["window_s"][-1, 1]) + anchor],
+            "slack_s": slack_s, "n_excursions": len(ex["window_s"]),
+            "motion": "arm log, first departure to last return (targets.arm_excursions), closed_utc anchor"}
+
+
+def scan_sweep_window(host_t_s: np.ndarray, p_m: np.ndarray, sweep: dict, edge_m: float = SCAN_EDGE_M
+                      ) -> tuple[float, float]:
+    """The measured sweep of a lesion scan on the arm log's clock: from the last sample within
+    ``edge_m`` of -half range before the first within ``edge_m`` of +half range, to that one, each
+    end interpolated at the crossing and widened by edge_m / speed (the time the sweep takes over the
+    edge band), so the window is the whole sweep from rest to rest within the log's noise.
+
+    :param host_t_s: arm-log host times, (n,) perf_counter s
+    :type host_t_s: np.ndarray
+    :param p_m: phantom point in A, home = 0, (n, 3) m
+    :type p_m: np.ndarray
+    :param sweep: arm_run_breathing ``sweep`` (axis_unit, half_range_m, speed_m_s)
+    :type sweep: dict
+    :param edge_m: band at each end of the sweep, m (at most a quarter of the half range)
+    :type edge_m: float
+    :returns: (start, end), arm-log clock s
+    :rtype: tuple[float, float]
+    :raises ValueError: the log never reaches +half range, or never sits at -half range before it
+    """
+    t = np.asarray(host_t_s, float)                                               # (n,) s
+    d = np.asarray(p_m, float) @ np.asarray(sweep["axis_unit"], float)            # (n,) m along the scan axis
+    H, v = float(sweep["half_range_m"]), float(sweep["speed_m_s"])
+    e = min(float(edge_m), 0.25 * H)
+    hi = np.flatnonzero(d >= H - e)
+    if not len(hi):
+        raise ValueError(f"the arm log never reaches +{(H - e) * 1e3:.2f} mm along the scan axis (largest "
+                         f"{d.max() * 1e3:.2f} mm)")
+    i1 = int(hi[0])
+    lo = np.flatnonzero(d[:i1] <= -H + e)
+    if not len(lo) or i1 == 0:
+        raise ValueError(f"the arm log is not at -{(H - e) * 1e3:.2f} mm along the scan axis before the sweep")
+    i0 = int(lo[-1])
+
+    def cross(i: int, level: float) -> float:
+        return float(np.interp(level, [d[i], d[i + 1]], [t[i], t[i + 1]])) if d[i + 1] != d[i] else float(t[i])
+    return cross(i0, -H + e) - e / v, cross(i1 - 1, H - e) + e / v
 
 
 def _link_into_place(tmp: str, final: str) -> None:
@@ -1471,7 +1629,7 @@ def link_after_transfer(video_path: str, arm_run: str, clock_paths: list[str]) -
     The clip's ``host_time_s`` is on the capture machine's clock; it is moved onto this one by the
     measured offset (offset_at at the clip's median frame time, local = remote - offset_s) before
     check_arm_times. The link file holds what a capture-time link writes into the sidecar
-    (arm_run, arm_breathing, arm_link) and the clock correction used.
+    (arm_run, arm_breathing, arm_link with check_arm_times' ``placement``) and the clock correction used.
 
     :param video_path: path of the clip's ``<stem>.mp4``
     :type video_path: str
@@ -1498,10 +1656,11 @@ def link_after_transfer(video_path: str, arm_run: str, clock_paths: list[str]) -
     ht = np.asarray(side["timestamps"]["host_time_s"], float)                   # (n_frame,) s, capture clock
     off = offset_at(float(np.median(ht)), clocks)
     arm = check_arm_times(path, ht - off, side["angle_deg"])
+    placement = arm.pop("placement")
     d = {"schema": LINK_SCHEMA, "created": datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
          "video": os.path.basename(video_path), "arm_run": arm_run, "arm_breathing": arm,
          "arm_link": {"checked": True, "how": "check_arm_link passed after transfer, on host_time_s - offset_s",
-                      "path": path, "after_transfer": True},
+                      "path": path, "after_transfer": True, "placement": placement},
          "clock": {"offset_s": off, "files": [c["file"] for c in clocks],
                    "measured_offsets_s": [c["offset_s"] for c in clocks]}}
     tmp = _tmp_name(out, ".json")
@@ -1548,8 +1707,31 @@ def main_after_transfer(argv: list[str]) -> int:
         return 1
     with open(out) as fh:
         d = json.load(fh)
-    print(f"linked {d['video']} -> {d['arm_run']} (offset {d['clock']['offset_s']:+.3f} s applied); wrote {out}")
+    print(f"linked {d['video']} -> {d['arm_run']} (offset {d['clock']['offset_s']:+.3f} s applied, "
+          f"{describe_placement(d['arm_link']['placement'])}); wrote {out}")
     return 0
+
+
+def describe_placement(placement: dict) -> str:
+    """One line for check_arm_times' ``placement``.
+
+    :param placement: {case, ...} as check_arm_times returns it
+    :type placement: dict
+    :rtype: str
+    """
+    if placement["case"] == "sweep_in_clip":
+        m0, m1 = placement["sweep_s_from_clip_start"]
+        return (f"sweep_in_clip: the sweep at {m0:.1f} .. {m1:.1f} s into the clip (lead and tail stills "
+                f"{placement.get('lead_s', 0.0):g} / {placement.get('tail_s', 0.0):g} s, anchor slack "
+                f"{placement['slack_s']:.2f} s)")
+    if placement["case"] == "motion_in_clip":
+        m0, m1 = placement["motion_s_from_clip_start"]
+        return (f"motion_in_clip: the run's {placement['n_excursions']} breath(s) at {m0:.1f} .. {m1:.1f} s "
+                "into the clip")
+    c0, c1 = placement["clip_s_from_run_start"]
+    sw = placement.get("sweep_s_from_clip_start")
+    return (f"clip_in_run: the clip at {c0:+.1f} .. {c1:+.1f} s from the run's start"
+            + (f", the sweep at {sw[0]:.1f} .. {sw[1]:.1f} s into the clip" if sw else ""))
 
 
 # ---- interactive -------------------------------------------------------------------
@@ -1564,7 +1746,8 @@ def ask_arm_link(clip: Clip, out_dir: str, angle_deg: float, ask: Callable[[str]
     :type angle_deg: float, deg
     :param ask: prompt function
     :type ask: callable
-    :returns: (arm_run as typed, or None for "none"; the sidecar's arm_link record)
+    :returns: (arm_run as typed, or None for "none"; the sidecar's arm_link record, with
+        check_arm_times' ``placement`` when checked)
     :rtype: tuple
     """
     while True:
@@ -1579,11 +1762,12 @@ def ask_arm_link(clip: Clip, out_dir: str, angle_deg: float, ask: Callable[[str]
             print(f"  {s!r} not found as given, in {out_dir} or in its parent")
             continue
         try:
-            check_arm_link(path, clip, angle_deg)
+            placement = check_arm_link(path, clip, angle_deg)["placement"]
         except ValueError as exc:
             print(f"  LINK REFUSED: {exc}")
             continue
-        return s, {"checked": True, "how": "check_arm_link passed", "path": path}
+        print(f"  linked, {describe_placement(placement)}")
+        return s, {"checked": True, "how": "check_arm_link passed", "path": path, "placement": placement}
 
 
 def capture_session(source, out_dir: str, kind: str, tags: list[str], duration_s: float,

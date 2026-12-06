@@ -51,15 +51,18 @@ fires on a withheld frame shows as a record on a withheld frame, one that skips 
 incomplete frame. The readback adds a 2-sample receive inside the treatment slot, so the frame
 period is unchanged. The client's inter-command budget grows from 58 to 80 us when a command
 receives, but it runs inside the commanded period of any command longer than it (SC
-utils/domain/estimate.py:59-79), and the treatment slot is ~9.8 ms at 100 Hz; no build-time check
-refuses on it. ``loop_plumbing`` reports the median frame period after fired and after withheld
-frames to measure what is left. Records are placed on frames by time and the fire pattern, with
+utils/domain/estimate.py:59-79), and the treatment slot is ~6.2 ms at 100 Hz (treat.frame_budget:
+10 ms less the interrogation and treat.FRAME_RTT_BUDGET_S); mref.TreatProgram.validate refuses a
+slot shorter than the fire, the receive and that budget. ``loop_plumbing`` reports the median frame
+period after fired and after withheld frames to measure what is left. Records are placed on frames by time and the fire pattern, with
 each board's clock offset and rate fitted (treat.readback_match); a board whose placement is
 ambiguous is not judged, and the printout's "STEER READBACK:" line says so. A run where nearly
 every frame fires cannot be placed by pattern; this cold run, which fires about half the frames,
 is the one that checks the boards' steering. A readback page that timed out or an aborted run is
-reported "partial". Also measured: frame rate,
-gaps, decision latency. Not judged: selection. Which slot is nearest depends on the noise; a single slot that
+reported "partial". Also measured: frame rate
+(the frame totals 1 / frame_prf_hz when the round trip equals treat.FRAME_RTT_BUDGET_S, 3.6 ms; a
+cold round trip of ~5 ms gives ~88 Hz at 100 Hz; the cold run of 2026-12-05, before the budget was
+inside the frame, ran 77 Hz), gaps, decision latency. Not judged: selection. Which slot is nearest depends on the noise; a single slot that
 is always nearest (e.g. one loaded pulse of much lower energy) would leave the switches untested,
 and the chooser's ``nearest_fraction`` (the capture's own prediction) shows it before the loop.
 
@@ -98,6 +101,7 @@ from common.geometry import R_to_rotvec
 
 EXPERIMENT      = "hw_loop"
 PARAMS          = "no_cavitate"
+RULE            = "argmin"                  # decision rule of this check: nearest in raw distance, under its own threshold
 HOLD_S          = 3.0                       # s, hold at each reference's pose and at home
 STEP_SPEED_M_S  = 0.01                      # m/s, arm moves between holds
 STEP_ACCEL_M_S2 = 0.05                      # m/s^2
@@ -247,10 +251,11 @@ def build_phases(refs: dict, variant: str, expected_boards: np.ndarray, cold: bo
     :rtype: tuple
     """
     ps = dict(treat.PARAM_SETS[PARAMS], pulses_per_loc=PULSES_PER_LOC)
-    phases, params, _ = treat.build_phases(refs, "comp", variant, ps, expected_boards, breaths=1)
+    phases, params, _ = treat.build_phases(refs, "comp", variant, ps, expected_boards, breaths=1, rule=RULE)
     lay = steering.layout(variant, refs["target_A_m"], refs["target_A_m"][0])
     stamp = mref.stamp_supported()
-    ctrl = treat.Controller("comp", lay, np.array(refs["threshold"], float), PULSES_PER_LOC, expected_boards, stamp=stamp)
+    ctrl = treat.Controller("comp", lay, np.array(refs["threshold"], float), PULSES_PER_LOC, expected_boards, rule=RULE,
+                            stamp=stamp)
     poses = BR.excursion_pose(np.asarray(refs["phase"], float)[1:])                     # (K-1, 3) m
     path = staircase_path(poses)
     fb = treat.frame_budget(ps)
@@ -260,7 +265,7 @@ def build_phases(refs: dict, variant: str, expected_boards: np.ndarray, cold: bo
                              poll=treat.make_poll(ctrl, path, stop_arm_at_dose=False),
                              meta={"arm": "comp", "variant": variant, "hw_loop": True},
                              locs_per_partition=lay.n_locs if variant == "partition" else None,
-                             one_shot=mref.one_shot_supported(), stamp=stamp,
+                             one_shot=mref.one_shot_supported(), stamp=stamp, rtt_budget_s=fb["rtt_budget_s"],
                              readback_elements=tuple(map(int, readback_elements)),
                              steer_table_m=np.asarray(lay.locs_m, float) if readback_elements else None)
     loop = session.PhaseSpec("loop", "test", path, [array_io.interrogation_event()], ps["frame_prf_hz"],

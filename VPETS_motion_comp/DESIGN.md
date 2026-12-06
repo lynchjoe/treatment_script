@@ -223,7 +223,9 @@ per site, `<site>_targets.json`:
 `targets.target_at(phase) -> (3,)` interpolates; phase outside [0, 1] is clipped.
 
 **I2 Registration file** (`registration.py` writes). `registration_<HHMMSS>.json`: the commanded cloud
-points in A (m), their located positions in W, T_AW, per-cloud residual (m), RMS.
+points in A (m), their located positions in W, T_AW, per-cloud residual (m), RMS. Before any cloud,
+`registration.py geometry` writes `registration_geometry_<HHMMSS>.json` from the stated probe depth,
++x side and rotation sense (`source` = "stated geometry", T_AW = (I, (0, 0, -depth)), no clouds, no RMS).
 
 **I3 References file** (`references.py` writes, `treat.py` reads). An `.npz` per site and K:
 `wf` (K, n_ch, n_samples) int16, slot k = row k; `threshold` (K,) in the boards' distance units;

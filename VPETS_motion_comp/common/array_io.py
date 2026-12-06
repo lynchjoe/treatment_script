@@ -1058,7 +1058,8 @@ class TransducerSource:
         :param kind: "raw", "live_ref", "live_test", or the multi-reference kinds
             "mref_ref" (capture + load), "mref_check", "comp" (common/mref.py)
         :type kind: str
-        :param program: kind "comp": mref.TreatProgram (its upload runs here, before the build), or a
+        :param program: kind "comp": mref.TreatProgram (its upload, then its preflight, run here
+            before the build), or a
             program with its own ``build(t, name, n_iter, high_ct_allowed)`` used instead of
             mref.build_treat_program (hw_partition_fire.PartitionFireProgram)
         :type program: mref.TreatProgram or None
@@ -1074,6 +1075,8 @@ class TransducerSource:
                 program.validate(int(self.t.nEls), _HIGH_CT_ALLOWED)
                 if program.upload is not None:
                     program.upload(self.t)
+                if getattr(program, "preflight", None) is not None:
+                    program.preflight(self.t)                     # e.g. a pressure's ct check, after the upload
                 build = getattr(program, "build", None)
                 if build is not None:
                     build(self.t, name, n_iter, _HIGH_CT_ALLOWED)
@@ -1413,6 +1416,8 @@ class SyntheticSource:
             program.validate(C.N_ELEMENTS, _HIGH_CT_ALLOWED)
             if program.upload is not None:
                 program.upload(None)                      # synthetic: the steering table is not sent anywhere
+            if getattr(program, "preflight", None) is not None:
+                program.preflight(None)                   # synthetic: the program's stand-in
         self._events[name] = (list(events), prf_hz, n_iter, kind, program)
 
     def board_clock(self, host_t: np.ndarray, rng: np.random.Generator) -> np.ndarray:

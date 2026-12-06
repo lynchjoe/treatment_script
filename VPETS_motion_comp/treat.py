@@ -19,12 +19,24 @@ config.MODE_MREF:
    session that resembles the S3 reference, not the S3 reference itself.
 2. ``treat`` (role "test"): the frame loop of mref.build_treat_program. Per frame::
 
-     boards: interrogation -> ops 3/8: f[0..K-1] per board ---------+
-     host (onDataProcRes): K distances = sum over boards; decide; |  boards hold
-       stamp ONE flag (FIRE=0/1, or RUN=0 once at the end)        |  for the resume
-       + partition k (a) or offset k - home in mm (b)  -> resume <-+
-     boards: if FIRE and RUN: treatment pulse at location s_loop (of partition / + offset)
-             if not FIRE: idle for the same time (the frame period does not depend on the decision)
+     boards: interrogation -> ops 3/8: f[0..K-1] per board ---------+   interrog slot (its minimum)
+     host (onDataProcRes): K distances = sum over boards; decide; |  boards hold   round trip,
+       stamp ONE flag (FIRE=0/1, or RUN=0 once at the end)        |  for the       budgeted as
+       + partition k (a) or offset k - home in mm (b)  -> resume <-+  resume        FRAME_RTT_BUDGET_S
+     boards: if FIRE and RUN: treatment pulse at location s_loop    treat slot = 1 / frame_prf_hz
+               (of partition / + offset)                              - interrog slot - budget
+             else: idle for the same slot (the frame period does not depend on the decision)
+
+   So the frame totals 1 / frame_prf_hz when the round trip equals FRAME_RTT_BUDGET_S, and runs
+   longer by whatever the round trip exceeds it (frame_budget). A VPETS decision is made on every
+   frame. The treatment pulse is ``fireAt(ct=)`` for a charge-time set, ``fireAt(pressure=)`` for a
+   pressure set (each board picks the ct per location; variant ``partition`` only, the boards
+   refuse a pressure with a live offset). A pressure set on the real array needs --power-supply
+   (the boards refuse a pressure fire at the build unless setPowerSupplyVoltage reached them,
+   which TransducerSource.connect does with the supply), and before the build the host queries the
+   charge times of every row of the uploaded table (mref.check_pressure_ct; min / median / max
+   printed and stored as params["treat_ct"]) and applies the house limits to the largest. The
+   synthetic array stands in mref.SYN_CT_CHECK_S.
 
 Fixed dose (D7): the location of frame f is f mod N (the for-loop counter over the cube; I5 keeps
 it across a partition switch: client program_execution_handler.h:1092, :1146 add the partition
@@ -57,7 +69,7 @@ run file are those without it; on, params["steer_readback"] records it and summa
 Hardware needs --array and --robot-host with a real calibration; the HV supply only through
 --power-supply --ps-voltage --ps-current and the typed ENABLE inside the run
 (treatment_script CLAUDE.md 2.1: ask Joseph first, every run). A parameter set whose ``chosen`` is
-False is refused on the real array.
+False is refused on the real array, and so is a pressure set without --power-supply.
 """
 
 from __future__ import annotations
@@ -82,15 +94,19 @@ from common.geometry import R_to_rotvec
 
 EXPERIMENT          = "treat"
 ARMS                = ("none", "gated", "comp")
-DECISION_RULES      = ("table", "argmin")
-DECISION_RULE       = "argmin"                                        # DESIGN.md D11: fire only if the nearest reference is under its own
-                                                                      #   threshold; "table": the nearest among those under (rejected in D11)
+DECISION_RULES      = ("table", "argmin", "ratio")
+DECISION_RULE       = "ratio"                                         # the reference with the smallest distance / threshold, if under 1
+                                                                      #   (thresholds proportional to reference energy: nearest in
+                                                                      #   normalised distance); "argmin": the nearest in raw distance if
+                                                                      #   under its own threshold (D11); "table": the nearest among those under
 
-# ---- treatment parameters, set "cavitate" (PLACEHOLDER, every value) ---------------------------------
-CAV_CHOSEN          = False                                           # True once Joseph has set this block for treatment
-CAV_TREAT_CT_S      = 1.0e-6                                          # s, treatment charge time
+# ---- treatment parameters, set "cavitate" ------------------------------------------------------------
+CAV_CHOSEN          = True                                            # block set by the operator on 2026-12-06: pressure 35 MPa,
+                                                                      #   50 pulses per location, 100 Hz frames, every element
+CAV_TREAT_P_MPA     = 35.0                                            # MPa, focal pressure (fireAt(pressure=): boards pick ct per location)
 CAV_TREAT_ELEMENTS  = tuple(range(C.N_ELEMENTS))                      # every element
-CAV_FRAME_PRF_HZ    = 100.0                                           # Hz, frame rate (interrogation + treatment or idle)
+CAV_FRAME_PRF_HZ    = 100.0                                           # Hz, frame rate: interrogation + round trip + treatment or idle,
+                                                                      #   a VPETS decision every frame (frame_budget)
 CAV_PULSES_PER_LOC  = 50                                              # fires per cube location (fixed dose, D7)
 
 # ---- treatment parameters, set "no_cavitate": the same sequence below cavitation (PLACEHOLDER) -----
@@ -114,9 +130,13 @@ TIME_MARGIN         = 1.5                                             # path len
 STOP_ARM_AT_DOSE    = True                                            # end the arm stream at the next dwell at home once the dose is done
 DWELL_STOP_MARGIN_S = 0.3                                             # s, stop only this far inside a dwell (arm tracking lag ~0.12 s)
 SETTLE_S            = 2.0                                             # s, arm still at home before each phase
-MAX_FRAME_GAP_S     = 0.5                                             # s, longer between results: the backend may have replayed the last
-                                                                      #   resume (client resume timeout >= 2 s, common/mref.py); the run ends, PLACEHOLDER
+MAX_FRAME_GAP_S     = 0.5                                             # s, longer between results (50 frames at 100 Hz): the backend may have
+                                                                      #   replayed the last resume (client resume timeout >= 2 s, common/mref.py);
+                                                                      #   the run ends, PLACEHOLDER
 INTERROG_MARGIN_S   = 20e-6                                           # s, interrogation command = the event's minimum + this, PLACEHOLDER
+FRAME_RTT_BUDGET_S  = 3.6e-3                                          # s, board-to-board round trip at the interrogation's hold, inside the
+                                                                      #   frame: 3.6 ms measured hot (hw_partition_fire, 65 V, 2026-12-06: gap
+                                                                      #   9.03-9.19 ms against 10 ms with a 4.5 ms budget); ~5 ms cold
 
 # ---- steering readback (common/mref.py docstring) ----------------------------------------------
 STEER_READBACK      = False                                           # record each board's applied steering per fired frame (--steer-readback)
@@ -133,8 +153,8 @@ DRY_ARM_NOISE_M     = 10e-6                                           # m, fake-
 FAKE_REF_K_THR      = 3.0                                             # --fake-refs: threshold = mean + this x std
 FAKE_REF_N          = 24                                              # --fake-refs: renders per reference for its threshold
 
-PARAM_SETS = {
-    "cavitate": {"chosen": CAV_CHOSEN, "treat_ct_s": CAV_TREAT_CT_S, "treat_elements": CAV_TREAT_ELEMENTS,
+PARAM_SETS = {                                                        # amplitude: exactly one of treat_ct_s, treat_pressure_mpa
+    "cavitate": {"chosen": CAV_CHOSEN, "treat_pressure_mpa": CAV_TREAT_P_MPA, "treat_elements": CAV_TREAT_ELEMENTS,
                  "frame_prf_hz": CAV_FRAME_PRF_HZ, "pulses_per_loc": CAV_PULSES_PER_LOC},
     "no_cavitate": {"chosen": NOCAV_CHOSEN, "treat_ct_s": NOCAV_TREAT_CT_S, "treat_elements": NOCAV_TREAT_ELEMENTS,
                     "frame_prf_hz": NOCAV_FRAME_PRF_HZ, "pulses_per_loc": NOCAV_PULSES_PER_LOC},
@@ -437,7 +457,10 @@ class Controller:
         else:
             nearest = int(np.argmin(d))
             under = d < self.thr
-            if self.rule == "argmin" or self.arm == "gated":
+            if self.rule == "ratio":
+                best = int(np.argmin(d / self.thr))
+                selected = best if under[best] else -1
+            elif self.rule == "argmin" or self.arm == "gated":
                 selected = nearest if under[nearest] else -1
             else:
                 selected = int(np.argmin(np.where(under, d, np.inf))) if under.any() else -1
@@ -671,30 +694,50 @@ def make_poll(ctrl: Controller, trajectory, stop_arm_at_dose: bool = STOP_ARM_AT
 
 
 # ---- planning ------------------------------------------------------------------------------------
-def frame_budget(ps: dict, event: array_io.EventSpec | None = None) -> dict:
-    """The frame: the interrogation command at its minimum (+ INTERROG_MARGIN_S), so the treatment
-    pulse follows the measurement as closely as the host turnaround allows; the rest of the
-    period comes after the treatment pulse (or idles on a withheld frame).
+def treat_amplitude(ps: dict) -> dict:
+    """The treatment amplitude of a parameter set: exactly one of a charge time and a pressure.
+
+    :param ps: PARAM_SETS entry
+    :type ps: dict
+    :returns: {"treat_ct_s": s or None, "treat_pressure_mpa": MPa or None}
+    :rtype: dict
+    :raises ValueError: both or neither given
+    """
+    ct, p = ps.get("treat_ct_s"), ps.get("treat_pressure_mpa")
+    if (ct is None) == (p is None):
+        raise ValueError("a parameter set gives exactly one of treat_ct_s and treat_pressure_mpa")
+    return {"treat_ct_s": None if ct is None else float(ct), "treat_pressure_mpa": None if p is None else float(p)}
+
+
+def frame_budget(ps: dict, event: array_io.EventSpec | None = None, rtt_budget_s: float = FRAME_RTT_BUDGET_S) -> dict:
+    """The frame, 1 / frame_prf_hz in total: the interrogation command at its minimum (+
+    INTERROG_MARGIN_S), so the treatment pulse follows the measurement as closely as the host
+    turnaround allows; the round trip budget (the boards hold for the resume); the treatment (or
+    idle) slot, the rest. A round trip over the budget lengthens the frame by the excess.
 
     :param ps: parameter set
     :type ps: dict
     :param event: interrogation (None: array_io.interrogation_event())
     :type event: EventSpec or None
-    :returns: frame period, interrogation and treatment slots, s
+    :param rtt_budget_s: round trip budgeted inside the frame, s
+    :type rtt_budget_s: float
+    :returns: frame_period_s, interrog_slot_s, rtt_budget_s, treat_slot_s, s
     :rtype: dict
-    :raises ValueError: the frame period leaves no time after the interrogation
+    :raises ValueError: the frame period leaves no treatment slot after the interrogation and the budget
     """
     event = event or array_io.interrogation_event()
     T = 1.0 / ps["frame_prf_hz"]
     ti = event.min_duration_s + INTERROG_MARGIN_S
-    if T - ti <= 0:
-        raise ValueError(f"frame period {T * 1e3:.3f} ms <= interrogation {ti * 1e3:.3f} ms")
-    return {"frame_period_s": T, "treat_slot_s": T - ti, "interrog_slot_s": ti}
+    slot = T - ti - rtt_budget_s
+    if slot <= 0:
+        raise ValueError(f"frame period {T * 1e3:.3f} ms <= interrogation {ti * 1e3:.3f} ms + round-trip budget "
+                         f"{rtt_budget_s * 1e3:.3f} ms: no treatment slot")
+    return {"frame_period_s": T, "interrog_slot_s": ti, "rtt_budget_s": float(rtt_budget_s), "treat_slot_s": slot}
 
 
 def treat_breaths(arm: str, ps: dict, n_locs: int, period_s: float = BR.RESP_PERIOD_S, frac: float = 1.0) -> int:
     """Breaths of the treatment path: expected treatment time (N x PULSES_PER_LOC fires at the frame
-    rate and DUTY_GUESS[arm]) x TIME_MARGIN.
+    rate, 1 / frame_prf_hz for the whole frame (frame_budget), and DUTY_GUESS[arm]) x TIME_MARGIN.
 
     :param arm: arm
     :type arm: str
@@ -716,8 +759,8 @@ def treat_breaths(arm: str, ps: dict, n_locs: int, period_s: float = BR.RESP_PER
 def build_phases(refs: dict, arm: str, variant: str, ps: dict, expected_boards: np.ndarray,
                  breaths: int | None = None, cube_m: np.ndarray | None = None, rule: str = DECISION_RULE,
                  initial_counts: np.ndarray | None = None, one_shot: bool | None = None,
-                 boards_confirmed: bool = False, stamp: bool | None = None, readback_elements: tuple = ()
-                 ) -> tuple[list[session.PhaseSpec], dict, Controller]:
+                 boards_confirmed: bool = False, stamp: bool | None = None, readback_elements: tuple = (),
+                 ps_voltage: float | None = None) -> tuple[list[session.PhaseSpec], dict, Controller]:
     """The capture and treatment phases for one arm, plus params for the run file.
 
     :param refs: I3 dict (load_refs / fake_references)
@@ -748,10 +791,19 @@ def build_phases(refs: dict, arm: str, variant: str, ps: dict, expected_boards: 
     :param readback_elements: steering readback on these elements, one per board (readback_elements());
         () = off: no readback receive and no params entry
     :type readback_elements: tuple of int
+    :param ps_voltage: supply voltage, V; a pressure set's charge-time check on the real array
+        runs at it (ct_preflight; None: refused there)
+    :type ps_voltage: float or None
     :returns: (phases, params, controller)
     :rtype: tuple
+    :raises ValueError: a pressure set with variant "offset" (TreatProgram docstring), or a layout
+        or frame the boards would refuse
     """
     ev = array_io.interrogation_event()
+    amp = treat_amplitude(ps)
+    if amp["treat_pressure_mpa"] is not None and variant == "offset":
+        raise ValueError("a pressure parameter set needs variant 'partition': the boards refuse fireAt(pressure=) "
+                         "with a live offset (common/mref.py TreatProgram)")
     home = refs["target_A_m"][0]                                                          # (3,) m, slot 0 = rest
     lay = steering.layout(variant, refs["target_A_m"], home, cube_m)
     if variant == "partition" and len(lay.locs_m) != lay.K * lay.n_locs:
@@ -766,13 +818,14 @@ def build_phases(refs: dict, arm: str, variant: str, ps: dict, expected_boards: 
     cap_tr = BR.resp_trajectory(cycles=CAPTURE_BREATHS, seed=CAPTURE_VAR_SEED)
     tr = BR.resp_trajectory(cycles=n_breaths, seed=TREAT_VAR_SEED)
     fb = frame_budget(ps)
-    prog = mref.TreatProgram(ev, lay.n_locs, fb["frame_period_s"], fb["treat_slot_s"], ps["treat_ct_s"],
+    prog = mref.TreatProgram(ev, lay.n_locs, fb["frame_period_s"], fb["treat_slot_s"], amp["treat_ct_s"],
                              tuple(ps["treat_elements"]), variant == "offset", ctrl,
                              upload=lambda t: steering.upload(t, lay) if t is not None else None,
                              poll=make_poll(ctrl, tr), meta={"arm": arm, "variant": variant},
                              locs_per_partition=lay.n_locs if variant == "partition" else None,
                              one_shot=mref.one_shot_supported() if one_shot is None else bool(one_shot),
-                             stamp=stamp)
+                             stamp=stamp, rtt_budget_s=fb["rtt_budget_s"],
+                             treat_pressure_mpa=amp["treat_pressure_mpa"])
     if readback_elements:
         prog.readback_elements, prog.steer_table_m = tuple(map(int, readback_elements)), np.asarray(lay.locs_m, float)
     phases = [session.PhaseSpec("capture", "reference", cap_tr, [ev], CAPTURE_PRF_HZ, mode=C.MODE_MREF,
@@ -797,7 +850,45 @@ def build_phases(refs: dict, arm: str, variant: str, ps: dict, expected_boards: 
                                                "amp_scale_range", "period_scale_range")}}
     if readback_elements:
         params["steer_readback"] = readback_params(prog)
+    if amp["treat_pressure_mpa"] is not None:
+        prog.preflight = ct_preflight(prog, lay, ps_voltage, params)
     return phases, params, ctrl
+
+
+def ct_preflight(prog: mref.TreatProgram, lay: steering.Layout, ps_voltage: float | None, params: dict):
+    """The pressure set's charge-time check (TreatProgram.preflight: the source runs it after the
+    steering upload, before the build). Real array: mref.check_pressure_ct over every row of the
+    uploaded partition table (partition x location) at ``ps_voltage``, printed; synthetic (t None):
+    mref.SYN_CT_CHECK_S stands in. Either way ct_max_s is set on the program, the result stored in
+    params["treat_ct"] (session.run re-writes the params after the prepares), and the house limits
+    applied to the largest (the --allow-high-ct state of array_io).
+
+    :param prog: the treatment program (pressure set)
+    :type prog: mref.TreatProgram
+    :param lay: its steering layout
+    :type lay: steering.Layout
+    :param ps_voltage: supply voltage, V (None: refused on the real array)
+    :type ps_voltage: float or None
+    :param params: the run's treat params, given "treat_ct"
+    :type params: dict
+    :returns: preflight(t)
+    :rtype: callable
+    """
+    def preflight(t) -> None:
+        if t is None:
+            info = {"ct_max_s": mref.SYN_CT_CHECK_S, "pressure_mpa": prog.treat_pressure_mpa,
+                    "source": "mref.SYN_CT_CHECK_S (synthetic: no pressure model)"}
+        else:
+            if ps_voltage is None:
+                raise ValueError("a pressure set's charge-time check needs the supply voltage (--power-supply "
+                                 "--ps-voltage)")
+            info = mref.check_pressure_ct(t, lay.locs_m, lay.n_locs, prog.treat_pressure_mpa, ps_voltage,
+                                          prog.treat_elements, group="partition")
+            mref.print_ct(info)
+        prog.ct_max_s = float(info["ct_max_s"])
+        params["treat_ct"] = info
+        prog.validate(C.N_ELEMENTS if t is None else int(t.nEls), array_io._HIGH_CT_ALLOWED, require_ct=True)
+    return preflight
 
 
 # ---- steering readback ------------------------------------------------------------------------------
@@ -1246,8 +1337,13 @@ def print_plan(refs: dict, arm: str, variant: str, ps: dict, breaths: int | None
           f"variant {variant}: {len(lay.locs_m)} uploaded")
     print(f"capture: {CAPTURE_BREATHS} breaths, {cap.duration_s:.1f} s, {n_cap} pulses at {CAPTURE_PRF_HZ:g} Hz "
           f"(board fits {array_io.board_max_iterations([ev])})")
+    amp = treat_amplitude(ps)
     print(f"frame: {fb['frame_period_s'] * 1e3:.2f} ms = interrogation {fb['interrog_slot_s'] * 1e3:.2f} ms "
-          f"(needs {ev.min_duration_s * 1e3:.2f}) + treatment {fb['treat_slot_s'] * 1e3:.2f} ms; + host turnaround")
+          f"(needs {ev.min_duration_s * 1e3:.2f}) + round-trip budget {fb['rtt_budget_s'] * 1e3:.2f} ms + treatment "
+          f"{fb['treat_slot_s'] * 1e3:.2f} ms; longer by any round trip over the budget")
+    print("treatment pulse: " + (f"{amp['treat_pressure_mpa']:g} MPa (boards pick the ct per location; checked on "
+                                 "the array before the build)" if amp["treat_pressure_mpa"] is not None else
+                                 f"ct {amp['treat_ct_s'] * 1e6:.3f} us") + f", {len(ps['treat_elements'])} elements")
     print(f"dose: {ps['pulses_per_loc']} per location, {fires} fires; at {ps['frame_prf_hz']:g} Hz and duty "
           f"{DUTY_GUESS[arm]:g}: ~{fires / ps['frame_prf_hz'] / DUTY_GUESS[arm]:.0f} s")
     print(f"treatment path: {n_b} breaths, {tr.duration_s:.0f} s (x{TIME_MARGIN:g} margin); peak speed "
@@ -1307,6 +1403,14 @@ def main(argv: list[str] | None = None) -> str | None:
         if args.params == "cavitate" and not probe["confirmed"]:
             ap.error(f"cavitating run refused: no hw_oneshot.py record confirms these boards clear FIRE "
                      f"({probe['reason']}; {probe['path']}). Run hw_oneshot.py --array first, today.")
+    if treat_amplitude(ps)["treat_pressure_mpa"] is not None:
+        if args.variant == "offset":
+            ap.error(f"parameter set {args.params!r} fires by pressure: variant 'partition' only (the boards refuse "
+                     "fireAt(pressure=) with a live offset)")
+        if devices.real_array and not devices.use_power_supply:
+            ap.error(f"parameter set {args.params!r} fires by pressure: the boards build fireAt(pressure=) only "
+                     "after setPowerSupplyVoltage, so it needs --power-supply --ps-voltage --ps-current "
+                     "(no cold supply path in treat.py)")
     if devices.arm_host is None:
         devices.fake_arm = {"noise_m": DRY_ARM_NOISE_M}
     if args.refs is not None:
@@ -1345,7 +1449,8 @@ def main(argv: list[str] | None = None) -> str | None:
               f"({resume['prev_suspect_fires']} on suspect frames)", flush=True)
     phases, params, ctrl = build_phases(refs, args.arm, args.variant, ps, np.unique(channels.board), args.breaths,
                                         initial_counts=seed, boards_confirmed=probe["confirmed"],
-                                        readback_elements=readback_elements(channels) if args.steer_readback else ())
+                                        readback_elements=readback_elements(channels) if args.steer_readback else (),
+                                        ps_voltage=devices.ps_voltage)
     params.update(site=args.site, param_set=args.params, one_shot_probe=probe)
     if resume is not None:
         params["resume"] = resume

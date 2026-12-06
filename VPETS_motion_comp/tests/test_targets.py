@@ -39,12 +39,16 @@ def truth_disp_m(k):
 
 
 def site_export(tmp_path, x_positive="left", flip_y=True, use_end_frames=True, scale=None, name="site1",
-                skip_at=None, arm_run=None, dt_s=0.025):
-    """pigMotion session of the site's clips, fused and exported by pigMotion itself -> csv path."""
+                skip_at=None, arm_run=None, dt_s=0.025, click_of=None, clips=None):
+    """pigMotion session of the site's clips, fused and exported by pigMotion itself -> csv path.
+    ``click_of(k, angle) -> (x, y)`` replaces the clicks of HOME_W_M + truth_disp_m(k); ``clips``:
+    video paths already made (another segmentation of the same clips)."""
     d = str(tmp_path / f"ge_{name}")
-    paths = TR.make_clips(d, name, n_frame=L, dt_s=dt_s, skip_at=skip_at, arm_run=arm_run)
+    os.makedirs(d, exist_ok=True)
+    paths = clips or TR.make_clips(d, name, n_frame=L, dt_s=dt_s, skip_at=skip_at, arm_run=arm_run)
     x_sign = -1 if x_positive == "left" else 1
-    ck = {a: {k: TR.clicks_for(HOME_W_M + truth_disp_m(k), a, x_sign, flip_y) for k in range(L)} for a in TR.ANGLES}
+    click_of = click_of or (lambda k, a: TR.clicks_for(HOME_W_M + truth_disp_m(k), a, x_sign, flip_y))
+    ck = {a: {k: click_of(k, a) for k in range(L)} for a in TR.ANGLES}
     sd = TR.session_dict(paths, ck, x_positive, flip_y, start=0, end=L - 1, frame_count=L, fps=25.0,
                          smoothing=0.0, scale=scale)
     sd["use_end_frames"] = use_end_frames
@@ -418,3 +422,98 @@ def test_check_clips_reads_the_after_transfer_link(tmp_path):
     assert not any("NOT checked" in w for w in warn)
     with pytest.raises(ValueError, match="ONE breath"):
         TG.check_clips({"videos": [{"path": mp4, "start": 0, "end": 20, "angle_deg": 20.0}]})
+
+
+# ---- a stated-geometry I2 (no clouds) ----------------------------------------------------------
+GEO_DEPTH_MM = 60.0                      # mm, inside the test box's 80 mm with the 8 mm depth excursion
+
+
+@needs_pigmotion
+@pytest.mark.parametrize("sigma", [1, -1])
+def test_geometric_I2_targets_and_arm_check(tmp_path, sigma):
+    """A fiducial at the array origin moving by truth_disp_m(k) in A, clicked on the stated bench
+    (test_registration.clicks_from_A), comes out at those A targets through a geometric I2, and the
+    arm check against an arm that made exactly that motion shows no as-used error. A session labelled
+    with the other flip_y is refused by both, naming what the file assumed."""
+    flip_y, move_s = sigma == -1, 1.0
+    click = lambda k, a, s=sigma: TR.clicks_from_A(truth_disp_m(k), a, "left", s, GEO_DEPTH_MM)
+    d = tmp_path / "ge_geo"
+    os.makedirs(d)
+    for a in TR.ANGLES:
+        t, p, _ = arm_log_of(lambda ph: truth_disp_m(np.asarray(ph) * (L - 1)), move_s, cycles=3, seed=int(a))
+        arm_run_file(os.path.join(d, f"s2_{a:g}.h5"), False, move_s, a, arm_log=(t, p), cycles=3)
+    csv = site_export(tmp_path, "left", flip_y, name="geo", arm_run="s2_{a:g}.h5", click_of=click)
+    reg = REG.write_registration(REG.geometric_registration(GEO_DEPTH_MM, "left", flip_y), str(tmp_path / "reg"))
+    tg = TG.build_targets("geo", csv, reg)
+    np.testing.assert_allclose(tg["target_A_m"], truth_disp_m(np.arange(L)), atol=2e-6)
+    np.testing.assert_allclose(tg["home_A_m"], 0.0, atol=1e-9)
+    assert tg["registration_source"] == REG.SOURCE_GEOMETRY and tg["registration_rms_m"] is None
+    assert tg["source"]["registration_stated"]["origin_depth_mm"] == GEO_DEPTH_MM
+    back = TG.read_targets(TG.write_targets(tg, str(tmp_path / "out")))
+    assert back["registration_source"] == REG.SOURCE_GEOMETRY and back["registration_rms_m"] is None
+    res = TG.compare_with_arm("geo", csv, registration_path=reg)
+    assert res["registration"]["source"] == REG.SOURCE_GEOMETRY and res["registration"]["rms_m"] is None
+    assert res["as_used"]["rms_m"] < 0.1e-3 and res["registration"]["angle_to_T_AW_deg"] < 0.3
+    two = TG.compare_with_arm("geo", [csv, csv], registration_path=reg)                 # midpoint of one export twice
+    assert two["as_used"]["rms_m"] == pytest.approx(res["as_used"]["rms_m"]) and two["midpoint"]["spread_rms_m"] == 0
+    assert [e["rms_m"] for e in two["as_used_exports"]] == pytest.approx([res["as_used"]["rms_m"]] * 2)
+    assert TG.main(["arm-check", "--site", "geo", "--csv", csv, "--registration", reg,
+                    "--out-dir", str(tmp_path / "out")]) == 0
+    assert TG.main(["--site", "geo3", "--csv", csv, "--registration", reg, "--out-dir", str(tmp_path / "out")]) == 0
+    other = REG.write_registration(REG.geometric_registration(GEO_DEPTH_MM, "left", not flip_y), str(tmp_path / "r2"))
+    for call in (lambda: TG.build_targets("geo2", csv, other),
+                 lambda: TG.compare_with_arm("geo2", csv, registration_path=other)):
+        with pytest.raises(ValueError, match="relabel") as ei:
+            call()
+        assert f"image left (x_sign -1), flip_y {not flip_y} (stated geometry)" in str(ei.value)
+
+
+# ---- home at the focus; the midpoint of several segmentations ----------------------------------------
+def warped_clicks(a_warp, x_sign=-1, flip_y=True):
+    """Clicks of the truth on a warped timing k' = (L-1) (u + a_warp sin(pi u)), u = k / (L-1): the
+    endpoints stay put, the marked breath runs early (a_warp > 0) or late (< 0) in between."""
+    def click(k, a):
+        u = k / (L - 1)
+        return TR.clicks_for(HOME_W_M + truth_disp_m((L - 1) * (u + a_warp * np.sin(np.pi * u))), a, x_sign, flip_y)
+    return click
+
+
+@needs_pigmotion
+def test_midpoint_of_two_segmentations_and_home_at_focus(tmp_path, capsys):
+    """Opposite timing errors average to nearer the truth; the record names both sources with sha256,
+    their peaks and the spread; home-at-focus puts home at 0 with target = R_AW d_W; one --csv is the
+    single-export file; exports in different W labellings are refused."""
+    T = TR.true_T(1.0)
+    reg = registration_file(tmp_path, T)
+    clips = TR.make_clips(str(tmp_path / "ge_shared"), "shared", n_frame=L, dt_s=0.025)
+    early = site_export(tmp_path, name="early", click_of=warped_clicks(0.04), clips=clips)
+    late = site_export(tmp_path, name="late", click_of=warped_clicks(-0.04), clips=clips)
+    truth_A = REG.apply_T(T, HOME_W_M + truth_disp_m(np.arange(L)))                    # (L, 3) m
+    err = lambda tg: float(np.sqrt(np.mean(np.sum((tg["target_A_m"] - truth_A) ** 2, axis=1))))
+    one, two = TG.build_targets("e", early, reg), TG.build_targets("l", late, reg)
+    mid = TG.build_targets("m", [early, late], reg)
+    assert err(mid) < 0.5 * min(err(one), err(two))
+    assert "midpoint" not in one and one["home_source"] == "clicks"                     # single export: as before
+    rec = mid["midpoint"]
+    assert [os.path.basename(e["csv"]) for e in rec["exports"]] == ["early.csv", "late.csv"]
+    assert all(len(e["csv_sha256"]) == len(e["json_sha256"]) == 64 for e in rec["exports"])
+    assert rec["spread_rms_m"] > 0 and rec["spread_max_m"] >= rec["spread_rms_m"]
+    np.testing.assert_allclose(mid["home_A_m"], REG.apply_T(T, HOME_W_M), atol=2e-6)   # mean of the k = 0 homes
+    foc = TG.build_targets("f", [early, late], reg, home_at_focus=True)
+    assert foc["home_source"] == "array_focus" and np.allclose(foc["home_A_m"], 0.0, atol=1e-12)
+    np.testing.assert_allclose(foc["target_A_m"], mid["target_A_m"] - mid["home_A_m"], atol=1e-9)
+    np.testing.assert_allclose(foc["target_A_m"][[0, -1]], 0.0, atol=1e-9)
+    back = TG.read_targets(TG.write_targets(foc, str(tmp_path / "out")))
+    assert back["home_source"] == "array_focus" and back["midpoint"]["exports"][1]["L"] == L
+    assert TG.main(["--site", "cli", "--csv", early, "--csv", late, "--registration", reg, "--home-at-focus",
+                    "--out-dir", str(tmp_path / "out")]) == 0
+    out = capsys.readouterr().out
+    assert "array_focus" in out and "midpoint of 2 exports" in out
+    right = site_export(tmp_path, "right", True, name="right", click_of=warped_clicks(0.0, x_sign=1), clips=clips)
+    with pytest.raises(ValueError, match="x_sign, flip_y"):
+        TG.build_targets("x", [early, right], reg)
+    other = site_export(tmp_path, name="other")                                          # other videos
+    with pytest.raises(ValueError, match="different videos"):
+        TG.build_targets("x", [early, other], reg)
+    with pytest.raises(ValueError, match="one per CSV"):
+        TG.build_targets("x", [early, late], reg, json_path=[early.replace(".csv", ".json")])

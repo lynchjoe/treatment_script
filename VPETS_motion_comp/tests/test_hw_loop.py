@@ -167,7 +167,7 @@ def treat_program(variant, readback=(), one_shot=False, stamp=False):
     return mref.TreatProgram(array_io.interrogation_event(), lay.n_locs, fb["frame_period_s"], fb["treat_slot_s"],
                              0.2e-6, tuple(range(C.N_ELEMENTS)), variant == "offset", None,
                              locs_per_partition=lay.n_locs if variant == "partition" else None,
-                             one_shot=one_shot, stamp=stamp, **kw)
+                             one_shot=one_shot, stamp=stamp, rtt_budget_s=fb["rtt_budget_s"], **kw)
 
 
 def calls_of(prog):
@@ -182,7 +182,9 @@ def calls_of(prog):
 def test_readback_off_builds_the_program_without_it(variant, one_shot, stamp, channels_small):
     """Against the calls of the builder before the readback existed (commit b3baba9), recorded in
     tests/data/treat_program_off_calls.json. Regenerate only for an intended change to the
-    interrogation or the frame program, by running this same build on that change's parent."""
+    interrogation or the frame program, by running this same build on that change's parent.
+    Regenerated once since, for the round trip moved inside the frame (treat.FRAME_RTT_BUDGET_S):
+    the treat and idle at_sec went 9.76 -> 6.16 ms, nothing else changed."""
     with open(REF_CALLS) as f:
         ref = json.load(f)[f"{variant}_oneshot{int(one_shot)}_stamp{int(stamp)}"]
     t = fire_clouds.DryTransducer()

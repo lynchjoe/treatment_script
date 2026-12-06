@@ -679,10 +679,10 @@ def run(experiment: str, phases: list[PhaseSpec], devices: Devices, calibration_
         dev_desc["supply_off_confirmed"] = True
     if devices.real:
         claim_real_device_run(f"{experiment} -> {out_path}")
-    writer = runfile.RunWriter(out_path, experiment=experiment, params={
-        "phases": {ph.name: {"role": ph.role, "prf_hz": ph.prf_hz, **plans[ph.name]} for ph in phases},
-        **(params or {}), "settings": settings.active()}, calibration=cal, channels=channels,
-        devices=dev_desc)
+    run_params = {"phases": {ph.name: {"role": ph.role, "prf_hz": ph.prf_hz, **plans[ph.name]} for ph in phases},
+                  **(params or {}), "settings": settings.active()}
+    writer = runfile.RunWriter(out_path, experiment=experiment, params=run_params, calibration=cal,
+                               channels=channels, devices=dev_desc)
     writer.set_json_attr("timing", timing)
     if arm_only:
         source = NullSource()
@@ -704,6 +704,7 @@ def run(experiment: str, phases: list[PhaseSpec], devices: Devices, calibration_
             if pl["kind"] != "none":
                 kw = {"program": ph.program} if ph.program is not None else {}
                 source.prepare(pl["program"], ph.events, ph.prf_hz, pl["n_per"], kind=pl["kind"], **kw)
+        writer.set_json_attr("params", run_params)                    # a program's preflight may add to params
         with arm_io.open_arm(devices.arm_host, fake_kwargs=devices.fake_arm) as arm:
             guard.on_hard_exit = lambda: (source.hv_off(), arm.stop())
             try:

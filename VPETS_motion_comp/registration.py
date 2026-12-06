@@ -1,4 +1,5 @@
-"""S1: the rigid registration T_AW (pigMotion world W -> array frame A) from cavitation clouds.
+"""S1: the rigid registration T_AW (pigMotion world W -> array frame A) from cavitation clouds,
+or from stated probe geometry before any cloud is fired.
 
 Clouds are fired at commanded points in A (CLOUD_POINTS_A_MM, DESIGN.md S1) and imaged at the
 pigMotion probe angles (``ge_capture.py stills``). The commanded points are read from the
@@ -61,6 +62,24 @@ Degenerate cloud sets. Three or more clouds on one line leave the rotation about
 best-fit line by at least COLLINEAR_MIN_M (RMS distance from it, = second singular value of the
 centred points / sqrt(n)). Any one of the seven default clouds can be lost and the rest still pass.
 
+Stated geometry (``geometric_registration``, the ``geometry`` subcommand). Before any cloud, an I2
+file can be written from the bench as stated: the probe's depth axis lies on the array z axis looking
+along A +z (PROBE_AXIS_A) and the probe rotates about it; the array origin is on that axis at depth D
+below the probe face; at angle 0 the image side labelled +x in pigMotion points along A +x; and at
+90 deg that side points along A +y (flip_y off) or A -y (flip_y on). In W as defined above, u is the
+displacement towards the +x-labelled side whichever side that is (x_sign absorbs it; pigMotion
+README: "the +x label ... sets the sign of image-right"), so W +x = a_0 = A +x for either label side;
+W +z = depth = A +z; and with flip_y matching the rotation sense, a_90 = (0, s, 0) is the labelled
+side at 90 deg, so W +y = A +y. Hence R = I and, since the array origin is W (0, 0, D),
+t = (0, 0, -D). The file records ``source`` = SOURCE_GEOMETRY, the stated numbers, no clouds and no
+RMS; ``axis_offset_mm_applied`` is 0 (the rotation axis at the probe-face centre). A lateral offset
+of the array origin from the rotation axis would only add -(o_x, o_y) to t, but the stated bench has
+none and nothing measures it, so it is not offered. What this file cannot know: a holder that is
+tilted or off-axis, a depth that is not D, or a rotation sense stated wrongly (W then mirrored
+against A). The cloud registration measures all of these; a geometric I2 assumes them away.
+``refusals`` skips the collinearity check for it (no clouds) and checks only that T_AW's rotation
+is proper and keeps W depth on PROBE_AXIS_A's side.
+
 Units: files hold metres (``_m``); clicks and geometry are worked in mm and converted.
 
 Run::
@@ -69,6 +88,7 @@ Run::
                            --cloud c0=PATH --cloud xp=PATH --cloud xn=PATH --cloud yp=PATH --cloud yn=PATH \
                            --cloud zp=PATH --cloud zn=PATH
     python registration.py ... --fit axis --apply-axis-offset
+    python registration.py geometry --origin-depth-mm 77.5 --x-positive left --no-flip-y [--out-dir DIR]
 """
 
 from __future__ import annotations
@@ -107,6 +127,8 @@ VIEW_RESIDUAL_WARN_MM = 1.0                               # mm, one view's later
 GEOMETRY_RTOL       = 1e-6                                # sidecars of one session must agree to this
 
 SCHEMA              = "VPETS_motion_comp/registration/1"
+SOURCE_CLOUDS       = "clouds"                            # I2 ``source``: fitted to fired clouds (absent in older files)
+SOURCE_GEOMETRY     = "stated geometry"                   # I2 ``source``: written from the stated bench, no clouds
 
 
 # ---- pigMotion files ---------------------------------------------------------------
@@ -413,12 +435,23 @@ def line_spread_m(P_A: np.ndarray) -> float:
 def refusals(reg: dict) -> list[str]:
     """Conditions under which an I2 registration must not be used (module docstring).
 
-    :param reg: register output or read_registration output
+    :param reg: register, geometric_registration or read_registration output
     :type reg: dict
     :returns: reasons, empty when usable
     :rtype: list[str]
     """
     out = []
+    src = reg.get("source", SOURCE_CLOUDS)
+    if src == SOURCE_GEOMETRY:
+        # no clouds: collinearity and the free-fit axis angle do not exist; judge T_AW's rotation itself
+        R = np.asarray(reg["T_AW"], float)[:3, :3]
+        if not np.allclose(R.T @ R, np.eye(3), atol=1e-9) or np.linalg.det(R) < 0:
+            out.append("T_AW's rotation is not a proper rotation (W mirrored against A, or the file was edited)")
+        elif _axis_angle_deg(R) > MIRROR_REFUSE_DEG:
+            out.append(f"T_AW puts W depth {_axis_angle_deg(R):.1f} deg from PROBE_AXIS_A (> {MIRROR_REFUSE_DEG:g})")
+        return out
+    if src != SOURCE_CLOUDS:
+        return [f"unknown registration source {src!r}"]
     P_A = np.array([c["commanded_A_m"] for c in reg["clouds"]], float)        # (n, 3) m
     if len(P_A) < 3 or line_spread_m(P_A) < COLLINEAR_MIN_M:
         out.append(f"commanded clouds are collinear or too few ({len(P_A)} clouds, spread off their line "
@@ -484,7 +517,7 @@ def register(clouds: list[dict], fit: str = "free", apply_axis_offset: bool = Fa
     g0 = geoms[0]
     out = {
         "schema": SCHEMA, "created": datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
-        "fit": fit, "T_AW": use["T"], "rms_m": use["rms"], "max_residual_m": float(np.linalg.norm(use["res"], axis=1).max()),
+        "source": SOURCE_CLOUDS, "fit": fit, "T_AW": use["T"], "rms_m": use["rms"], "max_residual_m": float(np.linalg.norm(use["res"], axis=1).max()),
         "T_AW_free": fits["free"]["T"], "rms_free_m": fits["free"]["rms"],
         "T_AW_axis": fits["axis"]["T"], "rms_axis_m": fits["axis"]["rms"],
         "probe_axis_A": list(PROBE_AXIS_A), "probe_axis_angle_free_deg": fits["free"]["axis_deg"],
@@ -506,10 +539,67 @@ def register(clouds: list[dict], fit: str = "free", apply_axis_offset: bool = Fa
     return out
 
 
-def write_registration(reg: dict, out_dir: str) -> str:
-    """Write I2 as ``registration_<HHMMSS>.json`` (``_<k>`` if that exists; never overwrites).
+def geometric_registration(origin_depth_mm: float, x_positive: str, flip_y: bool) -> dict:
+    """I2 content from the stated bench geometry, no clouds (module docstring, "Stated geometry"):
+    T_AW = (R = I, t = (0, 0, -origin_depth_mm)).
 
-    :param reg: register output
+    :param origin_depth_mm: depth of the array origin (geometric focus) below the probe face, on the
+        probe's rotation axis
+    :type origin_depth_mm: float, mm
+    :param x_positive: image side labelled +x in pigMotion, the side that points along A +x at 0 deg
+    :type x_positive: str, "left" or "right"
+    :param flip_y: pigMotion flip_y that matches the probe's rotation sense: True when, at 90 deg, the
+        +x-labelled side points along A -y
+    :type flip_y: bool
+    :returns: I2 dict (numpy arrays inside; write_registration serialises)
+    :rtype: dict
+    :raises ValueError: x_positive not left/right, a depth that is not finite and positive, or
+        PROBE_AXIS_A not A +z (R = I relies on it)
+    """
+    if x_positive not in ("left", "right"):
+        raise ValueError(f"x_positive {x_positive!r}: 'left' or 'right'")
+    if not (np.isfinite(origin_depth_mm) and origin_depth_mm > 0):
+        raise ValueError(f"origin depth {origin_depth_mm} mm: must be finite and > 0")
+    if not np.allclose(PROBE_AXIS_A, (0.0, 0.0, 1.0)):
+        raise ValueError(f"PROBE_AXIS_A = {PROBE_AXIS_A}: the stated geometry (R = I) assumes the probe looks along A +z")
+    T = homogeneous(np.eye(3), np.array([0.0, 0.0, -origin_depth_mm * 1e-3]))          # (4, 4) m
+    x_sign = -1 if x_positive == "left" else 1
+    return {
+        "schema": SCHEMA, "created": datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
+        "source": SOURCE_GEOMETRY, "T_AW": T, "rms_m": None, "probe_axis_A": list(PROBE_AXIS_A),
+        "stated": {"origin_depth_mm": float(origin_depth_mm), "x_positive": x_positive, "flip_y": bool(flip_y),
+                   "meaning": "probe depth axis on the array z axis looking along A +z, rotating about it; array "
+                              "origin on that axis origin_depth_mm below the probe face; at 0 deg the image side "
+                              "labelled +x (x_positive) points along A +x; at 90 deg it points along A -y if "
+                              "flip_y else A +y; no lateral offset of the array origin from the rotation axis"},
+        "limits": "not measured: a tilted or off-axis holder, a wrong depth, or a wrongly stated rotation sense "
+                  "goes undetected; the cloud registration measures them",
+        "W": {"x_sign": x_sign, "flip_y": bool(flip_y),
+              "origin": "probe rotation axis at the probe face: GE lateral axis_offset_mm_applied, depth 0",
+              "axis_offset_mm_applied": 0.0, "axis_offset_mm_fitted": None,
+              "axes": "pigMotion: z = depth, lateral a_i = (cos t, s sin t)"},
+        "warnings": [],
+    }
+
+
+def w_labelling(reg: dict) -> str:
+    """The pigMotion labelling an I2 file's W assumes, in the operator's terms (for refusal messages).
+
+    :param reg: register, geometric_registration or read_registration output
+    :type reg: dict
+    :rtype: str
+    """
+    side = "left" if reg["W"]["x_sign"] == -1 else "right"
+    src = reg.get("source", SOURCE_CLOUDS)
+    return (f"+x labelled on the image {side} (x_sign {reg['W']['x_sign']:+d}), flip_y {bool(reg['W']['flip_y'])}"
+            f" ({src})")
+
+
+def write_registration(reg: dict, out_dir: str) -> str:
+    """Write I2 as ``registration_<HHMMSS>.json``, or ``registration_geometry_<HHMMSS>.json`` for a
+    stated-geometry file (``_<k>`` if that exists; never overwrites).
+
+    :param reg: register or geometric_registration output
     :type reg: dict
     :param out_dir: directory (created if missing)
     :type out_dir: str
@@ -517,7 +607,8 @@ def write_registration(reg: dict, out_dir: str) -> str:
     :rtype: str
     """
     os.makedirs(out_dir, exist_ok=True)
-    stem = "registration_" + datetime.datetime.now().strftime("%H%M%S")
+    stem = ("registration_geometry_" if reg.get("source") == SOURCE_GEOMETRY else "registration_") \
+        + datetime.datetime.now().strftime("%H%M%S")
     path, k = os.path.join(out_dir, stem + ".json"), 1
     while os.path.exists(path):
         k += 1
@@ -528,9 +619,9 @@ def write_registration(reg: dict, out_dir: str) -> str:
 
 
 def read_registration(path: str) -> dict:
-    """Load I2; T_AW (and the two fits) as (4, 4) arrays.
+    """Load I2; T_AW (and, from clouds, the two fits) as (4, 4) arrays.
 
-    :param path: registration_<HHMMSS>.json
+    :param path: registration_<HHMMSS>.json or registration_geometry_<HHMMSS>.json
     :type path: str
     :rtype: dict
     """
@@ -539,7 +630,8 @@ def read_registration(path: str) -> dict:
     if d.get("schema") != SCHEMA:
         raise ValueError(f"{path}: schema {d.get('schema')!r}, expected {SCHEMA!r}")
     for k in ("T_AW", "T_AW_free", "T_AW_axis"):
-        d[k] = np.asarray(d[k], float)
+        if k in d:
+            d[k] = np.asarray(d[k], float)
     d["path"] = os.path.abspath(path)
     return d
 
@@ -575,12 +667,24 @@ def read_clouds_record(path: str, labels: list[str]) -> dict:
 
 
 def report(reg: dict) -> str:
-    """Human-readable summary: per-cloud residuals, RMS of both fits, axis check, warnings.
+    """Human-readable summary: per-cloud residuals, RMS of both fits, axis check, warnings; for a
+    stated-geometry file, the stated numbers, T_AW and the checks that do not apply.
 
-    :param reg: register output or read_registration output
+    :param reg: register, geometric_registration or read_registration output
     :type reg: dict
     :rtype: str
     """
+    if reg.get("source") == SOURCE_GEOMETRY:
+        st, T = reg["stated"], np.asarray(reg["T_AW"], float)
+        lines = [f"T_AW from STATED GEOMETRY (no clouds): R = I, t = {np.round(T[:3, 3] * 1e3, 3).tolist()} mm",
+                 f"  stated: array origin {st['origin_depth_mm']:g} mm below the probe face on the rotation axis; "
+                 f"+x labelled on the image {st['x_positive']} = A +x at 0 deg; flip_y {st['flip_y']} "
+                 f"(at 90 deg the +x side points along A {'-y' if st['flip_y'] else '+y'})",
+                 f"  pigMotion must be labelled the same: {w_labelling(reg)}",
+                 "  not checked (no clouds): cloud count / collinearity, registration RMS, the free-fit mirror "
+                 "check; only T_AW's rotation is checked (refusals)",
+                 f"  {reg['limits']}"]
+        return "\n".join(lines + [f"WARNING {w}" for w in reg["warnings"]])
     lines = [f"T_AW ({reg['fit']} fit): RMS {reg['rms_m'] * 1e3:.3f} mm, max {reg['max_residual_m'] * 1e3:.3f} mm",
              f"  free fit RMS {reg['rms_free_m'] * 1e3:.3f} mm, probe axis {reg['probe_axis_angle_free_deg']:.2f} deg "
              f"from A {tuple(reg['probe_axis_A'])}; axis-held fit RMS {reg['rms_axis_m'] * 1e3:.3f} mm",
@@ -602,7 +706,11 @@ def main(argv: list[str] | None = None) -> int:
     :returns: exit code
     :rtype: int
     """
-    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    argv = sys.argv[1:] if argv is None else list(argv)
+    if argv[:1] == ["geometry"]:
+        return main_geometry(argv[1:])
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0],
+                                 epilog="registration.py geometry --help: an I2 file from stated geometry, no clouds")
     ap.add_argument("--cloud", action="append", required=True, metavar="LABEL=PIGMOTION_JSON",
                     help="one pigMotion session/export per cloud; LABEL as in the clouds json")
     ap.add_argument("--clouds-json", required=True, help="clouds_<HHMMSS>.json written by fire_clouds.py")
@@ -624,6 +732,37 @@ def main(argv: list[str] | None = None) -> int:
     if a.out_dir is None:
         a.out_dir = runfile.day_dir(C.SAVE_DIR)
     path = write_registration(reg, a.out_dir)
+    print(report(reg))
+    print(f"wrote {path}")
+    return 0
+
+
+def main_geometry(argv: list[str]) -> int:
+    """``registration.py geometry``: write geometric_registration's I2 file (module docstring).
+
+    :param argv: arguments after ``geometry``
+    :type argv: list[str]
+    :returns: exit code
+    :rtype: int
+    """
+    ap = argparse.ArgumentParser(prog="registration.py geometry",
+                                 description="I2 from stated probe geometry, no clouds (module docstring)")
+    ap.add_argument("--origin-depth-mm", type=float, required=True,
+                    help="array origin (focus) below the probe face, on the rotation axis, mm")
+    ap.add_argument("--x-positive", choices=("left", "right"), required=True,
+                    help="image side labelled +x in pigMotion; it points along A +x at 0 deg")
+    ap.add_argument("--flip-y", action=argparse.BooleanOptionalAction, required=True,
+                    help="pigMotion flip_y: on when, at 90 deg, the +x-labelled side points along A -y")
+    ap.add_argument("--out-dir", default=None, help="default save_data/<day>/")
+    a = ap.parse_args(argv)
+    from common import config as C, runfile
+    print(f"save dir: {C.SAVE_DIR} (VPETS_SETTINGS={os.environ.get('VPETS_SETTINGS') or 'unset: in-file default'})")
+    try:
+        reg = geometric_registration(a.origin_depth_mm, a.x_positive, a.flip_y)
+    except ValueError as exc:
+        ap.error(str(exc))
+    reg["save_dir"] = C.SAVE_DIR
+    path = write_registration(reg, a.out_dir or runfile.day_dir(C.SAVE_DIR))
     print(report(reg))
     print(f"wrote {path}")
     return 0

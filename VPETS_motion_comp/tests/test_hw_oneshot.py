@@ -108,14 +108,14 @@ def test_treat_cavitate_gate(monkeypatch, cal_path, tmp_path, capsys, confirmed)
     monkeypatch.setattr(mref, "one_shot_supported", lambda: True)
     monkeypatch.setattr(HO, "probe_status", lambda *a: {"confirmed": confirmed, "path": "p", "reason": "stale"})
     args = ["--calibration", cal_path, "--refs", str(tmp_path / "missing.npz"), "--arm", "none", "--variant",
-            "offset", "--params", "cavitate", "--array", "--out-dir", str(tmp_path)]
+            "partition", "--params", "cavitate", "--array", "--out-dir", str(tmp_path)]
+    with pytest.raises(SystemExit):
+        treat.main(args)
+    err = capsys.readouterr().err
     if confirmed:
-        with pytest.raises(FileNotFoundError):                         # past the gate, at the references
-            treat.main(args)
+        assert "--power-supply" in err and "hw_oneshot" not in err      # past the gate, at the pressure set's supply gate
     else:
-        with pytest.raises(SystemExit):
-            treat.main(args)
-        assert "hw_oneshot" in capsys.readouterr().err
+        assert "hw_oneshot" in err
 
 
 def test_boards_confirmed_reaches_the_flags():

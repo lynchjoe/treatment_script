@@ -129,6 +129,116 @@ READBACK_RECLEN = 2                         # samples, steering readback: odd ro
 READBACK_AT_S   = 50e-6                     # s, readback receive start after the treatment fire (inside the treat slot)
 READBACK_WAIT_S = 10.0                      # s, after the loop completes, for the readback's after_loop page
 
+INTERCOMMAND_FIRE_S = 58e-6                 # s, client's per-sync budget, array mode, run inside the commanded period
+INTERCOMMAND_RECV_S = 22e-6                 # s, added when the sync receives (SC utils/domain/estimate.py:59-79)
+
+CT_QUERY_SEARCH = "all"                     # preflightChargeTime: every queried location
+SYN_CT_CHECK_S  = 1.3e-6                    # s, synthetic only: stands in for the largest queried ct of a pressure
+                                            #   (1.18-1.47 us measured at 65 V for 35 MPa, hw_partition_fire 2026-12-06)
+
+
+# ---- pressure fires: the host-side charge-time check -----------------------------------------------
+def check_pressure_ct(t, locs_m: np.ndarray, group_size: int, pressure_mpa: float, ps_voltage: float,
+                      elements: tuple, group: str = "partition") -> dict:
+    """The charge times the boards' pressure model gives ``pressure_mpa`` at ``ps_voltage``, queried
+    on the host at every row of the steering table (Transducer.preflightChargeTime, board 0, no
+    supply needed). A CHECK only: a ``fireAt(loc=, pressure=)`` pulse has each board pick its own
+    ct per location from the same model; what the boards used per pulse is not read back. House
+    limits go on ct_max_s (check_ct_limits).
+
+    :param t: connected Transducer
+    :type t: histotripsy Transducer
+    :param locs_m: the uploaded table, (n_groups x group_size, 3) m
+    :type locs_m: ndarray
+    :param group_size: rows per group (N, locations per partition)
+    :type group_size: int
+    :param pressure_mpa: focal pressure, MPa
+    :type pressure_mpa: float
+    :param ps_voltage: supply voltage the run uses, V
+    :type ps_voltage: float
+    :param elements: firing elements
+    :type elements: tuple of int
+    :param group: what a group is, names the per-group key ("per_" + group)
+    :type group: str
+    :returns: ct_max_s, ct_min_s, ct_median_s, "per_<group>" [{group: k, min_s, median_s, max_s}],
+        group, window_s (the boards' [min, soft cap)), pressure_mpa, ps_voltage, n_queried, search, source
+    :rtype: dict
+    :raises RuntimeError: a row went unanswered, or a queried ct is outside the boards' window
+    """
+    els = None if set(map(int, elements)) == set(range(int(t.nEls))) else [int(e) for e in elements]
+    r = t.preflightChargeTime(float(pressure_mpa), float(ps_voltage), elements=els,
+                              locs=np.asarray(locs_m, float) * 1e3, search=CT_QUERY_SEARCH, verbose=False)
+    ct = np.asarray(r["ct"], float)[0]                                                    # (n_query,) s
+    q = np.asarray(r["query_idx"], int)                                                   # (n_query,)
+    if not np.all(np.isfinite(ct)):
+        raise RuntimeError(f"{int((~np.isfinite(ct)).sum())} of {len(ct)} charge-time queries unanswered")
+    lo, hi = (float(v) for v in r["ct_window"])
+    per = []
+    for k in np.unique(q // int(group_size)):
+        c = ct[q // int(group_size) == k]
+        per.append({group: int(k), "min_s": float(c.min()), "median_s": float(np.median(c)), "max_s": float(c.max())})
+    out = {"ct_max_s": float(ct.max()), "ct_min_s": float(ct.min()), "ct_median_s": float(np.median(ct)),
+           f"per_{group}": per, "group": group, "window_s": [lo, hi], "pressure_mpa": float(pressure_mpa),
+           "ps_voltage": float(ps_voltage), "n_queried": int(len(ct)), "search": CT_QUERY_SEARCH,
+           "source": "preflightChargeTime"}
+    if not (lo <= out["ct_min_s"] and out["ct_max_s"] < hi):
+        raise RuntimeError(f"charge times {out['ct_min_s'] * 1e6:.3f}-{out['ct_max_s'] * 1e6:.3f} us for "
+                           f"{pressure_mpa:g} MPa at {ps_voltage:g} V leave the boards' window "
+                           f"[{lo * 1e6:.2f}, {hi * 1e6:.2f}) us")
+    return out
+
+
+def check_ct_limits(ct_s: float, high_ct_allowed: bool, what: str = "treatment ct") -> None:
+    """The house limits on a charge time (config.CT_PERMISSION_S / CT_REFUSE_S).
+
+    :param ct_s: charge time, s
+    :type ct_s: float
+    :param high_ct_allowed: 2 us <= ct < 3 us permitted (explicit operator flag)
+    :type high_ct_allowed: bool
+    :param what: name in the error
+    :type what: str
+    :raises ValueError: >= CT_REFUSE_S, <= 0, or >= CT_PERMISSION_S without the flag
+    """
+    if ct_s >= C.CT_REFUSE_S:
+        raise ValueError(f"{what} {ct_s} s >= {C.CT_REFUSE_S} s is always refused")
+    if ct_s <= 0:
+        raise ValueError(f"{what} must be > 0")
+    if ct_s >= C.CT_PERMISSION_S and not high_ct_allowed:
+        raise ValueError(f"{what} {ct_s} s >= {C.CT_PERMISSION_S} s needs --allow-high-ct")
+
+
+def ct_verdict(ct_s: float) -> str:
+    """:param ct_s: charge time, s
+    :type ct_s: float
+    :returns: what the house limits say about it (config.CT_PERMISSION_S / CT_REFUSE_S)
+    :rtype: str
+    """
+    if ct_s >= C.CT_REFUSE_S:
+        return f">= {C.CT_REFUSE_S * 1e6:g} us: always refused"
+    if ct_s >= C.CT_PERMISSION_S:
+        return f">= {C.CT_PERMISSION_S * 1e6:g} us: needs --allow-high-ct"
+    return f"< {C.CT_PERMISSION_S * 1e6:g} us: within the default limit"
+
+
+def print_ct(info: dict) -> None:
+    """Print check_pressure_ct's result, per group and overall.
+
+    :param info: check_pressure_ct output
+    :type info: dict
+    :rtype: None
+    """
+    g = info.get("group", "partition")
+    print(f"[ct] {info['pressure_mpa']:g} MPa at {info['ps_voltage']:g} V, {info['n_queried']} locations "
+          f"({info['source']}, search={info['search']}); boards' window [{info['window_s'][0] * 1e6:.2f}, "
+          f"{info['window_s'][1] * 1e6:.2f}) us", flush=True)
+    for p in info[f"per_{g}"]:
+        print(f"[ct]   {g} {p[g]}: min {p['min_s'] * 1e6:.3f}  median {p['median_s'] * 1e6:.3f}  "
+              f"max {p['max_s'] * 1e6:.3f} us", flush=True)
+    med = f", median {info['ct_median_s'] * 1e6:.3f}" if "ct_median_s" in info else ""
+    print(f"[ct] all: min {info['ct_min_s'] * 1e6:.3f}{med}, largest {info['ct_max_s'] * 1e6:.3f} us "
+          f"({ct_verdict(info['ct_max_s'])}); the pulses fire with pressure={info['pressure_mpa']:g} MPa, "
+          "the boards pick the ct per location", flush=True)
+
 
 def readback_info(records: int, expected: int, page_timeout: bool, aborted: bool) -> dict:
     """:param records: readback rows received
@@ -263,17 +373,27 @@ class CaptureProgram:
 class TreatProgram:
     """The closed treatment loop (PhaseSpec.program of a mode-mref treatment phase).
 
-    Frame timing: the interrogation command lasts ``frame_period_s - treat_slot_s`` (treat.py sets
-    it to the interrogation's minimum), then the treatment command, or on a withheld frame an idle
-    command, of ``treat_slot_s``. The boards add the host's turnaround after every interrogation
-    (they hold for the resume), so the frame rate is at most 1 / frame_period_s and is measured,
-    not assumed (hw_loop.py).
+    Frame timing: frame_period_s = interrogation command + rtt_budget_s + treatment (or idle)
+    command of ``treat_slot_s``. The interrogation command lasts ``interrog_slot_s`` (treat.py sets
+    it to the interrogation's minimum); the boards then hold for the host's resume, which takes
+    the real round trip, budgeted as rtt_budget_s. So the achieved period is frame_period_s +
+    (round trip - rtt_budget_s), measured, not assumed (hw_loop.py), and the same on fired and
+    withheld frames.
+
+    Amplitude: exactly one of ``treat_ct_s`` (``fireAt(ct=)``) and ``treat_pressure_mpa``
+    (``fireAt(pressure=)``: each board picks the ct per location from its pressure model). A
+    pressure fire needs: ``ct_max_s`` set by the host-side check (``preflight``, before the build;
+    check_pressure_ct), the house limits holding for it, the boards told the supply voltage
+    (setPowerSupplyVoltage after connectToFpgas, SC server/arrayServer.py:2676), and no live
+    offset: the client refuses ``live_offset`` with a pressure (SC client
+    control_struct_modifiers.h:1345-1347, ERR_LIVE_STEERING_OFFSET_REQUIRES_FIXED_CHARGE_TIME,
+    since a ct for the un-offset row would fire at the wrong amplitude).
 
     :ivar interrogation: the VPETS pulse
     :ivar n_locs: locations per pass (the for loop over the cube; loc index = its counter)
-    :ivar frame_period_s: nominal frame period with a fire, s
-    :ivar treat_slot_s: treatment command duration, s
-    :ivar treat_ct_s: treatment charge time, s
+    :ivar frame_period_s: frame period, interrogation + round-trip budget + treatment slot, s
+    :ivar treat_slot_s: treatment (or idle) command duration, s
+    :ivar treat_ct_s: treatment charge time, s; None with treat_pressure_mpa
     :ivar treat_elements: elements of the treatment pulse
     :ivar live_offset: fire with ``live_offset=True`` (variant "offset")
     :ivar controller: on_frame(host_t, pls_n, board_vals (n_boards, 10)) -> Stamp; request_stop(reason);
@@ -291,12 +411,18 @@ class TreatProgram:
     :ivar readback_elements: steering readback (module docstring): one receive element per board;
         () = off, and the program is the one without readback
     :ivar steer_table_m: the uploaded steering table, (rows, 3) m; the synthetic boards' readback only
+    :ivar rtt_budget_s: board-to-board round trip at the interrogation's hold, budgeted in the frame, s
+    :ivar treat_pressure_mpa: focal pressure of the treatment pulse, MPa; None with treat_ct_s
+    :ivar ct_max_s: pressure only: the largest ct the pressure model gives over the table, s, the
+        number the house limits go on (None until checked)
+    :ivar preflight: f(t) run by the source after ``upload`` and before the build (t None:
+        synthetic), e.g. the pressure's charge-time check that sets ct_max_s
     """
     interrogation: EventSpec
     n_locs: int
     frame_period_s: float
     treat_slot_s: float
-    treat_ct_s: float
+    treat_ct_s: float | None
     treat_elements: tuple
     live_offset: bool
     controller: Any
@@ -309,13 +435,36 @@ class TreatProgram:
     stamp: bool = False
     readback_elements: tuple = ()
     steer_table_m: Any = None
+    rtt_budget_s: float = 0.0
+    treat_pressure_mpa: float | None = None
+    ct_max_s: float | None = None
+    preflight: Callable | None = None
 
     @property
     def interrog_slot_s(self) -> float:
         """:returns: interrogation command duration, s
         :rtype: float
         """
-        return self.frame_period_s - self.treat_slot_s
+        return self.frame_period_s - self.rtt_budget_s - self.treat_slot_s
+
+    def treat_slot_need_s(self) -> float:
+        """What the treatment slot must hold: the fire (from 0, its charge time; a pressure's
+        ct_max_s, or CT_REFUSE_S while unchecked), the readback receive if on (READBACK_AT_S +
+        record + EVENT_GUARD_S), and the client's inter-command budget, which runs inside the
+        commanded period of a sync longer than it and is paid on top of a shorter one (SC
+        utils/domain/estimate.py:59-79), so a shorter slot would stretch the frame.
+
+        :returns: shortest treatment slot, s
+        :rtype: float
+        """
+        ct = self.treat_ct_s if self.treat_ct_s is not None else (
+            self.ct_max_s if self.ct_max_s is not None else C.CT_REFUSE_S)
+        end = float(ct)
+        budget = INTERCOMMAND_FIRE_S
+        if self.readback_elements:
+            end = max(end, READBACK_AT_S + READBACK_RECLEN / self.interrogation.fs_hz + C.EVENT_GUARD_S)
+            budget += INTERCOMMAND_RECV_S
+        return end + budget
 
     def max_passes(self, n_frames: int) -> int:
         """:param n_frames: frame cap
@@ -325,13 +474,17 @@ class TreatProgram:
         """
         return max(1, math.ceil(int(n_frames) / self.n_locs))
 
-    def validate(self, n_elements: int = C.N_ELEMENTS, high_ct_allowed: bool = False) -> None:
+    def validate(self, n_elements: int = C.N_ELEMENTS, high_ct_allowed: bool = False,
+                 require_ct: bool = False) -> None:
         """Refuse what the boards or the house limits would refuse.
 
         :param n_elements: valid element indices are 0..n_elements-1
         :type n_elements: int
         :param high_ct_allowed: 2 us <= ct < 3 us permitted (explicit operator flag)
         :type high_ct_allowed: bool
+        :param require_ct: refuse a pressure whose charge times were not checked (the build);
+            otherwise ct_max_s is checked once set
+        :type require_ct: bool
         :raises ValueError: on any problem
         """
         self.interrogation.validate(n_elements)
@@ -343,6 +496,8 @@ class TreatProgram:
         if self.frame_period_s <= 0 or 1.0 / self.frame_period_s > C.MAX_PRF_HZ:
             raise ValueError(f"frame rate {1.0 / self.frame_period_s:g} Hz outside (0, {C.MAX_PRF_HZ:g}] "
                              "(sukesChip CLAUDE.md 2)")
+        if self.rtt_budget_s < 0:
+            raise ValueError("round-trip budget must be >= 0")
         if self.interrog_slot_s < self.interrogation.min_duration_s:
             raise ValueError(f"interrogation needs {self.interrogation.min_duration_s * 1e6:.0f} us, "
                              f"the frame leaves it {self.interrog_slot_s * 1e6:.0f} us")
@@ -351,20 +506,32 @@ class TreatProgram:
         el = np.asarray(self.treat_elements, int)
         if el.size == 0 or el.min() < 0 or el.max() >= n_elements or len(set(el.tolist())) != el.size:
             raise ValueError("treatment elements must be unique indices in 0..n_elements-1")
-        if self.treat_ct_s >= C.CT_REFUSE_S:
-            raise ValueError(f"treatment ct {self.treat_ct_s} s >= {C.CT_REFUSE_S} s is always refused")
-        if self.treat_ct_s <= 0:
-            raise ValueError("treatment ct must be > 0")
-        if self.treat_ct_s >= C.CT_PERMISSION_S and not high_ct_allowed:
-            raise ValueError(f"treatment ct {self.treat_ct_s} s >= {C.CT_PERMISSION_S} s needs --allow-high-ct")
+        if (self.treat_ct_s is None) == (self.treat_pressure_mpa is None):
+            raise ValueError("give exactly one of a treatment charge time and a treatment pressure")
+        if self.treat_ct_s is not None:
+            check_ct_limits(float(self.treat_ct_s), high_ct_allowed)
+        else:
+            if not self.treat_pressure_mpa > 0:
+                raise ValueError("treatment pressure must be > 0 MPa")
+            if self.live_offset:
+                raise ValueError("a pressure fire cannot take a live offset: the boards refuse fireAt(pressure=, "
+                                 "live_offset=True) (SC client control_struct_modifiers.h:1345, "
+                                 "ERR_LIVE_STEERING_OFFSET_REQUIRES_FIXED_CHARGE_TIME); use variant 'partition' "
+                                 "or a charge-time parameter set")
+            if self.ct_max_s is None:
+                if require_ct:
+                    raise ValueError("the pressure's charge times were not checked (check_pressure_ct)")
+            else:
+                check_ct_limits(float(self.ct_max_s), high_ct_allowed, "largest treatment ct")
         if self.readback_elements:
             rb = np.asarray(self.readback_elements, int)
             if rb.min() < 0 or rb.max() >= n_elements or len(set(rb.tolist())) != rb.size:
                 raise ValueError("readback elements must be unique indices in 0..n_elements-1")
-            end = READBACK_AT_S + READBACK_RECLEN / self.interrogation.fs_hz + C.EVENT_GUARD_S
-            if end > self.treat_slot_s:
-                raise ValueError(f"steering readback needs {end * 1e6:.0f} us of the treat slot, "
-                                 f"it has {self.treat_slot_s * 1e6:.0f} us")
+        need = self.treat_slot_need_s()
+        if need > self.treat_slot_s:
+            rb_txt = " with the steering readback" if self.readback_elements else ""
+            raise ValueError(f"treatment slot {self.treat_slot_s * 1e6:.0f} us is shorter than the {need * 1e6:.0f} us "
+                             f"its fire{rb_txt} and the client's inter-command budget need (treat_slot_need_s)")
 
 
 # ---- programs on the real array -----------------------------------------------------------------
@@ -442,15 +609,17 @@ def build_treat_program(t, name: str, prog: TreatProgram, n_frames: int, high_ct
             for s_loop in 0..n_locs-1
               sync "interrogation" (interrog_slot_s, its minimum[, stamp_loop=s_loop]): pulse, ops 3 / 8,
                 host op FRAME
+              (boards hold for the host's resume: the round trip, budgeted as rtt_budget_s)
               if FIRE and RUN
-                sync "treat" (treat_slot_s[, clear_user_flag_after=FIRE]): fireAt(loc=s_loop, ct,
-                  elements[, live_offset]) at 0
+                sync "treat" (treat_slot_s[, clear_user_flag_after=FIRE]): fireAt(loc=s_loop, ct= or
+                  pressure=, elements[, live_offset]) at 0
               else
                 sync "idle" (treat_slot_s): nothing, so a withheld frame lasts as long as a fired one
 
     The interrogation slot is the event's minimum, so the treatment pulse follows the measurement
-    as closely as the host turnaround allows; the rest of the frame period is after the fire (or
-    idle). The stop frame (RUN = 0) takes the else branch.
+    as closely as the host turnaround allows; the treatment slot is what is left of frame_period_s
+    after the interrogation and the round-trip budget (TreatProgram docstring). The stop frame
+    (RUN = 0) takes the else branch.
 
     The idle branch is an ``else``, not a second ``if`` on FIRE: with the one-shot the board zeroes
     FIRE right after the treatment pulse, before it evaluates the next conditional (SC client
@@ -478,13 +647,17 @@ def build_treat_program(t, name: str, prog: TreatProgram, n_frames: int, high_ct
     :rtype: None
     """
     from histotripsy.utils.clientObjects.constants import USER_FLAG_DEMO_BASE
-    prog.validate(int(t.nEls), high_ct_allowed)
+    prog.validate(int(t.nEls), high_ct_allowed, require_ct=True)
+    dry = getattr(t, "is_dry", False)
+    if prog.treat_pressure_mpa is not None and not dry and not getattr(t, "voltageSet", 0):
+        raise ValueError("fireAt(pressure=) needs setPowerSupplyVoltage after connectToFpgas (SC "
+                         "server/arrayServer.py:2676): the boards were not told the supply voltage")
     run_raw, fire_raw = USER_FLAG_DEMO_BASE + C.MREF_RUN_FLAG, USER_FLAG_DEMO_BASE + C.MREF_FIRE_FLAG
     if {run_raw, fire_raw} & set(C.CLIENT_RESERVED_RAW_FLAGS):
         raise ValueError(f"raw flags {run_raw}, {fire_raw} collide with the client's mute rule (config.py)")
-    if prog.one_shot and not getattr(t, "is_dry", False) and not one_shot_supported():
+    if prog.one_shot and not dry and not one_shot_supported():
         raise ValueError("one-shot FIRE needs beginSyncCmd(clear_user_flag_after=): not in the imported sukesChip")
-    if prog.stamp and not getattr(t, "is_dry", False) and not stamp_supported():
+    if prog.stamp and not dry and not stamp_supported():
         raise ValueError("board stamps need beginSyncCmd(stamp_loop=): not in the imported sukesChip")
     treat_kw = {"clear_user_flag_after": fire_raw} if prog.one_shot else {}
     interrog_kw = {"stamp_loop": prog.loop_name} if prog.stamp else {}
@@ -505,8 +678,11 @@ def build_treat_program(t, name: str, prog: TreatProgram, n_frames: int, high_ct
                     with br.beginSyncCmd(name=f"{name}__treat", allow_bg_rcv_ops=0, **treat_kw) as s:
                         s.at_usec(0)
                         kw = {"live_offset": True} if prog.live_offset else {}
-                        s.fireAt(loc=prog.loop_name, ct=float(prog.treat_ct_s),
-                                 elements=np.asarray(prog.treat_elements, dtype=int), **kw)
+                        if prog.treat_pressure_mpa is not None:
+                            kw["pressure"] = float(prog.treat_pressure_mpa)
+                        else:
+                            kw["ct"] = float(prog.treat_ct_s)
+                        s.fireAt(loc=prog.loop_name, elements=np.asarray(prog.treat_elements, dtype=int), **kw)
                         if prog.readback_elements:
                             s.at_sec(READBACK_AT_S)
                             s.beginDataAcq(reclen=READBACK_RECLEN, sampling_freq=ev.fs_hz, gain=ev.gain_db,
@@ -788,5 +964,5 @@ def run_check_synthetic(src, name: str, ev: EventSpec, n_iter: int, prf_hz: floa
 
 
 __all__ = ["CaptureProgram", "STOP_STAMP", "Stamp", "TreatProgram", "board_multi_norms",
-           "build_capture_program", "build_check_program", "build_treat_program", "init_flags", "mref_distances",
+           "build_capture_program", "check_ct_limits", "check_pressure_ct", "ct_verdict", "print_ct", "build_check_program", "build_treat_program", "init_flags", "mref_distances",
            "run_check_synthetic", "run_comp_synthetic"]

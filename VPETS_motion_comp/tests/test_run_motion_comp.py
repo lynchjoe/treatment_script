@@ -127,7 +127,7 @@ def test_every_entry_parses_with_bench_flags(root, bench, monkeypatch):
     assert [c.split("=")[0] for c in ns.cloud] == list(RM.CLOUD_TAGS) and ns.fit == RM.REG_FIT
     assert ns.clouds_json.endswith("clouds_100000.json")                    # the CLOUD_PARAMS fire, not the cold check
     (_, _, ns), = seen["targets"]
-    assert ns.registration.endswith("registration_101010.json") and ns.csv == "/x/s1.csv"
+    assert ns.registration.endswith("registration_101010.json") and ns.csv == ["/x/s1.csv"]   # --csv repeatable
     (_, _, ns), = seen["references"]
     assert ns.run.endswith("_raw_100hz_101010.h5") and ns.targets.endswith("s1_targets.json") and ns.k == RM.REF_K
     (_, _, ns), = seen["readout_bmode"]

@@ -2,7 +2,9 @@
 
 Inputs: the pigMotion export of the site (``name.csv`` + ``name.json``, pigmotion/export.py), the GE
 sidecars of its clips (found next to each video, ge_capture.sidecar_path), and the I2 registration
-file. Output: the I1 file ``<site>_targets.json`` (DESIGN.md 9), never overwritten.
+file, fitted to clouds or written from stated geometry before any cloud (registration.py module
+docstring, "Stated geometry"). Output: the I1 file ``<site>_targets.json`` (DESIGN.md 9), never
+overwritten; it records the registration's source, and a geometric one has no registration RMS.
 
 Steps.
 1. Displacement d_W(k), k = 0..L-1: the CSV's ``x_px, y_px, z_px`` (displacement from the
@@ -14,20 +16,40 @@ Steps.
 2. Home in W: the fiducial at k = 0, located absolutely from the k = 0 clicks of the same session
    exactly as registration.py locates a cloud (registration.locate_w), with the I2 file's
    rotation-axis offset, so clouds and fiducial share one W origin. The session's x_sign / flip_y
-   must equal the I2 file's: the trajectory and T_AW must be in the same W.
+   must equal the I2 file's: the trajectory and T_AW must be in the same W. For a geometric I2 those
+   two values are the operator's statement of the bench, so a session labelled otherwise is
+   refused all the same, naming the labelling the file assumed.
 3. target_A(k) = T_AW (home_W + d_W(k)); home_A = T_AW home_W.
+
+   ``--home-at-focus`` (home_source "array_focus"), for a site with no fiducial at the focus:
+   home_A = (0, 0, 0), the array focus, and target_A(k) = R_AW d_W(k), R_AW = T_AW's rotation; the
+   absolute k = 0 clicks are not used (home_W is then the focus mapped into W, T_AW^-1 0). The
+   displacement trajectory is site-independent for a rigid phantom on the same arm path, so one
+   pigMotion export can serve several such sites. Default home_source "clicks" (step 2).
 4. Phase (D8): pigMotion's synced slice k runs from the first inhalation frame (start) to the last
    exhalation frame (end), so phase = k / (L - 1): 0 = leaving rest, 1 = back at rest. That needs
    end frames: without them L is the shortest run from start (session.py ``common_length``) and
    includes the dwell, so a session with ``use_end_frames`` off is refused. pigMotion's fit is
    closed (fusion.py: frame L-1 is frame 0), so target(1) = target(0) = home.
 
+Several segmentations (``--csv`` repeated, each with its JSON next to it or ``--json`` repeated in
+the same order): every pigMotion export of the same clips passes the checks above on its own
+(clips, labelling against the I2 file, breath length); exports that disagree on (x_sign, flip_y)
+or on which videos they used are refused. Each export's d_W(k) on its own grid k / (L - 1) is
+resampled linearly onto the longest export's phase grid and the exports are averaged (plain mean;
+the endpoints stay 0), the MIDPOINT of the segmentations (site_displacement_W_mean). Home in W is
+the mean of the exports' k = 0 homes (or the focus with ``--home-at-focus``). The I1 file records
+every source CSV / JSON with its sha256, each export's peak displacement, and the spread: the RMS,
+over phase and exports, of each export's distance from the mean (spread_rms_m; for two exports
+half their separation), and its maximum. One ``--csv`` gives exactly the single-export file.
+
 Phase alignment across angles is pigMotion's: every video is aligned at its own start frame and
 cropped to the longest marked breath. It is right only if every clip shows the same breath shape
 and timing, i.e. the S2 arm path repeats exactly from clip to clip (DESIGN.md D10:
 ``breathing.imaging_trajectory_no_variation``). Checked per clip, before anything is computed:
 
-* the registration passes ``registration.refusals`` (not mirrored, clouds not collinear);
+* the registration passes ``registration.refusals`` (not mirrored, clouds not collinear; a
+  geometric I2 has no clouds, so only its rotation is checked);
 * no dropped frame (scanner index gap) between a video's start and end frames, since phase is
   k / (L - 1) over frame index; ``allow_dropped`` overrides, recorded in the output;
 * every video has its GE sidecar (ge_capture.read_sidecar raises without one). pigMotion would
@@ -50,7 +72,8 @@ cloud is fired:
    measured TCP; 0 at home) of every S2 run the clips' sidecars link, split into excursions
    (arm_excursions: phase 0 = the arm's actual departure, 1 = its return), re-timed against their
    mean and averaged over the excursions of all runs (arm_displacement).
-2. As used (needs an I2 file): d_A_arm(phase) - R_AW d_W(phase), R_AW = T_AW's rotation, with no
+2. As used (needs an I2 file, from clouds or stated geometry): d_A_arm(phase) - R_AW d_W(phase),
+   R_AW = T_AW's rotation (I for a geometric I2), with no
    phase shift and no scale: the displacement build_targets gives comp (target_A - home_A) on the arm's
    own phase. Comp reads it at each I3 reference's phase, which starts where the VPETS distance
    crosses the rest threshold, after the arm's departure (DESIGN.md D9); that lag is not included.
@@ -76,6 +99,7 @@ I2 angle and the as-used error can.
 Run::
 
     python targets.py --site site1 --csv path/site1.csv --registration save_data/<day>/registration_HHMMSS.json
+    python targets.py --site site2 --csv path/site1.csv --registration <I2> --home-at-focus
     python targets.py arm-check --site site1 --csv path/site1.csv [--registration <I2>] [--out-dir <dir>]
 """
 
@@ -84,6 +108,7 @@ from __future__ import annotations
 import argparse
 import csv
 import datetime
+import hashlib
 import json
 import os
 import sys
@@ -101,7 +126,9 @@ from common import geometry as GEO  # noqa: E402
 SCALE_RTOL          = 0.02                                # pigMotion mm columns vs GE sidecar, relative
 ANISOTROPY_MAX      = 0.01                                # pixels this far from square refused (fusion assumes square)
 CLOSURE_WARN_M      = 0.5e-3                              # m, |target(1) - target(0)| flagged above
-EXCURSION_RTOL      = 0.15                                # marked breath vs the arm path's excursion length, relative
+EXCURSION_RTOL      = 0.25                                # marked breath vs the arm path's excursion length, relative: start / end
+                                                          #   are marked by eye and come out 5-16 % short of the arm's excursion
+                                                          #   (operator's decision 2026-12-06); two breaths or a dwell still fail
 EXCURSION_SPREAD_WARN_S = 0.2                             # s, marked-breath durations across videos flagged above
 ANGLE_TOL_DEG       = 0.05                                # deg, clip sidecar angle vs the arm run's recorded angle
 SCHEMA              = "VPETS_motion_comp/targets/1"
@@ -188,7 +215,9 @@ def check_clips(pm: dict, allow_dropped: bool = False) -> tuple[list[dict], list
             elif abs(float(ra) - float(side["angle_deg"])) > ANGLE_TOL_DEG:
                 refuse.append(f"{name}: clip angle {side['angle_deg']:g} deg, its arm run {arm['path']} was run "
                               f"for {float(ra):g} deg")
-            if arm["breath_variation"]:
+            if arm.get("kind", "resp") != "resp":
+                refuse.append(f"{name}: its arm run {arm['path']} is a {arm['kind']} run, not an S2 breathing run")
+            elif arm["breath_variation"]:
                 refuse.append(f"{name}: its arm run {arm['path']} had per-breath variation on; S2 needs "
                               "breathing.imaging_trajectory_no_variation")
             if arm.get("move_s") and abs(marked_s - arm["move_s"]) > EXCURSION_RTOL * arm["move_s"]:
@@ -250,38 +279,113 @@ def site_displacement_W(csv_path: str, json_path: str | None = None, allow_dropp
             "mm_per_px": mm_px, "clips": clips, "warnings": warn}
 
 
-def build_targets(site: str, csv_path: str, registration_path: str, json_path: str | None = None,
-                  allow_dropped: bool = False) -> dict:
-    """I1 content for one site (module docstring, steps 1-4).
+def _sha256(path: str) -> str:
+    """:param path: file
+    :type path: str
+    :returns: hex sha256 of its bytes
+    :rtype: str
+    """
+    with open(path, "rb") as fh:
+        return hashlib.sha256(fh.read()).hexdigest()
+
+
+def site_displacement_W_mean(csv_paths: list, json_paths: list | None = None, allow_dropped: bool = False) -> dict:
+    """site_displacement_W of each export, then their mean on one phase grid (module docstring,
+    "Several segmentations"). One export: site_displacement_W's output unchanged.
+
+    :param csv_paths: pigMotion trajectory CSVs of the same clips
+    :type csv_paths: list of str
+    :param json_paths: their export JSONs in the same order (None: each CSV's name with .json)
+    :type json_paths: list of str or None
+    :param allow_dropped: accept dropped frames inside the marked breath (check_clips)
+    :type allow_dropped: bool
+    :returns: as site_displacement_W, with d_W_m (L, 3) m the mean on the longest export's phase
+        grid (pm, tr, clips of that export), plus "sws" (each export's own output), "exports"
+        [{csv, csv_sha256, json, json_sha256, L, peak_m}], spread_rms_m, spread_max_m,
+        d_W_each_m (n, L, 3) m resampled
+    :rtype: dict
+    :raises ValueError: a per-export refusal, JSONs not one per CSV, or exports disagreeing on
+        (x_sign, flip_y) or on the videos used
+    """
+    csv_paths = list(csv_paths)
+    if json_paths and len(json_paths) != len(csv_paths):
+        raise ValueError(f"{len(json_paths)} --json for {len(csv_paths)} --csv: give one per CSV, in order, or none")
+    jp = list(json_paths) if json_paths else [None] * len(csv_paths)
+    sws = [site_displacement_W(c, j, allow_dropped) for c, j in zip(csv_paths, jp)]
+    if len(sws) == 1:
+        return sws[0]
+    lab = [(sw["pm"]["x_sign"], sw["pm"]["flip_y"]) for sw in sws]
+    if len(set(lab)) > 1:
+        raise ValueError(f"exports disagree on (x_sign, flip_y): {dict(zip(csv_paths, lab))}; relabel to one W")
+    vids = [sorted(os.path.realpath(c["video"]) for c in sw["clips"]) for sw in sws]
+    if any(v != vids[0] for v in vids[1:]):
+        raise ValueError("exports used different videos: " + "; ".join(
+            f"{os.path.basename(c)}: {[os.path.basename(x) for x in v]}" for c, v in zip(csv_paths, vids)))
+    i_long = int(np.argmax([len(sw["phase"]) for sw in sws]))
+    phase = sws[i_long]["phase"]                                                         # (L,)
+    D = np.stack([np.stack([np.interp(phase, sw["phase"], sw["d_W_m"][:, i]) for i in range(3)], axis=1)
+                  for sw in sws])                                                        # (n, L, 3) m
+    mean = D.mean(axis=0)                                                                # (L, 3) m
+    dev = np.linalg.norm(D - mean[None], axis=2)                                         # (n, L) m
+    exports = [{"csv": os.path.abspath(c), "csv_sha256": _sha256(c), "json": sw["pm"]["path"],
+                "json_sha256": _sha256(sw["pm"]["path"]), "L": int(len(sw["phase"])),
+                "peak_m": float(np.max(np.linalg.norm(sw["d_W_m"], axis=1)))} for c, sw in zip(csv_paths, sws)]
+    warn = [f"{os.path.basename(c)}: {w}" for c, sw in zip(csv_paths, sws) for w in sw["warnings"]]
+    out = dict(sws[i_long])
+    out.update(d_W_m=mean, phase=phase, warnings=warn, sws=sws, exports=exports, d_W_each_m=D,
+               spread_rms_m=float(np.sqrt(np.mean(dev ** 2))), spread_max_m=float(dev.max()), grid_export=i_long)
+    return out
+
+
+def _as_list(x) -> list | None:
+    """:param x: a path, a list of paths, or None
+    :returns: list (None stays None)
+    :rtype: list or None
+    """
+    return None if x is None else (list(x) if isinstance(x, (list, tuple)) else [x])
+
+
+def build_targets(site: str, csv_path: str | list, registration_path: str, json_path: str | list | None = None,
+                  allow_dropped: bool = False, home_at_focus: bool = False) -> dict:
+    """I1 content for one site (module docstring, steps 1-4; several exports: their midpoint).
 
     :param site: site name (file ``<site>_targets.json``)
     :type site: str
-    :param csv_path: pigMotion trajectory CSV
-    :type csv_path: str
+    :param csv_path: pigMotion trajectory CSV, or a list of exports of the same clips
+    :type csv_path: str or list of str
     :param registration_path: I2 file
     :type registration_path: str
-    :param json_path: pigMotion export JSON (None: the CSV's name with .json)
-    :type json_path: str or None
+    :param json_path: pigMotion export JSON(s), in the CSVs' order (None: each CSV's name with .json)
+    :type json_path: str, list of str or None
     :param allow_dropped: accept dropped frames inside the marked breath (check_clips)
     :type allow_dropped: bool
+    :param home_at_focus: home_A = the array focus, target_A = R_AW d_W; the k = 0 clicks unused
+        (module docstring, step 3); recorded as home_source "array_focus" (else "clicks")
+    :type home_at_focus: bool
     :returns: I1 dict (numpy arrays inside; write_targets serialises)
     :rtype: dict
     """
-    sw = site_displacement_W(csv_path, json_path, allow_dropped)
+    sw = site_displacement_W_mean(_as_list(csv_path), _as_list(json_path), allow_dropped)
+    sws = sw.get("sws", [sw])
     pm, tr, mm_px, clips, warn = sw["pm"], sw["tr"], sw["mm_per_px"], sw["clips"], sw["warnings"]
     reg = REG.read_registration(registration_path)
     bad = REG.refusals(reg)
     if bad:
         raise ValueError(f"{registration_path} refused: " + "; ".join(bad))
-    if (pm["x_sign"], pm["flip_y"]) != (reg["W"]["x_sign"], reg["W"]["flip_y"]):
-        raise ValueError(f"(x_sign, flip_y) = {(pm['x_sign'], pm['flip_y'])} here but "
-                         f"{(reg['W']['x_sign'], reg['W']['flip_y'])} in {registration_path}: relabel to match")
+    for one in sws:
+        _check_labelling(one["pm"], reg)
     L = len(tr["frame"])
     d_W_m = sw["d_W_m"]                                                                 # (L, 3) m
-    loc = REG.locate_w(REG.views_at(pm, 0), pm["x_sign"], pm["flip_y"], reg["W"]["axis_offset_mm_applied"])
-    home_W_m = loc["p_W_m"]                                                             # (3,) m
-    target_W_m = home_W_m[None] + d_W_m                                                  # (L, 3) m
     T = reg["T_AW"]
+    if home_at_focus:
+        loc = {"lateral_residual_mm": None}
+        home_W_m = T[:3, :3].T @ (-T[:3, 3])                                            # (3,) m, T_AW^-1 of the focus
+    else:
+        locs = [REG.locate_w(REG.views_at(one["pm"], 0), pm["x_sign"], pm["flip_y"], reg["W"]["axis_offset_mm_applied"])
+                for one in sws]
+        loc = locs[0] if len(locs) == 1 else {"lateral_residual_mm": [x["lateral_residual_mm"] for x in locs]}
+        home_W_m = np.mean([x["p_W_m"] for x in locs], axis=0)                          # (3,) m, mean of the k = 0 homes
+    target_W_m = home_W_m[None] + d_W_m                                                  # (L, 3) m
     target_A_m = REG.apply_T(T, target_W_m)                                              # (L, 3) m
     home_A_m = REG.apply_T(T, home_W_m)                                                  # (3,) m
     gap = float(np.linalg.norm(target_A_m[-1] - target_A_m[0]))
@@ -289,12 +393,15 @@ def build_targets(site: str, csv_path: str, registration_path: str, json_path: s
         warn.append(f"target(1) is {gap * 1e3:.2f} mm from target(0)")
     if (tr["n_views"] == 0).any():
         warn.append(f"{int((tr['n_views'] == 0).sum())} frame(s) seen by no video (bridged by pigMotion)")
-    return {
+    out = {
         "schema": SCHEMA, "created": datetime.datetime.now().astimezone().isoformat(timespec="seconds"), "site": site,
         "phase": np.arange(L) / (L - 1), "target_A_m": target_A_m, "home_A_m": home_A_m,
-        "T_AW": T, "registration_rms_m": float(reg["rms_m"]),
-        "source": {"pigmotion_csv": os.path.abspath(csv_path), "pigmotion_json": pm["path"],
-                   "registration": reg["path"], "clips": clips},
+        "home_source": "array_focus" if home_at_focus else "clicks",
+        "T_AW": T, "registration_rms_m": None if reg["rms_m"] is None else float(reg["rms_m"]),
+        "registration_source": reg.get("source", REG.SOURCE_CLOUDS),
+        "source": {"pigmotion_csv": os.path.abspath(_as_list(csv_path)[sw.get("grid_export", 0)]),
+                   "pigmotion_json": pm["path"],
+                   "registration": reg["path"], "registration_stated": reg.get("stated"), "clips": clips},
         "home_W_m": home_W_m, "target_W_m": target_W_m, "frame": tr["frame"], "t_s": tr["t_s"],
         "n_views": tr["n_views"], "mm_per_px": mm_px, "x_sign": pm["x_sign"], "flip_y": pm["flip_y"],
         "home_view_lateral_residual_mm": loc["lateral_residual_mm"], "closure_gap_m": gap,
@@ -303,6 +410,55 @@ def build_targets(site: str, csv_path: str, registration_path: str, json_path: s
                             "frame, leaving rest), 1 = last exhalation frame (back at rest)",
         "warnings": warn,
     }
+    if "exports" in sw:
+        out["midpoint"] = _midpoint_record(sw)
+        if not home_at_focus:
+            out["midpoint"]["home_W_each_m"] = [x["p_W_m"] for x in locs]
+    return out
+
+
+def _midpoint_record(sw: dict) -> dict:
+    """:param sw: site_displacement_W_mean output for several exports
+    :type sw: dict
+    :returns: the I1 / arm-check record of the midpoint: exports (csv, json, sha256, L, peak_m),
+        spread_rms_m, spread_max_m, the phase grid's export, the method
+    :rtype: dict
+    """
+    return {"exports": sw["exports"], "spread_rms_m": sw["spread_rms_m"], "spread_max_m": sw["spread_max_m"],
+            "grid_from_export": int(sw["grid_export"]),
+            "method": "each export's d_W on k / (L - 1) resampled linearly onto the longest export's grid, plain mean; "
+                      "spread = RMS over phase and exports of |d_W_i - mean|"}
+
+
+def print_midpoint(rec: dict) -> None:
+    """Print a midpoint record: per export L and peak displacement, then the spread.
+
+    :param rec: _midpoint_record output
+    :type rec: dict
+    :rtype: None
+    """
+    for i, e in enumerate(rec["exports"]):
+        print(f"  export {i}: {os.path.basename(e['csv'])} L = {e['L']}, peak |d_W| {e['peak_m'] * 1e3:.3f} mm, "
+              f"sha256 {e['csv_sha256'][:12]}")
+    print(f"  midpoint of {len(rec['exports'])} exports: spread {rec['spread_rms_m'] * 1e3:.3f} mm RMS "
+          f"(max {rec['spread_max_m'] * 1e3:.3f} mm) between each export and the mean")
+
+
+def _check_labelling(pm: dict, reg: dict) -> None:
+    """Refuse a pigMotion session whose (x_sign, flip_y) differs from the I2 file's W (module
+    docstring, step 2); the message names the labelling the file assumed.
+
+    :param pm: registration.read_pigmotion output
+    :type pm: dict
+    :param reg: registration.read_registration output
+    :type reg: dict
+    :raises ValueError: the two labellings differ
+    """
+    if (pm["x_sign"], pm["flip_y"]) != (reg["W"]["x_sign"], reg["W"]["flip_y"]):
+        side = "left" if pm["x_sign"] == -1 else "right"
+        raise ValueError(f"(x_sign, flip_y) = {(pm['x_sign'], pm['flip_y'])} here (+x labelled on the image {side}, "
+                         f"flip_y {pm['flip_y']}) but {reg['path']} assumes {REG.w_labelling(reg)}: relabel the "
+                         "pigMotion session to match")
 
 
 def write_targets(tg: dict, out_dir: str) -> str:
@@ -702,17 +858,18 @@ def judge(fit: dict, move_s: float, peak_speed_m_s: float, as_used: dict | None 
     return warn
 
 
-def compare_with_arm(site: str, csv_path: str, json_path: str | None = None, registration_path: str | None = None,
-                     allow_dropped: bool = False) -> dict:
+def compare_with_arm(site: str, csv_path: str | list, json_path: str | list | None = None,
+                     registration_path: str | None = None, allow_dropped: bool = False) -> dict:
     """H6: the site's pigMotion displacement d_W(phase) against the arm's logged d_A(phase) (module
     docstring, "Against the arm").
 
     :param site: site name (file ``<site>_arm_check.json``)
     :type site: str
-    :param csv_path: pigMotion trajectory CSV
-    :type csv_path: str
-    :param json_path: pigMotion export JSON (None: the CSV's name with .json)
-    :type json_path: str or None
+    :param csv_path: pigMotion trajectory CSV, or a list of exports of the same clips (their midpoint
+        is checked; each export's own as-used error is added as "as_used_exports")
+    :type csv_path: str or list of str
+    :param json_path: pigMotion export JSON(s), in the CSVs' order (None: each CSV's name with .json)
+    :type json_path: str, list of str or None
     :param registration_path: I2 file to compare rotations with (None: no comparison)
     :type registration_path: str or None
     :param allow_dropped: accept dropped frames inside the marked breath (check_clips)
@@ -722,9 +879,10 @@ def compare_with_arm(site: str, csv_path: str, json_path: str | None = None, reg
     :raises ValueError: a site_displacement_W or arm_displacement refusal, or an I2 file in another W
         labelling (x_sign, flip_y)
     """
-    sw = site_displacement_W(csv_path, json_path, allow_dropped)
+    sw = site_displacement_W_mean(_as_list(csv_path), _as_list(json_path), allow_dropped)
+    sws = sw.get("sws", [sw])
     pm, warn = sw["pm"], list(sw["warnings"])
-    runs = sorted({c["arm_breathing"]["path"] for c in sw["clips"] if c["arm_breathing"] is not None})
+    runs = sorted({c["arm_breathing"]["path"] for one in sws for c in one["clips"] if c["arm_breathing"] is not None})
     arm = arm_displacement(runs)
     free = fit_arm(arm["phase"], arm["d_A_m"], sw["phase"], sw["d_W_m"])
     unit = fit_arm(arm["phase"], arm["d_A_m"], sw["phase"], sw["d_W_m"], fixed_scale=True)
@@ -737,14 +895,16 @@ def compare_with_arm(site: str, csv_path: str, json_path: str | None = None, reg
     reg_cmp, as_used, angle = None, None, None
     if registration_path is not None:
         reg = REG.read_registration(registration_path)
-        if (pm["x_sign"], pm["flip_y"]) != (reg["W"]["x_sign"], reg["W"]["flip_y"]):
-            raise ValueError(f"(x_sign, flip_y) = {(pm['x_sign'], pm['flip_y'])} here but "
-                             f"{(reg['W']['x_sign'], reg['W']['flip_y'])} in {registration_path}: relabel to match")
+        for one in sws:
+            _check_labelling(one["pm"], reg)
         warn += [f"I2: {b}" for b in REG.refusals(reg)]
         R_AW = np.asarray(reg["T_AW"], float)[:3, :3]                                    # (3, 3)
         as_used = as_used_error(arm["phase"], arm["d_A_m"], sw["phase"], sw["d_W_m"], R_AW)
+        if len(sws) > 1:
+            each = [as_used_error(arm["phase"], arm["d_A_m"], one["phase"], one["d_W_m"], R_AW) for one in sws]
         angle = rotation_angle_deg(free["R"], R_AW)
-        reg_cmp = {"path": reg["path"], "rms_m": float(reg["rms_m"]), "angle_to_T_AW_deg": angle}
+        reg_cmp = {"path": reg["path"], "source": reg.get("source", REG.SOURCE_CLOUDS),
+                   "rms_m": None if reg["rms_m"] is None else float(reg["rms_m"]), "angle_to_T_AW_deg": angle}
     warn += judge(free, arm["move_s"], peak_speed_m_s, as_used, angle, "scale free")
     warn += judge(unit, arm["move_s"], peak_speed_m_s, name="scale 1")
     if free["rms_m"] > AS_USED_WARN_M:
@@ -754,14 +914,15 @@ def compare_with_arm(site: str, csv_path: str, json_path: str | None = None, reg
                       "delta_phase": f["delta"], "delta_s": f["delta"] * arm["move_s"], "rms_m": f["rms_m"],
                       "max_m": f["max_m"], "rms_axis_m": f["rms_axis_m"], "fitted_A_m": f["fitted_A_m"],
                       "residual_m": f["residual_m"]}
-    return {
+    out = {
         "schema": ARM_CHECK_SCHEMA, "created": datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
         "site": site, "phase": arm["phase"], "d_A_arm_m": arm["d_A_m"], "arm_spread_m": arm["spread_m"],
         "phase_W": sw["phase"], "d_W_m": sw["d_W_m"], "mm_per_px": sw["mm_per_px"], "move_s": arm["move_s"],
         "n_excursions": arm["n_excursions"], "arm_runs": arm["runs"], "path_line_spread_m": sv,
         "as_used": as_used, "fit": pack(free), "fit_scale_1": pack(unit), "registration": reg_cmp,
         "peak_speed_m_s": peak_speed_m_s,
-        "source": {"pigmotion_csv": os.path.abspath(csv_path), "pigmotion_json": pm["path"], "clips": sw["clips"]},
+        "source": {"pigmotion_csv": os.path.abspath(_as_list(csv_path)[sw.get("grid_export", 0)]),
+                   "pigmotion_json": pm["path"], "clips": sw["clips"]},
         "x_sign": pm["x_sign"], "flip_y": pm["flip_y"], "allow_dropped": bool(allow_dropped),
         "settings": {"rest_tol_m": REST_TOL_M, "debounce_s": DEBOUNCE_S, "align_max_s": ALIGN_MAX_S,
                      "delta_max": DELTA_MAX, "as_used_warn_m": AS_USED_WARN_M, "scale_rtol": SCALE_RTOL,
@@ -772,6 +933,12 @@ def compare_with_arm(site: str, csv_path: str, json_path: str | None = None, reg
                       "start frame is early (its trajectory lags the arm's); delta_s = delta_phase * move_s",
         "warnings": warn,
     }
+    if "exports" in sw:
+        out["midpoint"] = _midpoint_record(sw)
+        if as_used is not None:
+            out["as_used_exports"] = [{"csv": e["csv"], "rms_m": a["rms_m"], "max_m": a["max_m"],
+                                       "rms_axis_m": a["rms_axis_m"]} for e, a in zip(sw["exports"], each)]
+    return out
 
 
 def arm_check_paths(site: str, out_dir: str) -> tuple[str, str]:
@@ -856,9 +1023,12 @@ def main_arm_check(argv: list[str]) -> int:
     """
     ap = argparse.ArgumentParser(prog="targets.py arm-check", description="H6: pigMotion's d_W against the arm log")
     ap.add_argument("--site", required=True, help="site name; writes <site>_arm_check.json / .png")
-    ap.add_argument("--csv", required=True, help="pigMotion trajectory CSV")
-    ap.add_argument("--json", default=None, help="pigMotion export JSON (default: next to the CSV)")
-    ap.add_argument("--registration", default=None, help="I2 registration_<HHMMSS>.json, to compare rotations")
+    ap.add_argument("--csv", required=True, action="append",
+                    help="pigMotion trajectory CSV; repeat for the midpoint of several segmentations")
+    ap.add_argument("--json", default=None, action="append",
+                    help="pigMotion export JSON, one per --csv in order (default: next to each CSV)")
+    ap.add_argument("--registration", default=None,
+                    help="I2 registration[_geometry]_<HHMMSS>.json, for the as-used error and the rotation check")
     ap.add_argument("--out-dir", default=None, help="default save_data/<day>/")
     ap.add_argument("--allow-dropped", action="store_true", help="accept dropped frames inside the marked breath")
     a = ap.parse_args(argv)
@@ -869,7 +1039,8 @@ def main_arm_check(argv: list[str]) -> int:
     print(f"save dir: {C.SAVE_DIR} (VPETS_SETTINGS={os.environ.get('VPETS_SETTINGS') or 'unset: in-file default'})")
     out_dir = a.out_dir or runfile.day_dir(C.SAVE_DIR)
     arm_check_paths(a.site, out_dir)                                     # refuse before any work
-    res = compare_with_arm(a.site, a.csv, a.json, a.registration, a.allow_dropped)
+    res = compare_with_arm(a.site, a.csv if len(a.csv) > 1 else a.csv[0],
+                           a.json if a.json is None or len(a.json) > 1 else a.json[0], a.registration, a.allow_dropped)
     path = write_arm_check(res, out_dir)
     fig = arm_check_figure(res)
     png = os.path.splitext(path)[0] + ".png"
@@ -885,6 +1056,10 @@ def main_arm_check(argv: list[str]) -> int:
     else:
         print("AS USED: no --registration, so comp's actual targeting error is NOT measured; the fits below are "
               "shape only")
+    if "midpoint" in res:
+        print_midpoint(res["midpoint"])
+        for i, e in enumerate(res.get("as_used_exports", [])):
+            print(f"  export {i} on its own: as used RMS {e['rms_m'] * 1e3:.3f} mm, max {e['max_m'] * 1e3:.3f} mm")
     for name in ("fit", "fit_scale_1"):
         f = res[name]
         print(f"{name:>11}: s = {f['scale']:.4f}, rotation {f['angle_deg']:.2f} deg about "
@@ -892,7 +1067,8 @@ def main_arm_check(argv: list[str]) -> int:
               f"delta {f['delta_phase']:+.3f} ({f['delta_s'] * 1e3:+.0f} ms); residual RMS {f['rms_m'] * 1e3:.3f} mm, "
               f"max {f['max_m'] * 1e3:.3f} mm, per axis {np.round(f['rms_axis_m'] * 1e3, 3)} mm")
     if res["registration"]:
-        print(f"I2 rotation vs this fit: {res['registration']['angle_to_T_AW_deg']:.2f} deg")
+        print(f"I2 ({res['registration']['source']}) rotation vs this fit: "
+              f"{res['registration']['angle_to_T_AW_deg']:.2f} deg")
     for w in res["warnings"]:
         print(f"WARNING {w}")
     print(f"wrote {path}\nwrote {png}")
@@ -913,27 +1089,36 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0],
                                  epilog="targets.py arm-check --help: the H6 comparison with the arm log")
     ap.add_argument("--site", required=True, help="site name; writes <site>_targets.json")
-    ap.add_argument("--csv", required=True, help="pigMotion trajectory CSV")
-    ap.add_argument("--json", default=None, help="pigMotion export JSON (default: next to the CSV)")
-    ap.add_argument("--registration", required=True, help="I2 registration_<HHMMSS>.json")
+    ap.add_argument("--csv", required=True, action="append",
+                    help="pigMotion trajectory CSV; repeat for the midpoint of several segmentations")
+    ap.add_argument("--json", default=None, action="append",
+                    help="pigMotion export JSON, one per --csv in order (default: next to each CSV)")
+    ap.add_argument("--registration", required=True, help="I2 registration[_geometry]_<HHMMSS>.json")
     ap.add_argument("--out-dir", default=None, help="default save_data/<day>/")
     ap.add_argument("--allow-dropped", action="store_true", help="accept dropped frames inside the marked breath")
+    ap.add_argument("--home-at-focus", action="store_true",
+                    help="no fiducial at the focus: home = the array focus, targets = R_AW d_W (k = 0 clicks unused)")
     a = ap.parse_args(argv)
     from common import config as C, runfile
     print(f"save dir: {C.SAVE_DIR} (VPETS_SETTINGS={os.environ.get('VPETS_SETTINGS') or 'unset: in-file default'})")
-    tg = build_targets(a.site, a.csv, a.registration, a.json, a.allow_dropped)
+    tg = build_targets(a.site, a.csv if len(a.csv) > 1 else a.csv[0], a.registration,
+                       a.json if a.json is None or len(a.json) > 1 else a.json[0], a.allow_dropped, a.home_at_focus)
     tg["save_dir"] = C.SAVE_DIR
     if a.out_dir is None:
         a.out_dir = runfile.day_dir(C.SAVE_DIR)
     path = write_targets(tg, a.out_dir)
     ext = np.ptp(tg["target_A_m"], axis=0) * 1e3
-    print(f"home in A: {np.round(tg['home_A_m'] * 1e3, 3)} mm; excursion extent x/y/z {np.round(ext, 2)} mm "
-          f"over {len(tg['phase'])} phase samples; registration RMS {tg['registration_rms_m'] * 1e3:.3f} mm")
+    rms = tg["registration_rms_m"]
+    print(f"home in A: {np.round(tg['home_A_m'] * 1e3, 3)} mm ({tg['home_source']}); excursion extent x/y/z {np.round(ext, 2)} mm "
+          f"over {len(tg['phase'])} phase samples; registration from {tg['registration_source']}"
+          + (f", RMS {rms * 1e3:.3f} mm" if rms is not None else " (no clouds: tilt, offset and depth not measured)"))
     for c in tg["source"]["clips"]:
         arm = c["arm_breathing"]
         print(f"  {c['angle_deg']:6.1f} deg: marked breath {c['marked_s']:.2f} s"
               + (f" (arm excursion {arm['move_s']:.2f} s, variation {arm['breath_variation']})" if arm else
                  " (no arm-run file: check it is ONE breath, first inhalation to last exhalation)"))
+    if "midpoint" in tg:
+        print_midpoint(tg["midpoint"])
     for w in tg["warnings"]:
         print(f"WARNING {w}")
     print(f"wrote {path}")

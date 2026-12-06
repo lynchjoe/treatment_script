@@ -216,6 +216,10 @@ def test_figure_returns_without_showing(refs8, monkeypatch):
     fig = RF.diagnostic_figure(refs8)
     assert len(fig.axes) == 4                                # 3 panels + colorbar
     plt.close(fig)
+    fig = RF.reference_waveforms_figure(refs8)
+    assert len(fig.axes) == refs8.K + 2                      # one image per slot + colorbar + distances
+    assert "slot 0: rest" in fig.axes[0].get_title() and "phase" in fig.axes[1].get_title()
+    plt.close(fig)
 
 
 # ---- run file in, I3 out ------------------------------------------------------------
@@ -278,7 +282,7 @@ def test_cli_writes_i3_and_never_overwrites(run_file, tmp_path, recording):
     out = str(tmp_path / "siteA_refs.npz")
     assert RF.main([run_file, "--site", "siteA", "--k", "8", "--k-thr", str(K_THR),
                     "--targets", str(tmp_path / "siteA_targets.json"), "--out", out]) == out
-    assert os.path.exists(os.path.splitext(out)[0] + ".png")
+    assert os.path.exists(os.path.splitext(out)[0] + ".png") and os.path.exists(os.path.splitext(out)[0] + "_wfs.png")
     z = np.load(out)                                         # no allow_pickle: plain arrays only
     K, n_ch, n_s = 8, recording["wfs"].shape[1], recording["wfs"].shape[2]
     assert z["wf"].shape == (K, n_ch, n_s) and z["wf"].dtype == np.int16
