@@ -152,6 +152,7 @@ READBACK_MIN_MARGIN = 3                                               # rows, al
                                                                       #   runner-up below this: ambiguous (readback_match), PLACEHOLDER
 
 DRY_ARM_NOISE_M     = 10e-6                                           # m, fake-arm pose noise
+NO_REFS_K           = 2                                               # --no-refs: slots loaded from the capture (rest + one), unused by arm "none"
 FAKE_REF_K_THR      = 3.0                                             # --fake-refs: threshold = mean + this x std
 FAKE_REF_N          = 24                                              # --fake-refs: renders per reference for its threshold
 
@@ -1213,6 +1214,28 @@ def fault_margin(fr: dict, n_locs: int, one_shot: bool) -> np.ndarray:
     return extra
 
 
+def stop_at_counts(n_fires: int, n_locs: int, pulses_per_loc: int) -> np.ndarray:
+    """Seed counts that end an every-frame-fires run (arm "none") after exactly ``n_fires``: the
+    location of frame f is f mod N, so the run gives n_fires // N full passes and then the first
+    n_fires % N locations once more; seeding pulses_per_loc minus that makes those the last fires.
+
+    :param n_fires: fires to deliver
+    :type n_fires: int
+    :param n_locs: locations per partition, N
+    :type n_locs: int
+    :param pulses_per_loc: the parameter set's dose per location
+    :type pulses_per_loc: int
+    :returns: seed counts, (N,)
+    :rtype: ndarray
+    :raises ValueError: n_fires < 1 or more than the parameter set's dose
+    """
+    full, rem = divmod(int(n_fires), int(n_locs))
+    give = full + (np.arange(n_locs) < rem).astype(np.int64)                              # (N,) fires per location
+    if n_fires < 1 or give.max() > pulses_per_loc:
+        raise ValueError(f"--stop-at-fires {n_fires}: needs 1 .. {n_locs * pulses_per_loc} (the parameter set's dose)")
+    return (pulses_per_loc - give).astype(np.int64)
+
+
 def match_dose_counts(path: str, n_locs: int, pulses_per_loc: int) -> tuple[np.ndarray, dict]:
     """Seed counts that make this run deliver, location by location, the fires another run delivered
     (``--match-dose-of``): seed = pulses_per_loc - that run's fires at the location. Two arms then
@@ -1410,10 +1433,20 @@ def main(argv: list[str] | None = None) -> str | None:
                     help="continue a stopped run: seed the per-location counts from its fire log (resume_counts)")
     ap.add_argument("--match-dose-of", default=None, metavar="RUN",
                     help="deliver, per location, the fires another treat run delivered (match_dose_counts); not with --resume-from")
+    ap.add_argument("--no-refs", action="store_true",
+                    help="arm 'none' only: no I3 file and no reference run; the capture loads NO_REFS_K captured "
+                         "pulses unchecked (hw_loop.cold_match), the distances are logged and decide nothing")
+    ap.add_argument("--stop-at-fires", type=int, default=None, metavar="N",
+                    help="arm 'none' only: stop after N fires, i.e. N // locations full passes and the first "
+                         "N %% locations of the next (stop_at_counts); not with --resume-from / --match-dose-of")
     ap.add_argument("--steer-readback", action=argparse.BooleanOptionalAction, default=STEER_READBACK,
                     help="record the steering each board fired at, per fired frame (STEER_READBACK)")
     args = ap.parse_args(argv)
-    if (args.refs is None) == (args.fake_refs is None):
+    if (args.no_refs or args.stop_at_fires is not None) and args.arm != "none":
+        ap.error("--no-refs and --stop-at-fires are for --arm none (every frame fires, in location order)")
+    if args.no_refs and (args.refs is not None or args.fake_refs is not None):
+        ap.error("--no-refs with --refs / --fake-refs: give one")
+    if not args.no_refs and (args.refs is None) == (args.fake_refs is None):
         ap.error("give exactly one of --refs and --fake-refs")
     if args.fake_refs is not None and (args.array or args.power_supply):
         ap.error("--fake-refs is for the synthetic array only")
@@ -1457,6 +1490,9 @@ def main(argv: list[str] | None = None) -> str | None:
         if not devices.real_array and el.size and np.all(el >= 0) and args.channels is None:
             devices.elements = el                                                         # synthetic: the I3 channels
     channels = run_channels(devices, args.calibration)
+    if args.no_refs:
+        import hw_loop                                                                    # here: hw_loop imports this module
+        refs = hw_loop.cold_references(NO_REFS_K, channels)
     if args.fake_refs is not None:
         from common.synthetic import SyntheticModel
         if devices.synthetic_model is None:
@@ -1483,6 +1519,17 @@ def main(argv: list[str] | None = None) -> str | None:
         print(f"resuming {args.resume_from}: {int(seed.sum())} fires already given "
               f"({resume['prev_suspect_fires']} on suspect frames)", flush=True)
     dose_match = None
+    if args.stop_at_fires is not None:
+        if args.resume_from or args.match_dose_of:
+            ap.error("--stop-at-fires, --match-dose-of and --resume-from all seed the counts: give one")
+        lay = steering.layout(args.variant, refs["target_A_m"], refs["target_A_m"][0])
+        try:
+            seed = stop_at_counts(args.stop_at_fires, lay.n_locs, int(ps["pulses_per_loc"]))
+        except ValueError as exc:
+            ap.error(str(exc))
+        dose_match = {"stop_at_fires": int(args.stop_at_fires), "fires": int(args.stop_at_fires)}
+        print(f"stopping at {args.stop_at_fires} fires: {args.stop_at_fires // lay.n_locs} full passes + "
+              f"{args.stop_at_fires % lay.n_locs} locations", flush=True)
     if args.match_dose_of:
         if args.resume_from:
             ap.error("--match-dose-of and --resume-from both seed the counts: give one")
@@ -1495,6 +1542,10 @@ def main(argv: list[str] | None = None) -> str | None:
                                         readback_elements=readback_elements(channels) if args.steer_readback else (),
                                         ps_voltage=devices.ps_voltage)
     params.update(site=args.site, param_set=args.params, one_shot_probe=probe)
+    if args.no_refs:
+        import dataclasses
+        phases[0] = dataclasses.replace(phases[0], program=mref.CaptureProgram(refs["K"], hw_loop.cold_match(refs["K"], ctrl)))
+        params["no_refs"] = True
     if resume is not None:
         params["resume"] = resume
     if dose_match is not None:
