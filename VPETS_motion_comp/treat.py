@@ -117,7 +117,9 @@ NOCAV_FRAME_PRF_HZ  = CAV_FRAME_PRF_HZ                                # Hz
 NOCAV_PULSES_PER_LOC = CAV_PULSES_PER_LOC
 
 # ---- reference capture and substitution ------------------------------------------------------------
-CAPTURE_BREATHS     = 2                                               # breaths captured before the treatment, PLACEHOLDER
+CAPTURE_BREATHS     = 6                                               # breaths captured before the treatment: 2 left a mid-breath
+                                                                      #   reference without a substitute inside make_match's limit (site2,
+                                                                      #   2026-12-06); every 4-breath window of that site's S3 run passes
 CAPTURE_PRF_HZ      = 100.0                                           # Hz, capture pulse rate, PLACEHOLDER
 CAPTURE_VAR_SEED    = 11                                              # per-breath draws of the capture path
 SUB_MAX_SEP_FRAC    = 0.25                                            # substitute within this fraction of the L2 distance from wf[k] to the
