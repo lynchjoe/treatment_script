@@ -1437,13 +1437,14 @@ def main(argv: list[str] | None = None) -> str | None:
                     help="arm 'none' only: no I3 file and no reference run; the capture loads NO_REFS_K captured "
                          "pulses unchecked (hw_loop.cold_match), the distances are logged and decide nothing")
     ap.add_argument("--stop-at-fires", type=int, default=None, metavar="N",
-                    help="arm 'none' only: stop after N fires, i.e. N // locations full passes and the first "
-                         "N %% locations of the next (stop_at_counts); not with --resume-from / --match-dose-of")
+                    help="deliver N fires: each location's quota is N // locations, plus one for the first "
+                         "N %% locations (stop_at_counts); arm 'none' gives them in that order and stops at fire N, "
+                         "the other arms stop when every quota is full; not with --resume-from / --match-dose-of")
     ap.add_argument("--steer-readback", action=argparse.BooleanOptionalAction, default=STEER_READBACK,
                     help="record the steering each board fired at, per fired frame (STEER_READBACK)")
     args = ap.parse_args(argv)
-    if (args.no_refs or args.stop_at_fires is not None) and args.arm != "none":
-        ap.error("--no-refs and --stop-at-fires are for --arm none (every frame fires, in location order)")
+    if args.no_refs and args.arm != "none":
+        ap.error("--no-refs is for --arm none (the distances decide nothing there)")
     if args.no_refs and (args.refs is not None or args.fake_refs is not None):
         ap.error("--no-refs with --refs / --fake-refs: give one")
     if not args.no_refs and (args.refs is None) == (args.fake_refs is None):
