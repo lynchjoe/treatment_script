@@ -1459,8 +1459,7 @@ def main(argv: list[str] | None = None) -> str | None:
     ap.add_argument("--steer-readback", action=argparse.BooleanOptionalAction, default=STEER_READBACK,
                     help="record the steering each board fired at, per fired frame (STEER_READBACK)")
     args = ap.parse_args(argv)
-    global SUB_LIMIT
-    SUB_LIMIT = args.sub_limit
+    globals()["SUB_LIMIT"] = args.sub_limit                                               # read by make_match in build_phases
     if args.no_refs and args.arm != "none":
         ap.error("--no-refs is for --arm none (the distances decide nothing there)")
     if args.no_refs and (args.refs is not None or args.fake_refs is not None):
