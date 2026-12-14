@@ -37,9 +37,10 @@ The three command trees are written out in the functions that build them:
    host round trip (budgeted RTT_BUDGET_S; 3.6 ms measured hot on 2026-12-06) + the fire or idle
    slot; a slower round trip lengthens the frame, never shortens a slot.
 
-   One-shot FIRE: the fire sync clears FIRE on the board right after the pulse. If a resume is
-   late, the backend replays the previous one after >= 2 s; with FIRE already cleared the replayed
-   frame idles instead of firing an uncounted pulse at stale steering. Whether the boards honour the
+   One-shot FIRE: the fire sync clears FIRE on the board right after the pulse, so a frame released
+   by a resume that does not set FIRE (the backend's bare resume after it drops a stuck pulse) idles
+   instead of firing an uncounted pulse at stale steering. The backend sends no resume on an array
+   timeout: a late resume holds the array, and 11 timeouts in a row end the session. Whether the boards honour the
    clear is checked by bench/oneshot_check.py; a HOT run requires today's confirmed record.
 
    Stamps: every board's result carries its loop counter and its count of stamped results. Each

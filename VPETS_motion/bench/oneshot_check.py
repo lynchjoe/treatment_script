@@ -1,7 +1,7 @@
 """COLD bench check: do the boards clear FIRE after a sync built with ``clear_user_flag_after``?
 
 The treatment's fire sync clears FIRE on each board right after the pulse (funcs/treat.py
-docstring), so a late resume's replay idles instead of firing an uncounted pulse. The host's
+docstring), so a frame released without a new FIRE idles instead of firing an uncounted pulse. The host's
 sukesChip can build the field; an older board client takes the same message and ignores it, and
 nothing reads a user flag back. This program reads it through branches: every result header carries
 the host_data_ops tag of the sync that produced it, per board::

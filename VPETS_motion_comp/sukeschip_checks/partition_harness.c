@@ -487,24 +487,15 @@ int main(void){
         CHECK(boundary(idle) == 1 && S->cond_vals[FLAG].u32 == 1 && *(S->cur_cmd) == again,
               "a command without clear_user_flag_after cleared the flag");
 
-        /* 13. a resume the board has already counted (the backend's timeout replay) does not
-         *     re-apply its user flag; a new one, or a board that missed it, does */
+        /* 13. a resume sets its user flag again after the clear (the backend sends no
+         *     resume twice: sukesChip CommSockMsgHandler._onArrayTimeout) */
         S->cond_vals[FLAG].u32 = 0;
         {
             FMSG_t m; RESUMEMessage_t *r = (RESUMEMessage_t *)&m;
-            uint32_t counted = resume_counter;
             memset(&m,0,sizeof m);
             r->resume_msg_counter = ++resume_counter;
             r->resume_flags = RESUME_FLAGS_SET_USER_FLAG; r->user_flag_num = FLAG; r->user_flag_val = 1;
             CHECK(resumeMsgHandler_f(S,&m) && S->cond_vals[FLAG].u32 == 1, "new resume did not set the flag");
-            S->cond_vals[FLAG].u32 = 0;                             /* the treatment fired and cleared it */
-            m.u32[1] = EXECUTION_EVENT_REALTIME_DATA_TRANSFER;      /* waiting on that event: let through */
-            S->ctrl.active_events |= EXECUTION_EVENT_REALTIME_DATA_TRANSFER;
-            CHECK(resumeMsgHandler_f(S,&m) && !( S->ctrl.active_events & EXECUTION_EVENT_REALTIME_DATA_TRANSFER ),
-                  "the replay did not release the wait");
-            CHECK(S->cond_vals[FLAG].u32 == 0, "the replay re-armed the cleared flag");
-            S->resume_msg_counter = counted;                        /* a board that missed it */
-            CHECK(resumeMsgHandler_f(S,&m) && S->cond_vals[FLAG].u32 == 1, "a missed resume's flag was dropped");
         }
         CHECK(setPartitions(0,0,0,0), "clear");
         S->ctrl.cmds_are_active = 0;
